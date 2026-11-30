@@ -1,16 +1,24 @@
-//! Android's display, sized to the pane showing it, for when the guest is mirrored rather than
-//! embedded. An embedded guest is its own window and sizes itself.
+//! Android's display, kept at its own panel.
 //!
-//! `wm size` sets the logical display to the pane's real pixels, and `wm density` keeps a button
-//! the same physical size as on the device's own panel, so a bigger window shows more, not bigger.
+//! The app draws the emulator's framebuffer, and that framebuffer is the AVD's panel: `hw.lcd.*`
+//! in its config, fixed while the guest runs (the emulator's gRPC service cannot resize the
+//! primary display). A `wm size` override inside the guest does not change it. SurfaceFlinger
+//! letterboxes the overridden display inside the panel instead, so Android shows as a small strip
+//! in a black frame, and the strip is all that grows with the window. With no override, every
+//! frame is all Android, and the device pane scales it to fit.
+//!
+//! Earlier versions did set `wm size` and `wm density` to follow the window (the Electron app,
+//! and this one while it still embedded the emulator's own window), and a guest's quick-boot
+//! snapshot keeps whatever was set when it was saved. [`GuestDisplay::restore_panel`] clears such
+//! an override once per guest. A density override on its own is left alone: that is Android's own
+//! Settings > Display size, the user's choice, not ours.
 
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use oe_engine::client::OpenEmuClient;
+use oe_engine::download::MessageHandler;
 use oe_engine::no_log;
-use oe_formats::js_round;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Size {
@@ -18,46 +26,10 @@ pub struct Size {
     pub height: u32,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct DisplayGeometry {
-    pub width: u32,
-    pub height: u32,
-    pub density: u32,
-}
-
-const MIN_EDGE: f64 = 360.0;
-const MAX_EDGE: f64 = 2560.0;
-const MAX_ASPECT: f64 = 2.4;
-const MIN_DENSITY: f64 = 120.0;
-const MAX_DENSITY: f64 = 640.0;
-const BASELINE_DPI: f64 = 160.0;
-/// Smaller changes are not worth the relayout every app does on a display change.
-const MIN_CHANGE_PX: u32 = 16;
-const SETTLE: Duration = Duration::from_millis(350);
-
-fn make_even(value: f64) -> f64 {
-    if value % 2.0 == 0.0 { value } else { value - 1.0 }
-}
-
-/// The display for a pane, keeping the panel's smallest-width in dp so layouts do not jump between
-/// phone and tablet as the window is resized.
-pub fn resolve_display_geometry(viewport: Size, base: DisplayGeometry) -> DisplayGeometry {
-    let base_sw_dp = f64::from(base.width.min(base.height)) * BASELINE_DPI / f64::from(base.density);
-    let mut width = js_round(f64::from(viewport.width)).clamp(MIN_EDGE, MAX_EDGE);
-    let mut height = js_round(f64::from(viewport.height)).clamp(MIN_EDGE, MAX_EDGE);
-    if width > height * MAX_ASPECT {
-        width = js_round(height * MAX_ASPECT);
-    } else if height > width * MAX_ASPECT {
-        height = js_round(width * MAX_ASPECT);
-    }
-    let (width, height) = (make_even(width), make_even(height));
-    let density = js_round(width.min(height) * BASELINE_DPI / base_sw_dp).clamp(MIN_DENSITY, MAX_DENSITY);
-    DisplayGeometry { width: width as u32, height: height as u32, density: density as u32 }
-}
-
-pub fn worth_applying(applied: Option<DisplayGeometry>, next: DisplayGeometry) -> bool {
-    applied.is_none_or(|applied| applied.width.abs_diff(next.width) >= MIN_CHANGE_PX || applied.height.abs_diff(next.height) >= MIN_CHANGE_PX)
-}
+/// How often a guest whose window manager is not up yet is asked again.
+const POLL: Duration = Duration::from_secs(2);
+/// How long a booting guest is waited for. Past this, the next call starts over.
+const PATIENCE: Duration = Duration::from_secs(180);
 
 fn number_after<'a>(text: &'a str, label: &str) -> Option<(u32, &'a str)> {
     let lower = text.to_lowercase();
@@ -67,185 +39,254 @@ fn number_after<'a>(text: &'a str, label: &str) -> Option<(u32, &'a str)> {
     Some((digits.parse().ok()?, &rest[digits.len()..]))
 }
 
-/// `Physical size: 1080x2340` from `wm size`.
-pub fn parse_physical_size(stdout: &str) -> Option<Size> {
-    let (width, rest) = number_after(stdout, "Physical size:")?;
+fn size_after(text: &str, label: &str) -> Option<Size> {
+    let (width, rest) = number_after(text, label)?;
     let (height, _) = number_after(rest, "x")?;
     (width > 0 && height > 0).then_some(Size { width, height })
 }
 
-/// `Physical density: 440` from `wm density`.
-pub fn parse_physical_density(stdout: &str) -> Option<u32> {
-    number_after(stdout, "Physical density:").map(|(density, _)| density).filter(|&density| density > 0)
+/// The panel, from `wm size`'s `Physical size: 1080x2340` line.
+pub fn parse_physical_size(stdout: &str) -> Option<Size> {
+    size_after(stdout, "Physical size:")
+}
+
+/// What the display is forced to instead, from `wm size`'s `Override size: 540x1170` line, if
+/// anything.
+pub fn parse_override_size(stdout: &str) -> Option<Size> {
+    size_after(stdout, "Override size:")
+}
+
+/// Whether `wm density` reports an `Override density:` line.
+pub fn has_density_override(stdout: &str) -> bool {
+    number_after(stdout, "Override density:").is_some()
 }
 
 #[derive(Default)]
-struct ScalerState {
-    base: Option<DisplayGeometry>,
-    applied: Option<DisplayGeometry>,
-    pending: Option<Size>,
-    enabled: bool,
+struct State {
+    /// Which guest this is. Bumped by [`GuestDisplay::forget`], so a check still running for the
+    /// last guest neither acts for the next one nor answers for it.
+    guest: u64,
+    /// A check is under way for `guest`.
+    checking: bool,
+    /// `guest` shows its whole panel: an override was cleared, or there never was one.
+    settled: bool,
 }
 
-/// Debounces pane resizes into `wm` commands: a drag across the screen settles into one change.
+/// Clears a display size a previous version left in the guest, once per guest.
 #[derive(Clone)]
-pub struct DisplayScaler {
+pub struct GuestDisplay {
     client: OpenEmuClient,
-    state: Arc<Mutex<ScalerState>>,
-    requests: Arc<AtomicU64>,
-    flushing: Arc<tokio::sync::Mutex<()>>,
+    state: Arc<Mutex<State>>,
+    on_log: Option<MessageHandler>,
 }
 
-impl DisplayScaler {
-    pub fn new(client: OpenEmuClient) -> DisplayScaler {
-        DisplayScaler {
-            client,
-            state: Arc::new(Mutex::new(ScalerState { enabled: true, ..ScalerState::default() })),
-            requests: Arc::default(),
-            flushing: Arc::default(),
-        }
+impl GuestDisplay {
+    pub fn new(client: OpenEmuClient) -> GuestDisplay {
+        GuestDisplay { client, state: Arc::default(), on_log: None }
     }
 
-    fn state(&self) -> std::sync::MutexGuard<'_, ScalerState> {
+    pub fn with_log(mut self, on_log: MessageHandler) -> GuestDisplay {
+        self.on_log = Some(on_log);
+        self
+    }
+
+    fn state(&self) -> std::sync::MutexGuard<'_, State> {
         self.state.lock().unwrap_or_else(|p| p.into_inner())
     }
 
-    /// Off while the guest's own window is embedded: it sizes itself.
-    pub fn set_enabled(&self, enabled: bool) {
-        let mut state = self.state();
-        state.enabled = enabled;
-        if !enabled {
-            state.pending = None;
+    fn log(&self, line: &str) {
+        if let Some(on_log) = &self.on_log {
+            on_log(line);
         }
     }
 
-    /// Forgets the panel and what was applied: a different guest is about to start.
+    /// A guest is about to start, or has stopped: the next one is checked afresh.
     pub fn forget(&self) {
         let mut state = self.state();
-        state.base = None;
-        state.applied = None;
-        state.pending = None;
+        state.guest += 1;
+        state.checking = false;
+        state.settled = false;
     }
 
-    /// Asks for the display to follow `viewport` once it has stopped changing.
-    pub fn request(&self, viewport: Size) {
-        {
+    /// Makes sure the running guest shows its whole panel: in the background, once per guest, and
+    /// cheap to call every time the screen is shown. It waits for the guest's window manager, then
+    /// clears a display size left behind by an earlier version. The handle is for tests to wait
+    /// on; `None` means there was nothing to start.
+    pub fn restore_panel(&self) -> Option<tokio::task::JoinHandle<()>> {
+        let guest = {
             let mut state = self.state();
-            if !state.enabled || viewport.width == 0 || viewport.height == 0 {
-                return;
-            }
-            state.pending = Some(viewport);
-        }
-        let ticket = self.requests.fetch_add(1, Ordering::SeqCst) + 1;
-        let scaler = self.clone();
-        tokio::spawn(async move {
-            tokio::time::sleep(SETTLE).await;
-            if scaler.requests.load(Ordering::SeqCst) == ticket {
-                scaler.flush().await;
-            }
-        });
-    }
-
-    pub async fn flush(&self) -> Option<DisplayGeometry> {
-        let _turn = self.flushing.lock().await;
-        let viewport = {
-            let mut state = self.state();
-            if !state.enabled {
+            if state.checking || state.settled {
                 return None;
             }
-            state.pending.take()?
+            state.checking = true;
+            state.guest
         };
-        let base = self.panel().await?;
-        let geometry = resolve_display_geometry(viewport, base);
-        if !worth_applying(self.state().applied, geometry) {
-            return Some(geometry);
+        let display = self.clone();
+        Some(tokio::spawn(async move {
+            let settled = display.check(guest).await;
+            let mut state = display.state();
+            if state.guest == guest {
+                state.checking = false;
+                state.settled = settled;
+            }
+        }))
+    }
+
+    fn is_current(&self, guest: u64) -> bool {
+        self.state().guest == guest
+    }
+
+    /// True once `guest` shows its whole panel. False leaves it to the next call: the guest never
+    /// answered, went away, or refused the reset.
+    async fn check(&self, guest: u64) -> bool {
+        let deadline = tokio::time::Instant::now() + PATIENCE;
+        // `wm` answers with the panel only once the window manager is up, which on a cold boot is
+        // a while after the emulator process appears.
+        let size = loop {
+            if !self.is_current(guest) {
+                return false;
+            }
+            let answer = self.client.shell("wm size", no_log(), None).await.stdout.join("\n");
+            if parse_physical_size(&answer).is_some() {
+                break answer;
+            }
+            if tokio::time::Instant::now() >= deadline {
+                return false;
+            }
+            tokio::time::sleep(POLL).await;
+        };
+        let (Some(panel), Some(forced)) = (parse_physical_size(&size), parse_override_size(&size)) else {
+            return true;
+        };
+        // The versions that forced the size forced the density with it; a density override is
+        // only ours to clear when it came with one.
+        let density = self.client.shell("wm density", no_log(), None).await.stdout.join("\n");
+        let mut commands = vec!["wm size reset"];
+        if has_density_override(&density) {
+            commands.push("wm density reset");
         }
-        for command in [format!("wm size {}x{}", geometry.width, geometry.height), format!("wm density {}", geometry.density)] {
-            if !self.client.shell(&command, no_log(), None).await.success() {
-                return None;
+        for command in commands {
+            if !self.is_current(guest) {
+                return false;
+            }
+            if !self.client.shell(command, no_log(), None).await.success() {
+                self.log(&format!("[display] {command} failed; trying again next time the screen shows"));
+                return false;
             }
         }
-        self.state().applied = Some(geometry);
-        Some(geometry)
-    }
-
-    /// Puts the guest's display back to its panel, before the guest's own window takes over.
-    pub async fn reset(&self) {
-        {
-            let mut state = self.state();
-            state.pending = None;
-            state.applied = None;
-        }
-        for command in ["wm size reset", "wm density reset"] {
-            self.client.shell(command, no_log(), None).await;
-        }
-    }
-
-    async fn panel(&self) -> Option<DisplayGeometry> {
-        if let Some(base) = self.state().base {
-            return Some(base);
-        }
-        let size = self.client.shell("wm size", no_log(), None).await;
-        let density = self.client.shell("wm density", no_log(), None).await;
-        let dimensions = parse_physical_size(&size.stdout.join("\n"))?;
-        let dpi = parse_physical_density(&density.stdout.join("\n"))?;
-        let base = DisplayGeometry { width: dimensions.width, height: dimensions.height, density: dpi };
-        self.state().base = Some(base);
-        Some(base)
+        self.log(&format!(
+            "[display] cleared a {}x{} display size an earlier version left in this guest: Android fills its {}x{} panel again",
+            forced.width, forced.height, panel.width, panel.height
+        ));
+        true
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use oe_engine::testing::{ok, FakeEngine};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use oe_engine::testing::{failed, ok, FakeEngine};
 
     use super::*;
 
-    const PANEL: DisplayGeometry = DisplayGeometry { width: 1080, height: 2340, density: 440 };
+    const LEFT_OVER: [&str; 2] = ["Physical size: 720x1280", "Override size: 1302x848"];
+    const LEFT_OVER_DENSITY: [&str; 2] = ["Physical density: 240", "Override density: 283"];
 
-    #[test]
-    fn a_pane_keeps_the_panels_smallest_width_in_dp() {
-        let geometry = resolve_display_geometry(Size { width: 540, height: 1170 }, PANEL);
-        assert_eq!(geometry, DisplayGeometry { width: 540, height: 1170, density: 220 });
+    fn display(engine: &Arc<FakeEngine>) -> GuestDisplay {
+        GuestDisplay::new(OpenEmuClient::new(engine.clone()))
     }
 
-    #[test]
-    fn extreme_panes_are_clamped_and_kept_even() {
-        let wide = resolve_display_geometry(Size { width: 4000, height: 401 }, PANEL);
-        assert_eq!((wide.width, wide.height), (962, 400), "no wider than 2.4:1, and even");
-        let tiny = resolve_display_geometry(Size { width: 10, height: 10 }, PANEL);
-        assert_eq!((tiny.width, tiny.height), (360, 360));
-    }
-
-    #[test]
-    fn small_changes_are_not_worth_a_relayout() {
-        let applied = DisplayGeometry { width: 800, height: 1200, density: 240 };
-        assert!(!worth_applying(Some(applied), DisplayGeometry { width: 810, height: 1190, density: 240 }));
-        assert!(worth_applying(Some(applied), DisplayGeometry { width: 820, height: 1200, density: 240 }));
-        assert!(worth_applying(None, applied));
+    fn shells(engine: &FakeEngine) -> Vec<String> {
+        engine.shells.lock().unwrap().clone()
     }
 
     #[test]
     fn wm_output_is_read() {
-        assert_eq!(parse_physical_size("Physical size: 1080x2340\nOverride size: 540x1170"), Some(Size { width: 1080, height: 2340 }));
-        assert_eq!(parse_physical_density("Physical density: 440"), Some(440));
-        assert_eq!(parse_physical_size("garbage"), None);
+        let size = "Physical size: 1080x2340\nOverride size: 540x1170";
+        assert_eq!(parse_physical_size(size), Some(Size { width: 1080, height: 2340 }));
+        assert_eq!(parse_override_size(size), Some(Size { width: 540, height: 1170 }));
+        assert_eq!(parse_override_size("Physical size: 1080x2340"), None);
+        assert!(has_density_override("Physical density: 440\nOverride density: 220"));
+        assert!(!has_density_override("Physical density: 440"));
+        assert_eq!(parse_physical_size("cmd: Can't find service: window"), None);
+    }
+
+    #[tokio::test]
+    async fn a_left_over_size_is_cleared_once_per_guest() {
+        let engine = Arc::new(FakeEngine::new().answering(|command| match command {
+            "wm size" => ok(&LEFT_OVER),
+            "wm density" => ok(&LEFT_OVER_DENSITY),
+            _ => ok(&[]),
+        }));
+        let display = display(&engine);
+        display.restore_panel().expect("a first check").await.unwrap();
+        assert_eq!(shells(&engine), ["wm size", "wm density", "wm size reset", "wm density reset"]);
+        assert!(display.restore_panel().is_none(), "settled: showing the screen again costs nothing");
+
+        display.forget();
+        display.restore_panel().expect("the next guest is checked afresh").await.unwrap();
+        assert_eq!(shells(&engine).len(), 8);
+    }
+
+    #[tokio::test]
+    async fn a_guest_at_its_panel_is_left_alone_and_so_is_androids_own_display_size() {
+        let engine = Arc::new(FakeEngine::new().answering(|command| match command {
+            "wm size" => ok(&["Physical size: 720x1280"]),
+            "wm density" => ok(&LEFT_OVER_DENSITY),
+            _ => ok(&[]),
+        }));
+        let display = display(&engine);
+        display.restore_panel().unwrap().await.unwrap();
+        assert_eq!(shells(&engine), ["wm size"], "no reset, so no relayout, and a density-only override is the user's");
+        assert!(display.restore_panel().is_none());
     }
 
     #[tokio::test(start_paused = true)]
-    async fn a_burst_of_resizes_settles_into_one_change() {
-        let engine = Arc::new(FakeEngine::new().answering(|command| match command {
-            "wm size" => ok(&["Physical size: 1080x2340"]),
-            "wm density" => ok(&["Physical density: 440"]),
+    async fn a_booting_guest_is_waited_for() {
+        let asked = Arc::new(AtomicUsize::new(0));
+        let count = asked.clone();
+        let engine = Arc::new(FakeEngine::new().answering(move |command| match command {
+            "wm size" if count.fetch_add(1, Ordering::SeqCst) < 2 => failed("cmd: Can't find service: window"),
+            "wm size" => ok(&LEFT_OVER),
             _ => ok(&[]),
         }));
-        let scaler = DisplayScaler::new(OpenEmuClient::new(engine.clone()));
-        for width in [500, 520, 540] {
-            scaler.request(Size { width, height: 1170 });
-            tokio::time::sleep(Duration::from_millis(100)).await;
-        }
-        tokio::time::sleep(Duration::from_millis(500)).await;
-        let shells = engine.shells.lock().unwrap().clone();
-        assert_eq!(shells, ["wm size", "wm density", "wm size 540x1170", "wm density 220"]);
+        display(&engine).restore_panel().unwrap().await.unwrap();
+        assert_eq!(shells(&engine), ["wm size", "wm size", "wm size", "wm density", "wm size reset"]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_guest_that_never_answers_is_given_up_on_until_the_next_call() {
+        let engine = Arc::new(FakeEngine::new().answering(|_| failed("device offline")));
+        let display = display(&engine);
+        display.restore_panel().unwrap().await.unwrap();
+        let asked = shells(&engine).len();
+        assert!((90..=92).contains(&asked), "asked every 2 s for 3 minutes, then stopped: {asked}");
+        assert!(display.restore_panel().is_some(), "not settled, so the next call tries again");
+    }
+
+    #[tokio::test]
+    async fn a_refused_reset_is_tried_again() {
+        let engine = Arc::new(FakeEngine::new().answering(|command| match command {
+            "wm size" => ok(&LEFT_OVER),
+            "wm size reset" => failed("java.lang.SecurityException"),
+            _ => ok(&[]),
+        }));
+        let display = display(&engine);
+        display.restore_panel().unwrap().await.unwrap();
+        assert!(display.restore_panel().is_some());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_check_for_a_guest_that_went_away_neither_acts_nor_answers_for_the_next() {
+        let engine = Arc::new(FakeEngine::new().answering(|_| failed("device offline")));
+        let display = display(&engine);
+        let first = display.restore_panel().unwrap();
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        display.forget();
+        let second = display.restore_panel().expect("the new guest does not wait on the old check");
+        first.await.unwrap();
+        assert!(display.state().checking, "the old check ending did not clear the new one's flag");
+        second.abort();
     }
 }

@@ -238,7 +238,8 @@ Google's real UI, with every challenge left to you.
 
 - **Appearance**: light, dark, or follow Windows.
 - **Device identity**: which handset the guest reports as (see [Device identities](#device-identities)).
-- **Display**: the screen follows the window; a slider sets how large Android draws things.
+- **Display**: Android keeps its own screen size, scaled to fit the window; a slider sets how large
+  Android draws things.
 - **Performance**: cores and memory, each Automatic or set by slider or typed number. Applied at the
   next start, which boots fresh once.
 - **Storage**: the folder holding the SDK, AVDs, state and ROMs. Changing it moves what is there.

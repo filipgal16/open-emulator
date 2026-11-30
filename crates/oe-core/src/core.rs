@@ -29,7 +29,7 @@ use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver, UnboundedSender};
 
 use crate::account::{Account, AccountState, FillField, FillResult};
 use crate::device::{parse_status, DevicePrefsStore, DeviceState, EmuPhase, StatusReport};
-use crate::display::{DisplayScaler, Size};
+use crate::display::GuestDisplay;
 use crate::settings::{move_download_root, storage_usage, Settings, SettingsStore, StorageUsage};
 use crate::setup::{SetupRunner, SetupStepStatus};
 use crate::setup_steps::{build_native_steps, NativeSetupContext};
@@ -147,7 +147,8 @@ pub struct Core {
     account: Account,
     updates: Arc<UpdateService>,
     device_prefs: DevicePrefsStore,
-    scaler: DisplayScaler,
+    /// Keeps Android at its whole panel, which is what the pane draws: see [`GuestDisplay`].
+    display: GuestDisplay,
     mirror: Mutex<Option<EngineMirror>>,
     /// The emulator's screen over gRPC, drawn by the app itself: see [`Core::start_mirror`].
     native: Arc<Mutex<Option<NativeDisplay>>>,
@@ -264,7 +265,7 @@ impl Core {
         }));
 
         let core = Arc::new(Core {
-            scaler: DisplayScaler::new(client.clone()),
+            display: GuestDisplay::new(client.clone()).with_log(log.clone()),
             #[cfg(windows)]
             guest: Arc::new(Mutex::new(
                 oe_win::guest_window::GuestWindow::new(oe_win::window::Win32Embed).with_log(|line| println!("[guest-window] {line}")),
@@ -391,7 +392,13 @@ impl Core {
                 self.device_runtime().last = parse_status(&result.stdout);
             }
         }
-        self.current_device_state()
+        let state = self.current_device_state();
+        // Whatever shows a booted guest, the pane or the emulator's own window, it shows its whole
+        // panel; this also catches a guest that was already running when the app opened.
+        if state.phase == EmuPhase::Running && state.boot_completed && !state.busy {
+            self.display.restore_panel();
+        }
+        state
     }
 
     /// Runs one start, stop or prepare, refusing a second while one is in flight. The UI disables
@@ -431,7 +438,7 @@ impl Core {
     pub async fn device_start(self: &Arc<Self>) -> DeviceState {
         let core = self.clone();
         self.run_device_action(EmuPhase::Starting, |on_log| async move {
-            core.scaler.forget();
+            core.display.forget();
             core.detach_guest();
             let started = core.client.start(on_log, false).await;
             core.client.key("KEYCODE_WAKEUP").await;
@@ -443,7 +450,7 @@ impl Core {
     pub async fn device_stop(self: &Arc<Self>) -> DeviceState {
         let core = self.clone();
         self.run_device_action(EmuPhase::Stopping, |on_log| async move {
-            core.scaler.forget();
+            core.display.forget();
             core.detach_guest();
             core.client.stop(on_log).await;
             Ok(())
@@ -455,6 +462,8 @@ impl Core {
     pub async fn device_prepare(self: &Arc<Self>) -> DeviceState {
         let core = self.clone();
         self.run_device_action(EmuPhase::Starting, |on_log| async move {
+            // A first boot is a new guest, whatever was checked before it.
+            core.display.forget();
             let status = core.setup.run_fix("provisioned", on_log, |_| {}).await?;
             match status.status {
                 crate::setup::StepState::Fail => Err(err!("{}", status.detail)),
@@ -522,18 +531,17 @@ impl Core {
         if let Some(window) = self.wait_for_guest_window().await {
             let attached = self.guest.lock().unwrap_or_else(|p| p.into_inner()).attach(window, parent, rect);
             if attached {
-                self.scaler.set_enabled(false);
+                self.display.restore_panel();
                 let core = self.clone();
                 tokio::spawn(async move {
-                    core.scaler.reset().await;
                     core.client.key("KEYCODE_WAKEUP").await;
                 });
                 self.watch_guest();
                 return true;
             }
         }
-        self.scaler.set_enabled(true);
-        self.scaler.request(Size { width: rect.width.max(0) as u32, height: rect.height.max(0) as u32 });
+        // Mirrored instead: the mirror shows the panel, scaled to the pane, like the native path.
+        self.display.restore_panel();
         false
     }
 
@@ -585,6 +593,9 @@ impl Core {
     /// gRPC service turns up (the user chose the emulator's own window, or an emulator from before
     /// this app adopted) does it fall back to PNG screenshots over adb, a few frames a second.
     pub fn start_mirror(self: &Arc<Self>) {
+        // Each frame is the whole panel, so Android must fill it: no display size left over from
+        // an earlier version, which would shrink it to a strip in the middle of the frame.
+        self.display.restore_panel();
         if self.native.lock().unwrap_or_else(|p| p.into_inner()).is_some() {
             return;
         }

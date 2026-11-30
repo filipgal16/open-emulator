@@ -101,7 +101,9 @@ Android appears inside the app's own window, and that is the only window there i
 runs with no window of its own. It renders Android on the graphics card, then hands each new frame
 to the app over its local gRPC service, inside your PC. The app draws the frames itself: at full
 resolution, without compression, and up to 60 frames a second. The display keeps its own aspect
-ratio and is centred in the pane, the way a phone sits on a desk.
+ratio and is centred in the pane, the way a phone sits on a desk, and it grows and shrinks with the
+window. If an older version left a display size set inside the device, which would shrink Android to
+a strip in the middle of its screen, the app clears it the first time the device shows.
 
 Mouse and keyboard go back over the same connection, so a tap reaches Android in about a fifth of a
 millisecond. Press, drag and let go as on a touch screen. The mouse wheel scrolls, and typing goes
