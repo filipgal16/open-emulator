@@ -7,18 +7,20 @@ use std::sync::Arc;
 use oe_engine::client::OpenEmuClient;
 use oe_engine::download::{http_client, MessageHandler};
 
-use crate::app_library::AppLibrary;
+use crate::app_library::{is_valid_package_name, AppLibrary};
 use crate::bundle::{inspect_package_file, package_file_label};
 use crate::catalog::Catalog;
 use crate::fdroid::FdroidSource;
 use crate::fetch::{http_fetcher, Fetcher};
+use crate::google_play::GooglePlaySource;
 use crate::guest_facts::GuestFactsProbe;
 use crate::image_cache::ImageCache;
 use crate::installer::{http_downloader, Downloader, Installer};
 use crate::local::LocalSource;
 use crate::play::PlayController;
 use crate::source::AppSource;
-use crate::types::{AppDetail, InstallJob, InstallState, SourceId, StoreApp, StoreState};
+use crate::types::{AppDetail, InstallJob, InstallState, PlayGet, SourceId, StoreApp, StoreShelf, StoreState};
+use crate::{err, Result};
 
 const MAX_SEARCH_LIMIT: usize = 120;
 const DEFAULT_SEARCH_LIMIT: usize = 60;
@@ -51,6 +53,7 @@ pub struct StorePaths {
 
 pub struct Store {
     fdroid: Arc<FdroidSource>,
+    google: Arc<GooglePlaySource>,
     local: Arc<LocalSource>,
     catalog: Catalog,
     facts: GuestFactsProbe,
@@ -83,9 +86,14 @@ impl Store {
         let icons = Arc::new(
             ImageCache::new(paths.user_data.join("store-icons"), fetch.clone()).with_max_bytes(MAX_ICON_BYTES).with_log(log.clone()),
         );
+        let google = Arc::new(GooglePlaySource::new(icons.clone(), fetch.clone()).with_log(log.clone()));
         let fdroid = Arc::new(FdroidSource::new(paths.user_data.join("store-fdroid-index.json"), icons, fetch).with_log(log.clone()));
         let local = Arc::new(LocalSource::new(vec![paths.repo_apps.clone()], paths.user_data.join("local-apks")));
-        let catalog = Catalog::new(vec![local.clone() as Arc<dyn AppSource>, fdroid.clone() as Arc<dyn AppSource>]);
+        let catalog = Catalog::new(vec![
+            local.clone() as Arc<dyn AppSource>,
+            google.clone() as Arc<dyn AppSource>,
+            fdroid.clone() as Arc<dyn AppSource>,
+        ]);
         let library = AppLibrary::new(client.clone());
         let installer = Arc::new(
             Installer::new(client.clone(), paths.user_data.join("store-apks"), downloader)
@@ -101,6 +109,7 @@ impl Store {
         }));
         Arc::new(Store {
             fdroid,
+            google,
             local,
             catalog,
             facts: GuestFactsProbe::new(client.clone()).with_log(log.clone()),
@@ -116,6 +125,7 @@ impl Store {
         let facts = self.facts.current();
         StoreState {
             index_ready: self.fdroid.is_ready(),
+            index_error: self.fdroid.last_error(),
             index_updated_at: self.fdroid.updated_at(),
             index_app_count: self.fdroid.app_count(),
             guest_sdk: facts.sdk,
@@ -161,16 +171,41 @@ impl Store {
         self.state()
     }
 
-    /// `source` `None` (or Play, which has no catalogue here) searches every source at once.
-    pub async fn search(&self, query: &str, source: Option<SourceId>, limit: Option<usize>) -> Vec<StoreApp> {
-        let query: String = query.chars().take(MAX_QUERY_CHARS).collect();
-        let source = source.filter(|source| *source != SourceId::Play);
-        let limit = limit.filter(|&limit| limit > 0).map_or(DEFAULT_SEARCH_LIMIT, |limit| limit.min(MAX_SEARCH_LIMIT));
-        self.catalog.search(&query, source, self.facts.current().sdk, limit).await
+    /// Google Play's front page: popular apps and popular games. `force` reads it again now.
+    pub async fn browse(&self, force: bool) -> Result<Vec<StoreShelf>> {
+        self.google.browse(force).await
     }
 
-    pub async fn detail(&self, source: SourceId, package_name: &str) -> Option<AppDetail> {
-        self.catalog.detail(source, package_name, self.facts.current().sdk).await
+    /// One source's matches, or why it could not answer.
+    pub async fn search(&self, query: &str, source: SourceId, limit: Option<usize>) -> Result<Vec<StoreApp>> {
+        let query: String = query.chars().take(MAX_QUERY_CHARS).collect();
+        let limit = limit.filter(|&limit| limit > 0).map_or(DEFAULT_SEARCH_LIMIT, |limit| limit.min(MAX_SEARCH_LIMIT));
+        self.catalog.search_in(source, &query, self.facts.current().sdk, limit).await
+    }
+
+    /// One app's page, or why it could not be had.
+    pub async fn detail(&self, source: SourceId, package_name: &str) -> Result<AppDetail> {
+        if source == SourceId::Play {
+            return self.google.app_details(package_name).await;
+        }
+        self.catalog.detail(source, package_name, self.facts.current().sdk).await.ok_or_else(|| err!("That app is no longer in the catalogue."))
+    }
+
+    /// Opens an app's listing in the Play Store on the device, for the user to press Install there:
+    /// Google Play's apps are installed by Google Play. The guest is asked afresh, since the answer
+    /// changes with every start, stop and switch of Android version.
+    pub async fn play_get(&self, package_name: &str) -> PlayGet {
+        if !is_valid_package_name(package_name) {
+            return PlayGet::Failed;
+        }
+        let state = self.probe_guest(true).await;
+        if state.guest_sdk.is_none() {
+            return PlayGet::NotRunning;
+        }
+        if !state.play_available {
+            return PlayGet::NoPlay;
+        }
+        if self.play.details(package_name).await { PlayGet::Opened } else { PlayGet::Failed }
     }
 
     /// `None` when the app or version could not be resolved. Progress arrives as events.
@@ -268,6 +303,55 @@ mod tests {
         }
         assert!(events.lock().unwrap().contains(&StoreEvent::Installed("Game.apk".into())));
         assert!(paths.user_data.join("local-apks").join("Game.apk").exists(), "the drop was copied in");
-        assert_eq!(store.search("game", Some(SourceId::Local), None).await.len(), 1);
+        assert_eq!(store.search("game", SourceId::Local, None).await.unwrap().len(), 1);
+    }
+
+    fn store_with(engine: &Arc<FakeEngine>, dir: &std::path::Path) -> Arc<Store> {
+        let paths = StorePaths { user_data: dir.join("data"), repo_apps: dir.join("apps"), scratch: dir.join("scratch") };
+        let offline: Fetcher = Arc::new(|_| Box::pin(async { Ok(FetchResponse { status: 503, etag: None, body: Vec::new() }) }));
+        let no_downloads: Downloader = Arc::new(|_: DownloadRequest| Box::pin(async { Err(crate::err!("offline")) }));
+        Store::with_network(OpenEmuClient::new(engine.clone()), &paths, Arc::new(|_: &str| {}), Arc::new(|_: StoreEvent| {}), offline, no_downloads)
+    }
+
+    /// A guest that answers the facts probe: running on API 30, with or without the Play Store.
+    fn guest(play: bool) -> Arc<FakeEngine> {
+        Arc::new(FakeEngine::new().answering(move |command| {
+            if command.contains("OE_SDK") {
+                ok(&["OE_SDK=30", "OE_FP=google/sdk_gphone_x86_64/generic_x86_64:11/RSR1.201013.001/1:user/release-keys", if play { "OE_PLAY=1" } else { "OE_PLAY=0" }])
+            } else {
+                ok(&[])
+            }
+        }))
+    }
+
+    #[tokio::test]
+    async fn a_play_app_is_installed_by_opening_its_listing_in_play_on_the_device() {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = guest(true);
+        let store = store_with(&engine, dir.path());
+        assert_eq!(store.play_get("com.whatsapp").await, PlayGet::Opened);
+        assert!(engine.shells.lock().unwrap().iter().any(|shell| shell.contains("market://details?id=com.whatsapp")));
+        assert_eq!(store.play_get("com.x; reboot").await, PlayGet::Failed);
+    }
+
+    #[tokio::test]
+    async fn without_play_in_the_guest_or_without_a_guest_it_says_which() {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = guest(false);
+        assert_eq!(store_with(&engine, dir.path()).play_get("com.whatsapp").await, PlayGet::NoPlay);
+        assert!(!engine.shells.lock().unwrap().iter().any(|shell| shell.contains("market://")), "nothing to open it in");
+
+        let stopped = Arc::new(FakeEngine::new().answering(|_| oe_engine::testing::failed("no devices/emulators found")));
+        assert_eq!(store_with(&stopped, dir.path()).play_get("com.whatsapp").await, PlayGet::NotRunning);
+    }
+
+    #[tokio::test]
+    async fn a_play_search_that_cannot_reach_google_says_so() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = store_with(&guest(true), dir.path());
+        let error = store.search("chess", SourceId::Play, None).await.unwrap_err();
+        assert!(error.0.contains("HTTP 503"), "{}", error.0);
+        assert!(store.browse(false).await.is_err());
+        assert!(store.detail(SourceId::Fdroid, "org.missing").await.is_err());
     }
 }

@@ -17,11 +17,14 @@ use oe_core::update::{UpdatePhase, UpdateState};
 use oe_engine::defender::ExclusionState;
 use oe_engine::profiles::ProfileId;
 use oe_store::app_library::InstalledApp;
-use oe_store::types::{AppDetail, InstallJob, InstallState, SourceId, StoreApp, StoreState};
+use oe_store::types::{AppDetail, InstallJob, InstallState, PlayGet, SourceId, StoreApp, StoreShelf, StoreState};
 use tokio::sync::mpsc::UnboundedReceiver;
 
 use crate::theme::{self, Tokens};
 use crate::views;
+
+/// Said when a Google Play app cannot be installed because this Android version has no Play Store.
+pub const NO_PLAY: &str = "This Android version has no Google Play, so it can’t install apps from Google Play. Stop the device and choose “Play Store” in the Android menu. Apps from F-Droid and app files from this PC install on any version.";
 
 /// The core and its event stream, handed from `main` to the app as it boots.
 pub static CORE: OnceLock<Arc<Core>> = OnceLock::new();
@@ -100,10 +103,17 @@ pub enum Message {
     // Store
     StoreQuery(String),
     StoreSearch,
-    StoreResults(u64, Vec<StoreApp>),
-    StoreSource(Option<SourceId>),
+    StoreResults(u64, Result<Vec<StoreApp>, String>),
+    /// Google Play's front page, or why it could not be had.
+    StoreShelves(Result<Vec<StoreShelf>, String>),
+    /// Try again after a search or the front page failed.
+    StoreRetry,
+    /// Download F-Droid's catalogue again after it failed.
+    StoreRefreshIndex,
+    StoreIndexRefreshed(StoreState),
+    StoreSource(SourceId),
     StoreOpen(SourceId, String),
-    StoreDetail(Option<AppDetail>),
+    StoreDetail(u64, Result<AppDetail, String>),
     StoreBack,
     StoreInstall(SourceId, String, Option<i64>),
     StoreStarted(Option<InstallJob>),
@@ -111,10 +121,10 @@ pub enum Message {
     InstallFromFile,
     FilesChosen(Vec<PathBuf>),
     FilesQueued(Vec<InstallJob>),
-    PlayOpen,
-    PlaySearch,
-    PlayBack,
-    PlayDone(bool),
+    /// What opening a Google Play app's listing on the device came to.
+    PlayGot(String, PlayGet),
+    /// A toast whose time is up, cleared if it is still the one showing.
+    ToastExpired(String),
 
     // Settings
     Settings(SettingsState),
@@ -170,11 +180,23 @@ pub struct SetupUi {
 pub struct StoreUi {
     pub state: StoreState,
     pub query: String,
-    pub source: Option<SourceId>,
+    /// Google Play unless the user picked another.
+    pub source: SourceId,
+    /// What the shown results are for; `None` on Google Play's front page.
+    pub searched: Option<String>,
     pub results: Vec<StoreApp>,
     pub searching: bool,
     pub ticket: u64,
+    /// Why the last search failed, shown with Try again.
+    pub error: Option<String>,
+    /// Google Play's front page: popular apps and popular games.
+    pub shelves: Vec<StoreShelf>,
+    pub shelves_loading: bool,
+    pub shelves_error: Option<String>,
     pub detail: Option<AppDetail>,
+    /// The app whose page is on its way, and which request that is.
+    pub opening: Option<String>,
+    pub detail_ticket: u64,
     pub jobs: Vec<InstallJob>,
     pub installed: Vec<String>,
     pub message: Option<String>,
@@ -282,6 +304,9 @@ impl App {
         };
         let mut app = app;
         app.ready = mode == "skip";
+        // Google Play's front page is read now, so the Store has it ready when it is opened.
+        app.store.shelves_loading = true;
+        let shelves = perform(&core, |core| async move { core.store_browse(false).await }, Message::StoreShelves);
         // `OPEN_EMULATOR_VIEW` opens on one screen, for checking a screen without clicking to it.
         let opening = match std::env::var("OPEN_EMULATOR_VIEW").unwrap_or_default().as_str() {
             "apps" => app.select(Workspace::Apps),
@@ -303,6 +328,7 @@ impl App {
         };
         let tasks = Task::batch([
             opening,
+            shelves,
             window::oldest().map(Message::Window),
             setup,
             perform(&core, |core| async move { core.settings_state().await }, Message::Settings),
@@ -391,9 +417,11 @@ impl App {
         self.workspace = workspace;
         let load = match workspace {
             Workspace::Apps => perform(&self.core, |core| async move { core.list_apps().await }, Message::Apps),
-            Workspace::Store if self.store.results.is_empty() => Task::batch([
-                self.search(),
+            // The installed list too: an app installed through Play since then reads "Installed".
+            Workspace::Store => Task::batch([
+                self.load_store(),
                 perform(&self.core, |core| async move { core.store_probe_guest(false).await }, Message::StoreState),
+                perform(&self.core, |core| async move { core.list_apps().await }, Message::Apps),
             ]),
             Workspace::Settings => Task::batch([
                 perform(&self.core, |core| async move { core.settings_state().await }, Message::Settings),
@@ -404,10 +432,37 @@ impl App {
         Task::batch([load, self.report_viewport()])
     }
 
+    /// What the store shows on opening: what it already has, or what it still needs.
+    fn load_store(&mut self) -> Task<Message> {
+        if self.store.source == SourceId::Play && self.store.searched.is_none() {
+            return if self.store.shelves.is_empty() { self.load_shelves(false) } else { Task::none() };
+        }
+        if self.store.results.is_empty() && !self.store.searching { self.search() } else { Task::none() }
+    }
+
+    fn load_shelves(&mut self, force: bool) -> Task<Message> {
+        if self.store.shelves_loading {
+            return Task::none();
+        }
+        self.store.shelves_loading = true;
+        self.store.shelves_error = None;
+        perform(&self.core, move |core| async move { core.store_browse(force).await }, Message::StoreShelves)
+    }
+
+    /// Searches the chosen source. Google Play with nothing typed is its front page instead.
     fn search(&mut self) -> Task<Message> {
         self.store.ticket += 1;
-        self.store.searching = true;
+        self.store.error = None;
+        self.store.message = None;
         let (ticket, query, source) = (self.store.ticket, self.store.query.clone(), self.store.source);
+        if source == SourceId::Play && query.trim().is_empty() {
+            self.store.searching = false;
+            self.store.searched = None;
+            self.store.results.clear();
+            return if self.store.shelves.is_empty() { self.load_shelves(false) } else { Task::none() };
+        }
+        self.store.searching = true;
+        self.store.searched = Some(query.clone());
         perform(&self.core, move |core| async move { (ticket, core.store_search(&query, source, None).await) }, |(t, r)| {
             Message::StoreResults(t, r)
         })
@@ -609,39 +664,137 @@ impl App {
             Message::StoreQuery(query) => {
                 self.store.query = query;
                 self.store.detail = None;
-                self.search()
-            }
-            Message::StoreSearch => self.search(),
-            Message::StoreResults(ticket, results) => {
-                if ticket == self.store.ticket {
-                    let icons: Vec<PathBuf> = results.iter().filter_map(|app| app.icon.clone()).collect();
-                    self.remember_images(&icons);
-                    self.store.results = results;
-                    self.store.searching = false;
-                }
-                Task::none()
-            }
-            Message::StoreSource(source) => {
-                self.store.source = source;
-                self.store.detail = None;
-                if source == Some(SourceId::Play) {
+                self.store.opening = None;
+                // Google Play is searched over the network, so when Enter is pressed rather than at
+                // every key; emptying the box goes back to its front page.
+                if self.store.source == SourceId::Play && !self.store.query.trim().is_empty() {
                     return Task::none();
                 }
                 self.search()
             }
-            Message::StoreOpen(source, package) => {
-                perform(&self.core, move |core| async move { core.store_detail(source, &package).await }, Message::StoreDetail)
+            Message::StoreSearch => {
+                self.store.detail = None;
+                self.store.opening = None;
+                self.search()
             }
-            Message::StoreDetail(detail) => {
-                if let Some(detail) = &detail {
-                    let images: Vec<PathBuf> = detail.app.icon.iter().chain(&detail.screenshots).cloned().collect();
-                    self.remember_images(&images);
+            Message::StoreResults(ticket, results) => {
+                if ticket == self.store.ticket {
+                    self.store.searching = false;
+                    match results {
+                        Ok(results) => {
+                            let icons: Vec<PathBuf> = results.iter().filter_map(|app| app.icon.clone()).collect();
+                            self.remember_images(&icons);
+                            self.store.results = results;
+                        }
+                        Err(error) => {
+                            self.store.results.clear();
+                            self.store.error = Some(error);
+                        }
+                    }
                 }
-                self.store.detail = detail;
+                Task::none()
+            }
+            Message::StoreShelves(shelves) => {
+                self.store.shelves_loading = false;
+                match shelves {
+                    Ok(shelves) => {
+                        let icons: Vec<PathBuf> = shelves.iter().flat_map(|shelf| &shelf.apps).filter_map(|app| app.icon.clone()).collect();
+                        self.remember_images(&icons);
+                        self.store.shelves = shelves;
+                        self.store.shelves_error = None;
+                    }
+                    Err(error) => self.store.shelves_error = Some(error),
+                }
+                Task::none()
+            }
+            Message::StoreRetry => {
+                if self.store.source == SourceId::Play && self.store.searched.is_none() { self.load_shelves(true) } else { self.search() }
+            }
+            Message::StoreRefreshIndex => {
+                // Back to "Fetching the catalogue" while it tries again.
+                self.store.state.index_error = None;
+                perform(&self.core, |core| async move { core.store_refresh_index(true).await }, Message::StoreIndexRefreshed)
+            }
+            Message::StoreIndexRefreshed(state) => {
+                self.store.state = state;
+                if self.store.source == SourceId::Fdroid { self.search() } else { Task::none() }
+            }
+            Message::StoreSource(source) => {
+                self.store.source = source;
+                self.store.detail = None;
+                self.store.opening = None;
+                self.store.results.clear();
+                self.search()
+            }
+            Message::StoreOpen(source, package) => {
+                self.store.detail_ticket += 1;
+                self.store.opening = Some(package.clone());
+                self.store.message = None;
+                let ticket = self.store.detail_ticket;
+                perform(&self.core, move |core| async move { (ticket, core.store_detail(source, &package).await) }, |(t, d)| {
+                    Message::StoreDetail(t, d)
+                })
+            }
+            Message::StoreDetail(ticket, detail) => {
+                // A page that arrives after Back, or after another app was opened, is not shown.
+                if ticket != self.store.detail_ticket || self.store.opening.is_none() {
+                    return Task::none();
+                }
+                self.store.opening = None;
+                match detail {
+                    Ok(detail) => {
+                        let images: Vec<PathBuf> = detail.app.icon.iter().chain(&detail.screenshots).cloned().collect();
+                        self.remember_images(&images);
+                        self.store.detail = Some(detail);
+                    }
+                    Err(error) => self.store.message = Some(format!("That app’s page could not be opened. {error}")),
+                }
                 Task::none()
             }
             Message::StoreBack => {
                 self.store.detail = None;
+                self.store.opening = None;
+                Task::none()
+            }
+            Message::StoreInstall(SourceId::Play, package, _) => {
+                self.store.message = None;
+                perform(
+                    &self.core,
+                    move |core| async move {
+                        let outcome = core.play_get(&package).await;
+                        (package, outcome)
+                    },
+                    |(package, outcome)| Message::PlayGot(package, outcome),
+                )
+            }
+            Message::PlayGot(_, outcome) => match outcome {
+                PlayGet::Opened => {
+                    self.workspace = Workspace::Device;
+                    self.show_account = false;
+                    let note = "Google Play is open on the device: press Install there. If Play asks, sign in to Google first.".to_owned();
+                    self.toast = Some(note.clone());
+                    Task::batch([
+                        self.report_viewport(),
+                        Task::perform(tokio::time::sleep(Duration::from_secs(15)), move |()| Message::ToastExpired(note.clone())),
+                    ])
+                }
+                PlayGet::NoPlay => {
+                    self.store.message = Some(NO_PLAY.to_owned());
+                    Task::none()
+                }
+                PlayGet::NotRunning => {
+                    self.store.message = Some("Start the device first: apps from Google Play are installed by the Play Store inside Android.".to_owned());
+                    Task::none()
+                }
+                PlayGet::Failed => {
+                    self.store.message = Some("Google Play didn’t open on the device. Try again.".to_owned());
+                    Task::none()
+                }
+            },
+            Message::ToastExpired(note) => {
+                if self.toast.as_deref() == Some(note.as_str()) {
+                    self.toast = None;
+                }
                 Task::none()
             }
             Message::StoreInstall(source, package, version) => {
@@ -681,21 +834,6 @@ impl App {
                 }
                 Task::none()
             }
-            Message::PlayOpen => perform(&self.core, |core| async move { core.play_open().await }, Message::PlayDone),
-            Message::PlaySearch => {
-                let query = self.store.query.clone();
-                perform(&self.core, move |core| async move { core.play_search(&query).await }, Message::PlayDone)
-            }
-            Message::PlayBack => perform(&self.core, |core| async move { core.play_back().await }, Message::PlayDone),
-            Message::PlayDone(ok) => {
-                if ok {
-                    self.workspace = Workspace::Device;
-                    return self.report_viewport();
-                }
-                self.store.message = Some("Play didn’t open. Start the device, then try again.".into());
-                Task::none()
-            }
-
             Message::Settings(state) => {
                 self.tokens = theme::resolve(state.settings.theme);
                 self.tint_frame();

@@ -1,7 +1,8 @@
 //! Where apps come from and how they reach the guest.
 //!
-//! F-Droid's catalogue, searched locally; app files on this PC, plain or bundled; the Play client,
-//! driven inside the guest; and the installer that downloads, verifies, unpacks and installs.
+//! Google Play's catalogue, read from its website, with installs done by the Play client in the
+//! guest; F-Droid's catalogue, searched locally; app files on this PC, plain or bundled; and the
+//! installer that downloads, verifies, unpacks and installs.
 
 pub mod app_library;
 pub mod bundle;
@@ -9,6 +10,7 @@ pub mod catalog;
 pub mod fdroid;
 pub mod fdroid_index;
 pub mod fetch;
+pub mod google_play;
 pub mod guest_facts;
 pub mod image_cache;
 pub mod installer;

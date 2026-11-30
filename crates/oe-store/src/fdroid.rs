@@ -55,6 +55,9 @@ pub struct FdroidSource {
     /// One refresh at a time; callers that arrive during one share its result.
     refreshing: tokio::sync::Mutex<()>,
     refreshes: AtomicU64,
+    /// Why the last refresh failed, until one succeeds: the store shows it with a way to retry
+    /// instead of waiting on a catalogue that is not coming.
+    last_error: Mutex<Option<String>>,
 }
 
 impl FdroidSource {
@@ -70,6 +73,7 @@ impl FdroidSource {
             loaded: Mutex::new(loaded),
             refreshing: tokio::sync::Mutex::new(()),
             refreshes: AtomicU64::new(0),
+            last_error: Mutex::new(None),
         }
     }
 
@@ -109,6 +113,11 @@ impl FdroidSource {
         self.loaded().index.apps.len()
     }
 
+    /// Why the last refresh failed; `None` once one succeeds.
+    pub fn last_error(&self) -> Option<String> {
+        self.last_error.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).clone()
+    }
+
     /// Fetches the catalogue if it is stale, or always with `force`. Never fails: a stale
     /// catalogue still serves.
     pub async fn refresh(&self, force: bool) {
@@ -122,10 +131,12 @@ impl FdroidSource {
             !loaded.index.apps.is_empty() && (self.now)() - loaded.fetched_at < TTL_MS
         };
         if force || !fresh {
-            if let Err(error) = self.fetch_index().await {
+            let outcome = self.fetch_index().await;
+            if let Err(error) = &outcome {
                 // Keep serving whatever is cached. A refresh failure is not a store failure.
                 self.log(&format!("catalogue refresh failed (serving cache): {}", error.0));
             }
+            *self.last_error.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = outcome.err().map(|error| error.0);
         }
         self.refreshes.fetch_add(1, Ordering::SeqCst);
     }
@@ -213,6 +224,7 @@ impl FdroidSource {
             categories: app.categories.clone(),
             last_updated: app.last_updated,
             anti_features: version.anti_features.clone(),
+            play: None,
         }
     }
 
@@ -408,9 +420,11 @@ mod tests {
         let net = net();
         let fdroid = source(dir.path(), &net);
         fdroid.refresh(false).await;
+        assert_eq!(fdroid.last_error(), None);
         *net.status.lock().unwrap() = 500;
         fdroid.refresh(true).await;
         assert_eq!(fdroid.app_count(), 2);
+        assert_eq!(fdroid.last_error().as_deref(), Some("HTTP 500"), "said, not only logged");
         *net.status.lock().unwrap() = 200;
         *net.body.lock().unwrap() = br#"{"repo":{},"packages":{}}"#.to_vec();
         fdroid.refresh(true).await;

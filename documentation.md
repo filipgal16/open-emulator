@@ -56,7 +56,7 @@ remains.
   oe-core ─ Core API + event stream: setup runner, settings, account, updater
         │
         ├─ oe-engine ─ SDK download, AVDs, adb client, guest shell, SDK engine ─► emulator.exe ─► guest
-        ├─ oe-store ── F-Droid, local files, installer, Play via intents, image cache
+        ├─ oe-store ── Google Play listings, F-Droid, local files, installer, Play via intents, image cache
         ├─ oe-formats  ext4 · AVB · GPT · LP · build.prop · ROM builder · cpio/iso9660/initrd · zip
         └─ oe-win ──── SetParent, process lookup, UAC, registry, services, WMI, DPAPI
 ```
@@ -76,7 +76,7 @@ stream, which is what lets the same logic be tested and driven without a GUI.
 
 | Piece | Network access |
 |---|---|
-| The app | Yes; it is the only thing that fetches: the SDK, the F-Droid catalogue and APKs, icons, update checks |
+| The app | Yes; it is the only thing that fetches: the SDK, Google Play's listings, the F-Droid catalogue and APKs, icons, update checks |
 | Android guest | Isolated VM; reaches the network through the emulator's NAT |
 
 ---
@@ -153,13 +153,30 @@ Everything installed in the guest, from `pm list packages`. Click one to launch 
 
 ### Store
 
-Three sources behind one search box.
+Three sources behind one search box. The Store opens on Google Play.
 
-| Source | Where apps come from | How it renders |
+| Source | Where apps come from | How it installs |
 |---|---|---|
-| **F-Droid** | The published `index-v2.json` catalogue, distilled and searched locally | Native tiles |
-| **Play** | The real Google Play app, running inside the guest | The guest's own window, steered by intents |
-| **Local** | An `.apk`, `.xapk` or `.apks` chosen with **Install from file…** or dropped onto the window | Native tiles |
+| **Google Play** | Google Play's public web pages: popular apps, popular games, search and each app's page | The real Play Store app in the guest, opened at the app with a `market://` intent |
+| **F-Droid** | The published `index-v2.json` catalogue, distilled and searched locally | Downloaded, verified against its SHA-256, installed over adb |
+| **Local** | An `.apk`, `.xapk` or `.apks` chosen with **Install from file…** or dropped onto the window | Installed over adb |
+
+Every wait in the Store ends: a source that cannot be reached shows why, with **Try again**.
+
+#### Google Play
+
+Google publishes no catalogue API, so the listings come from Google Play's own web pages, which need
+no account: `play.google.com/store/apps` for popular apps, `…/apps/category/GAME` for popular games,
+`…/search?q=` and `…/apps/details?id=`, all with `hl=en&gl=US`. Each page carries its data as JSON in
+`AF_initDataCallback` blocks; `oe-store/src/google_play.rs` finds apps in it by their shape rather
+than by position, so a reshuffled page still reads, and a page that stops carrying the data is
+reported as an error rather than shown as an empty store. The front page keeps each page's 30
+most-installed apps and is reused for an hour; search runs when Enter is pressed, not per keystroke.
+
+Nothing is downloaded from Google but listings and pictures. **Install** opens the app's listing in
+the real Play Store on the device, where the user presses Install, so installs, purchases and
+updates are Play's own and no Google account is ever automated. The app tile reads **Installed** once
+the package is on the device.
 
 #### F-Droid
 
@@ -175,21 +192,15 @@ code: "came from the right URL" is a weaker claim than "is the artefact the cata
 > Not yet done: verifying the index's *own* signature (`entry.jar` is JAR-signed and names the
 > index digest). Today the index is trusted over TLS and each APK is checked against it.
 
-#### Play
+#### Play in the guest
 
-There is no Play API client in this codebase and no scraped listings. Google's own client runs in the
-guest; the app steers it with `market://` intents. Wrapping the real client means Play's UI, account
-handling and installs are exactly current because they are Play's, nothing breaks when Google
-changes an interface we were never calling, and no one's Google account is at risk for automating an
-endpoint that forbids it.
-
-It needs the `play` profile: `google_apis_playstore`, the only image shipping `com.android.vending`.
-The Store's Play tab offers a switch to it.
+Installing from Google Play needs the `play` profile: `google_apis_playstore`, the only image
+shipping `com.android.vending`. On any other version an app's page says so, and how to switch.
 
 **Play certification and device spoofing are mutually exclusive.** The Play image is certified
 against its own build fingerprint. Rewriting `build.prop` to impersonate a Pixel produces *"device
-is not Play Protect certified"* and blocks sign-in. The Play tab detects a spoofed fingerprint and
-says so. The Play image is also a user build: `adb root` is refused on it.
+is not Play Protect certified"* and blocks sign-in. A Google Play app's page detects a spoofed
+fingerprint and says so. The Play image is also a user build: `adb root` is refused on it.
 
 #### Local files
 
@@ -495,7 +506,7 @@ crates/
     testdata/
   oe-win/                   every Win32 call
   oe-engine/                the SDK engine, adb client, guest shell, AVDs, SDK download
-  oe-store/                 F-Droid, local bundles, installer, Play intents, image cache
+  oe-store/                 Google Play listings, F-Droid, local bundles, installer, Play intents, image cache
   oe-core/                  setup runner, settings, account, updater, the Core API
   oe-ui/                    the iced GUI -> open-emulator.exe
   oe-vmm/                   open-vmm: interpreter, KVM backend, guest assembler
@@ -559,8 +570,9 @@ work.
 **SmartScreen blocks the installer.** Expected; it is unsigned. **More info → Run anyway**, or sign
 it: see [`PACKAGING.md`](PACKAGING.md#code-signing).
 
-**Store shows nothing / search is empty.** The F-Droid catalogue downloads once on first use. Check
-the network, then reopen the tab.
+**Store says it couldn't load Google Play, or couldn't download the F-Droid catalogue.** Check the
+network, then press **Try again**. *"Google Play sent a page this version cannot read"* means Google
+changed its pages; the app needs an update to read them, and F-Droid and local files still work.
 
 **An install fails digest verification.** Working as intended: the downloaded APK did not match the
 digest F-Droid published. The file is deleted. Retry; if it persists, the mirror is serving something

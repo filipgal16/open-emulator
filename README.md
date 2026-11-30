@@ -122,17 +122,23 @@ Everything installed on the device, as tiles. Click one to launch it.
 
 ### Store
 
-One search box covers three sources. Pick one with the chips above the results, or leave it on
-**All**:
+One search box covers three sources. Pick one with the chips above the results. The Store opens on
+**Google Play**:
 
 | Source | What it is |
 |---|---|
+| **Google Play** | The apps and games people actually use. The Store opens on popular apps and popular games, and searches all of Google Play when you press Enter. Each app has its page: rating, downloads, age rating, price, in-app purchases, screenshots and description. **Install** opens the app in the real Play Store on the device, where you press Install, the same as on a phone; the tile reads **Installed** once it is on the device. That needs the **Play Store** Android version and a Google account signed in on the device. On another version, the app's page tells you to switch. |
 | **F-Droid** | About 5,000 open-source apps. The catalogue is downloaded once and searched on your PC, so results are instant and work offline. An app's page lists F-Droid's warnings about it, such as ads, tracking or non-free parts. Every download is checked against the SHA-256 F-Droid publishes before it reaches the device. |
-| **Play** | The real Google Play Store, running on the device and controlled with `market://` intents. Search results show on the device screen. Needs the **Play Store** Android version; if the current one has no Play Store, the Play tab tells you to switch. |
 | **On this PC** | Press **Install from file**, or drag a file onto the window. It takes `.apk`, plus the `.xapk` and `.apks` bundles that games usually come in. For a bundle, the app picks the parts that match the device's processor and installs them together, OBB game data included. |
 
-An app that needs a newer Android than the device runs is still listed, marked **Unavailable**, and
-its page says why. So you never wait through a long download only to have the install fail.
+Google publishes no catalogue API, so the Google Play listings are read from Google Play's public
+web pages, in English from the US store. If Google changes those pages so that they can no longer be
+read, the Store says so, and F-Droid and files from this PC keep working. Nothing in the Store waits
+forever: if a source can't be reached, it says why and offers **Try again**.
+
+An F-Droid app that needs a newer Android than the device runs is still listed, marked
+**Unavailable**, and its page says why. So you never wait through a long download only to have the
+install fail.
 
 ### Account
 
@@ -271,7 +277,7 @@ Environment variables the app reads:
   oe-core ── Core API and event stream: setup, settings, account, updates
         │
         ├── oe-engine ── emulator.exe, adb protocol, AVDs, SDK download ──► Android emulator ─► guest
-        ├── oe-store  ── F-Droid, local files, installer, Play via intents
+        ├── oe-store  ── Google Play listings, F-Droid, local files, installer, Play via intents
         ├── oe-formats ─ ext4, AVB, GPT, LP, build.prop, ROM builder (pure, no Win32)
         └── oe-win ───── every Win32 call: UAC, registry, DPAPI, WMI, process lookup
 ```
@@ -303,8 +309,8 @@ crates/
                     services, WMI probes, DPAPI, Defender exclusion reads
   oe-engine/        SDK download/verify/extract, licences, AVD creation, adb client, guest shell,
                     the SDK engine (start/stop/status/provision, snapshots), screen mirror, Defender
-  oe-store/         F-Droid catalogue, local app files and bundles, installer, Play via intents,
-                    image cache
+  oe-store/         Google Play listings, F-Droid catalogue, local app files and bundles, installer,
+                    Play via intents, image cache
   oe-core/          first-run setup, settings, account, updater, the Core API and its event stream
   oe-ui/            the iced GUI; builds open-emulator.exe
   oe-vmm/           x86 real-mode interpreter and a KVM backend (Linux); builds open-vmm
