@@ -4,10 +4,13 @@ use std::path::PathBuf;
 
 use oe_formats::js_round;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Default)]
 pub enum SourceId {
     Fdroid,
     Local,
+    /// Google Play: its catalogue, read from its website, and its own Play Store app in the guest,
+    /// which does the installing.
+    #[default]
     Play,
 }
 
@@ -30,7 +33,7 @@ impl SourceId {
         match self {
             SourceId::Fdroid => "F-Droid",
             SourceId::Local => "Local",
-            SourceId::Play => "Play",
+            SourceId::Play => "Google Play",
         }
     }
 
@@ -39,7 +42,7 @@ impl SourceId {
         match self {
             SourceId::Fdroid => "Nothing matched. The catalogue is only free and open-source apps.",
             SourceId::Local => "Choose Install from file, drop an app file onto this window, or put one in android/apps/.",
-            SourceId::Play => "The Play Store runs inside the guest.",
+            SourceId::Play => "Nothing on Google Play matched. Try another name.",
         }
     }
 }
@@ -72,6 +75,44 @@ pub struct StoreApp {
     pub last_updated: i64,
     /// F-Droid anti-feature ids (`Ads`, `Tracking`, `NonFreeNet`…), surfaced rather than hidden.
     pub anti_features: Vec<String>,
+    /// What Google Play says about the app; only Play's apps carry it.
+    pub play: Option<PlayInfo>,
+}
+
+/// What Google Play shows about an app it lists.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct PlayInfo {
+    pub developer: Option<String>,
+    /// As Play prints it: "4.6".
+    pub rating: Option<String>,
+    pub ratings: Option<u64>,
+    /// "100,000,000+".
+    pub installs: Option<String>,
+    /// "$4.99" for a paid app; `None` when it is free.
+    pub price: Option<String>,
+    pub content_rating: Option<String>,
+    /// "$0.40 - $199.99 per item" when the app sells things inside it.
+    pub in_app_purchases: Option<String>,
+}
+
+/// A titled row of apps on the store's front page.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StoreShelf {
+    pub title: String,
+    pub apps: Vec<StoreApp>,
+}
+
+/// What asking Google Play to install an app came to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PlayGet {
+    /// The app's listing is open in the Play Store on the device, for the user to press Install.
+    Opened,
+    /// This Android version has no Play Store.
+    NoPlay,
+    /// The device is not running.
+    NotRunning,
+    /// The Play Store did not open.
+    Failed,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -138,6 +179,8 @@ pub struct InstallJob {
 pub struct StoreState {
     /// Whether the F-Droid catalogue has been distilled and is searchable.
     pub index_ready: bool,
+    /// Why the last F-Droid catalogue download failed; `None` once one succeeds.
+    pub index_error: Option<String>,
     pub index_updated_at: Option<i64>,
     pub index_app_count: usize,
     /// `None` until the guest has been asked. Installs stay disabled while it is unknown.
@@ -213,6 +256,7 @@ mod tests {
             categories: Vec::new(),
             last_updated: 0,
             anti_features: Vec::new(),
+            play: None,
         }
     }
 

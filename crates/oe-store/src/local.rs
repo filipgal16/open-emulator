@@ -106,6 +106,7 @@ impl LocalSource {
             categories: Vec::new(),
             last_updated: file.mtime,
             anti_features: Vec::new(),
+            play: None,
         }
     }
 

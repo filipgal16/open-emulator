@@ -1,8 +1,8 @@
-//! The searchable sources behind one search box.
+//! The searchable sources behind one search box: Google Play, F-Droid and the files on this PC.
 //!
-//! Play is deliberately absent: it has no catalogue to query from here; the real client does its
-//! own searching inside the guest, so mixing it in would mean inventing listings we cannot
-//! actually produce.
+//! The store searches one source at a time, through [`Catalog::search_in`], so a source that cannot
+//! answer says why. Searching them all at once, which hides a broken source behind the others,
+//! remains for callers that want it.
 
 use std::sync::Arc;
 
@@ -10,6 +10,7 @@ use futures_util::future::join_all;
 
 use crate::source::{AppSource, DownloadSpec};
 use crate::types::{AppDetail, SourceId, StoreApp};
+use crate::Result;
 
 pub struct Catalog {
     sources: Vec<Arc<dyn AppSource>>,
@@ -26,6 +27,14 @@ impl Catalog {
 
     fn source(&self, id: SourceId) -> Option<&Arc<dyn AppSource>> {
         self.sources.iter().find(|source| source.id() == id)
+    }
+
+    /// One source's matches, or why it could not answer. An unknown source has none.
+    pub async fn search_in(&self, id: SourceId, query: &str, guest_sdk: Option<u32>, limit: usize) -> Result<Vec<StoreApp>> {
+        match self.source(id) {
+            Some(source) => source.search(query, guest_sdk, limit).await,
+            None => Ok(Vec::new()),
+        }
     }
 
     /// `source` `None` searches every catalogue source at once.
@@ -103,6 +112,7 @@ mod tests {
             categories: Vec::new(),
             last_updated: 0,
             anti_features: Vec::new(),
+            play: None,
         }
     }
 
@@ -151,6 +161,15 @@ mod tests {
         let broken = Arc::new(Fake { id: SourceId::Fdroid, count: 5, broken: true, asked_sdk: Mutex::new(Vec::new()) });
         let catalog = Catalog::new(vec![broken, fake(SourceId::Local, 2)]);
         assert_eq!(catalog.search("", None, None, 10).await.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn searched_on_its_own_a_broken_source_says_so() {
+        let broken = Arc::new(Fake { id: SourceId::Play, count: 5, broken: true, asked_sdk: Mutex::new(Vec::new()) });
+        let catalog = Catalog::new(vec![broken, fake(SourceId::Local, 2)]);
+        assert_eq!(catalog.search_in(SourceId::Play, "", None, 10).await.unwrap_err().0, "down");
+        assert_eq!(catalog.search_in(SourceId::Local, "", None, 10).await.unwrap().len(), 2);
+        assert!(catalog.search_in(SourceId::Fdroid, "", None, 10).await.unwrap().is_empty(), "not registered: nothing");
     }
 
     #[tokio::test]

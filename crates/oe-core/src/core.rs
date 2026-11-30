@@ -24,7 +24,7 @@ use oe_engine::sdk::sdk_engine::{Performance, SdkEngine, SdkEngineOptions};
 use oe_engine::{CommandResult, LogHandler, LogStream};
 use oe_store::app_library::InstalledApp;
 use oe_store::store::{Store, StoreEvent, StorePaths};
-use oe_store::types::{AppDetail, InstallJob, SourceId, StoreApp, StoreState};
+use oe_store::types::{AppDetail, InstallJob, PlayGet, SourceId, StoreApp, StoreShelf, StoreState};
 use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver, UnboundedSender};
 
 use crate::account::{Account, AccountState, FillField, FillResult};
@@ -787,12 +787,23 @@ impl Core {
         self.store.refresh_index(force).await
     }
 
-    pub async fn store_search(&self, query: &str, source: Option<SourceId>, limit: Option<usize>) -> Vec<StoreApp> {
-        self.store.search(query, source, limit).await
+    /// Google Play's front page, popular apps and popular games, or why it could not be had.
+    pub async fn store_browse(&self, force: bool) -> std::result::Result<Vec<StoreShelf>, String> {
+        self.store.browse(force).await.map_err(|error| error.0)
     }
 
-    pub async fn store_detail(&self, source: SourceId, package_name: &str) -> Option<AppDetail> {
-        self.store.detail(source, package_name).await
+    /// One source's matches, or why it could not answer.
+    pub async fn store_search(&self, query: &str, source: SourceId, limit: Option<usize>) -> std::result::Result<Vec<StoreApp>, String> {
+        self.store.search(query, source, limit).await.map_err(|error| error.0)
+    }
+
+    pub async fn store_detail(&self, source: SourceId, package_name: &str) -> std::result::Result<AppDetail, String> {
+        self.store.detail(source, package_name).await.map_err(|error| error.0)
+    }
+
+    /// Opens a Google Play app's listing in the Play Store on the device, where the user installs it.
+    pub async fn play_get(&self, package_name: &str) -> PlayGet {
+        self.store.play_get(package_name).await
     }
 
     pub async fn store_install(&self, source: SourceId, package_name: &str, version_code: Option<i64>) -> Option<InstallJob> {
@@ -806,23 +817,6 @@ impl Core {
     /// App files already on this PC: dropped on the window, or chosen. One job per file.
     pub async fn store_install_files(&self, paths: &[PathBuf]) -> Vec<InstallJob> {
         self.store.install_files(paths).await
-    }
-
-    pub async fn play_open(&self) -> bool {
-        self.store.play().open().await
-    }
-
-    pub async fn play_search(&self, query: &str) -> bool {
-        let query: String = query.chars().take(200).collect();
-        self.store.play().search(&query).await
-    }
-
-    pub async fn play_details(&self, package_name: &str) -> bool {
-        self.store.play().details(package_name).await
-    }
-
-    pub async fn play_back(&self) -> bool {
-        self.store.play().back().await
     }
 
     // ── Account ──────────────────────────────────────────────────────────────────────────────
