@@ -168,9 +168,9 @@ impl SdkEngine {
 
     /// The identity the guest reports as, with the user's interface size laid over its panel.
     ///
-    /// The density is the one part of the panel worth exposing. The window decides the pixels (the
-    /// display follows it), and what is left is how many of them a button takes, which is what a
-    /// person means by "make everything bigger".
+    /// The density is the one part of the panel worth exposing. The pixels are the device's own
+    /// (the app scales the whole panel to fit its window), and what is left is how many of them a
+    /// button takes, which is what a person means by "make everything bigger".
     pub fn device(&self) -> Result<DeviceIdentity> {
         let options = &self.shared.options;
         let name = options.device.as_ref().map_or_else(|| "generic".to_owned(), |device| device());
