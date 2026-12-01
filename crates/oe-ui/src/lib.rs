@@ -5,5 +5,6 @@ pub mod icons;
 pub mod keys;
 pub mod mapping;
 pub mod probe;
+pub mod screen;
 pub mod theme;
 pub mod views;
