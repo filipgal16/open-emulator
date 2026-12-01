@@ -101,8 +101,8 @@ ratio and is centred in the pane, the way a phone sits on a desk, and it grows a
 window. If an older version left a display size set inside the device, which would shrink Android to
 a strip in the middle of its screen, the app clears it the first time the device shows.
 
-Mouse and keyboard go back over the same connection, so a tap reaches Android in about a fifth of a
-millisecond. Press, drag and let go as on a touch screen. The mouse wheel scrolls, and typing goes
+Mouse and keyboard go back over the same gRPC service, so a tap reaches Android in about a fifth of
+a millisecond. Press, drag and let go as on a touch screen. The mouse wheel scrolls, and typing goes
 to the field that has focus in Android.
 
 To use the emulator's own window instead, with its toolbar down the side, turn on **Show the
@@ -110,7 +110,37 @@ emulator's own window** in Settings → Display. If the gRPC service cannot be r
 back to mirroring the screen from screenshots, a few frames a second.
 
 A tool rail beside the display holds Back, Home, Recents, Fullscreen, Rotate, Screenshot,
-Volume down and up, and Power.
+Key mapping, Macros, Volume down and up, and Power.
+
+### Key mapping
+
+Play a game's on-screen buttons from the keyboard, the way LDPlayer and BlueStacks do. The keyboard
+button on the tool rail opens the editor beside the screen:
+
+- **A key on a button**: click the spot on Android's screen, then press the key. A badge with the
+  key's name marks the spot. Holding the key holds a finger there, so long presses work, and so do
+  several keys at once.
+- **A movement stick**: **+ WASD stick** or **+ Arrow stick**. Its finger lands on the stick's centre
+  and slides toward the keys you hold, diagonals included, then lifts when you let go. Drag it onto
+  the game's stick; **−** and **+** set how far it reaches.
+- Drag a badge to move it. Click one, then press another key to change it, or Delete to remove it.
+  **Clear** removes all of the app's keys, after a second click.
+
+Each app keeps its own keys, saved as soon as they change; the app checks which one is on the screen
+every few seconds while it shows. **Alt+K** turns mapping on and off, and **Show keys on the
+screen** hides the badges while keeping the keys. Keys that are not mapped still type into Android,
+and the Alt shortcuts stay the app's. When the window loses the keyboard, every finger the keys hold
+comes off, so none is ever left down.
+
+### Macros
+
+The record button on the tool rail opens **Macros**. **Record** takes in what you do on the screen,
+with its timing: taps, drags, the mouse wheel, typing, mapped keys, and the rail's buttons. **Stop
+recording** keeps it as a new macro.
+
+A macro plays once, five times, or until you stop it. While it runs, its **Play** turns into
+**Stop**. Give it a key from F1 to F12 to start and stop it from the keyboard. Rename one by typing
+over its name. Macros are kept on this PC and work in any app.
 
 ### Apps
 
@@ -185,7 +215,10 @@ effect the next time the device starts.
 |---|---|
 | Alt+1 to Alt+4 | Device, Apps, Store, Settings |
 | Alt+S | Starts or stops the device |
+| Alt+A | Account |
 | Alt+← | Android Back |
+| Alt+K | Turns key mapping on or off |
+| F1 to F12 | Plays or stops the macro on that key |
 | Esc | Closes the open panel or menu, or leaves fullscreen |
 
 ### Updates
@@ -285,7 +318,9 @@ That is the protocol Android Studio's built-in emulator uses. `oe-engine/src/grp
 HTTP/2 directly, with no code generator. The port and the access token come from the discovery file
 each emulator writes for itself. `streamScreenshot` delivers a frame each time the display changes,
 and only the newest one is kept, so a busy moment drops frames instead of building a backlog.
-`sendMouse`, `sendKey` and `injectWheel` carry input back.
+`sendTouch`, `sendKey` and `injectWheel` carry input back. Every input goes through one queue, over
+a connection of its own, so a finger's release never overtakes its press; the mouse, the mapped
+keys and a playing macro are each fingers of their own, so they can be down together.
 
 For everything else the app talks to the guest through its own adb client, which speaks adb's
 socket protocol directly. It starts `adb.exe` only to start the adb server, to install apps and to
@@ -307,7 +342,8 @@ crates/
                     the SDK engine (start/stop/status/provision, snapshots), screen mirror, Defender
   oe-store/         Google Play listings, F-Droid catalogue, local app files and bundles, installer,
                     Play via intents, image cache
-  oe-core/          first-run setup, settings, account, updater, the Core API and its event stream
+  oe-core/          first-run setup, settings, account, updater, key mapping, macros and the input
+                    queue, the Core API and its event stream
   oe-ui/            the iced GUI; builds open-emulator.exe
   oe-vmm/           x86 real-mode interpreter and a KVM backend (Linux); builds open-vmm
 xtask/              cargo xtask: dist, rom-build, rom-check, wallpaper, icon, bench, ...
@@ -325,7 +361,7 @@ Unchanged from the Electron version, so an upgrade finds everything where it was
 | Where | What |
 |---|---|
 | `%LOCALAPPDATA%\Programs\open-emulator` | The installed app |
-| `%APPDATA%\open-emulator` | `settings.json`, `device.json`, `account.json`, store caches |
+| `%APPDATA%\open-emulator` | `settings.json`, `device.json`, `account.json`, `keymaps.json`, `macros.json`, store caches |
 | `%LOCALAPPDATA%\open-emulator`, or `open-emulator` in the folder chosen in Settings | The Android SDK, AVDs, state and ROMs |
 
 Uninstalling removes the app and leaves all of the data.

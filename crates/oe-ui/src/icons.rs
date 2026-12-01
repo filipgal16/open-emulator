@@ -29,6 +29,13 @@ pub enum Icon {
     Brand,
     Folder,
     ArrowRight,
+    Keyboard,
+    Record,
+    Play,
+    Stop,
+    Trash,
+    Plus,
+    Minus,
 }
 
 impl Icon {
@@ -69,6 +76,15 @@ impl Icon {
             Icon::Brand => r#"<rect x="6.5" y="2.5" width="11" height="19" rx="3"/><path d="M10.5 5.5h3"/>"#,
             Icon::Folder => r#"<path d="M20 20a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.69-.9L9.6 3.9A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2Z"/>"#,
             Icon::ArrowRight => r#"<path d="M5 12h14"/><path d="m12 5 7 7-7 7"/>"#,
+            Icon::Keyboard => {
+                r#"<rect width="20" height="16" x="2" y="4" rx="2"/><path d="M6 8h.01"/><path d="M10 8h.01"/><path d="M14 8h.01"/><path d="M18 8h.01"/><path d="M8 12h.01"/><path d="M12 12h.01"/><path d="M16 12h.01"/><path d="M7 16h10"/>"#
+            }
+            Icon::Record => r#"<circle cx="12" cy="12" r="10"/><circle cx="12" cy="12" r="4"/>"#,
+            Icon::Play => r#"<polygon points="6 3 20 12 6 21 6 3"/>"#,
+            Icon::Stop => r#"<rect width="14" height="14" x="5" y="5" rx="2"/>"#,
+            Icon::Trash => r#"<path d="M3 6h18"/><path d="M19 6v14c0 1-1 2-2 2H7c-1 0-2-1-2-2V6"/><path d="M8 6V4c0-1 1-2 2-2h4c1 0 2 1 2 2v2"/>"#,
+            Icon::Plus => r#"<path d="M5 12h14"/><path d="M12 5v14"/>"#,
+            Icon::Minus => r#"<path d="M5 12h14"/>"#,
         }
     }
 

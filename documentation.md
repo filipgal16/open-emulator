@@ -137,7 +137,8 @@ multi-gigabyte download during development.
 
 The title bar holds the **Device / Apps / Store / Settings** tabs, the account chip, the Android
 version menu, and start and stop. A tool rail beside the screen holds back, home and recents,
-fullscreen, rotate, screenshot, volume and power.
+fullscreen, rotate, screenshot, key mapping, macros, volume and power. The key mapping and macros
+buttons sit on a tile while what they control is at work.
 
 ### Device
 
@@ -146,6 +147,56 @@ stretched: the emulator's Qt window corrects any other size, and when it does it
 window by its parent's origin. The window is handed back to the emulator when the app closes, rather
 than being destroyed with the app's window. Where there is no window to embed, the engine's screen
 mirror shows the guest frame by frame instead, and clicks are sent as taps.
+
+**Input.** Everything the app sends the guest goes through one queue in `oe-core` (`input.rs`), in
+order, over a gRPC connection of its own, so input outlives the screen stream when the Device tab is
+left. Touches are `sendTouch` events with an identifier per finger: the mouse is finger 0, mapped
+taps take 1 to 8, movement sticks 9 and 10, and a playing macro its own range from 20 up, so all of
+them can be down at once. A finger stays down at least 50 ms, so a quick key tap is still seen by a
+game that reads the screen once a frame; fingers held for minutes are sent again every 60 s, before
+the emulator's 120 s expiry would lift them. A press on the bars beside the picture is not a touch.
+
+### Key mapping
+
+`oe-core/src/keymap.rs`. A map is a list of controls per app, keyed by package name, with places
+stored as fractions of the display so a map survives another panel size:
+
+| Control | Keys | Touches |
+|---|---|---|
+| Tap | Any one key | A finger down at the spot while the key is held |
+| Joystick | WASD or the arrows | A finger lands on the centre, slides one frame later toward the keys held (diagonals normalised to the radius), lifts when none is; opposite keys cancel |
+
+The app on the screen comes from `dumpsys activity activities` (the resumed activity's package),
+polled every 3 s while the Device tab shows and a map or the editor is in use. When it changes, or
+the map changes, or the window loses the keyboard, every finger the map holds is lifted. Key routing
+on the Device tab, first match wins: Alt+K and the other Alt shortcuts; Esc; the editor while open,
+or a macro waiting for its key; a macro's F-key; a mapped key; otherwise the key types into Android. A key's release always reaches
+the map, so a finger never stays down because mapping was turned off mid-press.
+
+The editor (`oe-ui/src/mapping.rs`, `views/controls.rs`) draws the badges on a canvas over the
+screen. With the editor open, a click on the screen places a new key, a drag moves one, a click
+selects one; Delete removes it and any other key rebinds it. A key already used on the screen, or by
+a macro, is refused with a note. Outside the editor the canvas only draws and every click goes
+through to Android.
+
+Saved in `keymaps.json`: `{ "enabled", "showOnScreen", "apps": { "<package>": [controls] } }`. A
+control that does not parse is skipped rather than costing the rest of the file; an unreadable file
+is kept beside it as `keymaps.json.bad`.
+
+### Macros
+
+`oe-core/src/macros.rs`. A recording takes in everything the user sends through the input queue
+(touches as fractions of the display, keys, typed text, the rail's buttons, the wheel), each with
+its time from the start; played-back input is never recorded. Stopping a recording ends it with a
+lift for any finger still down, and saves the macro.
+
+Playback replays the steps on their recorded times, through the same queue, for 1, 5, or an
+unlimited number of rounds; a round lasts the recording's full length, and every finger is lifted
+between rounds and when playback stops. One macro plays at a time, and none while recording. F1 to
+F12 can be bound to a macro: the key starts it, and pressing it again stops it.
+
+Saved in `macros.json`: `{ "macros": [{ "id", "name", "hotkey", "repeat" (0 = until stopped),
+"lengthMs", "steps": [{ "atMs", "input" }] }] }`.
 
 ### Apps
 
@@ -486,7 +537,7 @@ is public, decide soon.
 | Where | What |
 |---|---|
 | `%LOCALAPPDATA%\Programs\open-emulator` | The installed app, with the `android\` data it reads |
-| `%APPDATA%\open-emulator` | `settings.json`, `device.json`, `account.json`, the F-Droid and image caches |
+| `%APPDATA%\open-emulator` | `settings.json`, `device.json`, `account.json`, `keymaps.json`, `macros.json`, the F-Droid and image caches |
 | `%LOCALAPPDATA%\open-emulator`, or the folder chosen in Settings | SDK, AVDs, state, ROMs |
 
 ### Build
@@ -507,7 +558,8 @@ crates/
   oe-win/                   every Win32 call
   oe-engine/                the SDK engine, adb client, guest shell, AVDs, SDK download
   oe-store/                 Google Play listings, F-Droid, local bundles, installer, Play intents, image cache
-  oe-core/                  setup runner, settings, account, updater, the Core API
+  oe-core/                  setup runner, settings, account, updater, input queue, key mapping,
+                            macros, the Core API
   oe-ui/                    the iced GUI -> open-emulator.exe
   oe-vmm/                   open-vmm: interpreter, KVM backend, guest assembler
 xtask/                      cargo xtask commands

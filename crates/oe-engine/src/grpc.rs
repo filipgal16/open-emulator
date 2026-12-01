@@ -3,8 +3,8 @@
 //! The app draws Android itself. The emulator runs without a window of its own (`-qt-hide-window`)
 //! and serves its screen and its input over the gRPC service in `emulator_controller.proto`, which
 //! ships in the SDK's `emulator/lib`: `streamScreenshot` delivers a frame each time the display
-//! changes, and `sendMouse`, `sendKey` and `injectWheel` carry input back. It is the same protocol
-//! Android Studio's embedded emulator uses.
+//! changes, and `sendTouch` (several fingers at once), `sendKey` and `injectWheel` carry input back.
+//! It is the same protocol Android Studio's embedded emulator uses.
 //!
 //! Only the handful of messages the app needs are encoded here, by hand. Their protobuf wire form
 //! is a few varints and byte strings, which costs less than a code generator, its build step and a
@@ -41,6 +41,16 @@ pub struct Frame {
 
 /// `sendMouse`'s buttons: the primary one is a finger on the screen.
 pub const BUTTON_PRIMARY: i32 = 1;
+
+/// One finger for `sendTouch`, in display pixels. `id` tells the fingers apart while they are down;
+/// a `pressure` above 0 puts the finger down or moves it, and 0 lifts it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TouchPoint {
+    pub id: i32,
+    pub x: i32,
+    pub y: i32,
+    pub pressure: i32,
+}
 
 /// A connection to one emulator's gRPC port. Cheap to clone; clones share the connection.
 #[derive(Clone)]
@@ -131,6 +141,12 @@ impl EmulatorGrpc {
     /// A mouse wheel turn: 120 units is one click. Positive `dy` scrolls up.
     pub async fn send_wheel(&self, dy: i32) -> Result<()> {
         self.unary("injectWheel", wheel_event(0, dy)).await
+    }
+
+    /// Fingers on the screen, several at once. The emulator tracks up to ten, maps each `id` to a
+    /// free slot of its own, and lifts a finger nobody has updated for 120 s.
+    pub async fn send_touch(&self, touches: &[TouchPoint]) -> Result<()> {
+        self.unary("sendTouch", touch_event(touches)).await
     }
 
     /// One frame of the display, now, whether or not anything has changed: the stream below only
@@ -320,6 +336,28 @@ fn keyboard_text(text: &str) -> Bytes {
     out.freeze()
 }
 
+/// An embedded message, written even when it is empty: a finger at (0, 0) with id 0 and pressure 0
+/// has every field at its default, and is still a finger to lift.
+fn put_message(out: &mut BytesMut, field: u32, message: &[u8]) {
+    put_key(out, field, 2);
+    put_varint(out, message.len() as u64);
+    out.extend_from_slice(message);
+}
+
+/// `TouchEvent { repeated Touch touches = 1 }`, `Touch { x = 1, y = 2, identifier = 3, pressure = 4 }`.
+fn touch_event(touches: &[TouchPoint]) -> Bytes {
+    let mut out = BytesMut::new();
+    for point in touches {
+        let mut touch = BytesMut::new();
+        put_int32(&mut touch, 1, point.x);
+        put_int32(&mut touch, 2, point.y);
+        put_int32(&mut touch, 3, point.id);
+        put_int32(&mut touch, 4, point.pressure);
+        put_message(&mut out, 1, &touch);
+    }
+    out.freeze()
+}
+
 fn wheel_event(dx: i32, dy: i32) -> Bytes {
     let mut out = BytesMut::new();
     put_int32(&mut out, 1, dx);
@@ -451,6 +489,14 @@ mod tests {
         assert_eq!(wheel_event(0, -120).len(), 1 + 10);
         // ImageFormat { format: RGBA8888, width: 360, height: 640 }.
         assert_eq!(&image_format(360, 640)[..], &[0x08, 0x01, 0x18, 0xe8, 0x02, 0x20, 0x80, 0x05]);
+    }
+
+    #[test]
+    fn touches_encode_every_finger_even_one_with_every_field_at_zero() {
+        let event = touch_event(&[TouchPoint { id: 1, x: 300, y: 2, pressure: 512 }, TouchPoint { id: 0, x: 0, y: 0, pressure: 0 }]);
+        // Touch { x: 300, y: 2, identifier: 1, pressure: 512 }, then an empty Touch: the lift of
+        // finger 0 at (0, 0), which must still be sent.
+        assert_eq!(&event[..], &[0x0a, 0x0a, 0x08, 0xac, 0x02, 0x10, 0x02, 0x18, 0x01, 0x20, 0x80, 0x04, 0x0a, 0x00]);
     }
 
     #[test]

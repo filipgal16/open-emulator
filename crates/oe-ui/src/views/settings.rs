@@ -309,6 +309,8 @@ fn shortcuts(t: Tokens) -> Element<'static, Message> {
         (&["Alt", "S"][..], "Start or stop the device"),
         (&["Alt", "A"][..], "Account"),
         (&["Alt", "←"][..], "Android Back"),
+        (&["Alt", "K"][..], "Turn key mapping on or off"),
+        (&["F1–F12"][..], "Play or stop the macro on that key"),
         (&["Esc"][..], "Close the current panel, menu, or fullscreen"),
     ] {
         list = list.push(row![container(keys(t, combo)).width(90), quiet(t, what)].spacing(12).align_y(Alignment::Center));
