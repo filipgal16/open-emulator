@@ -6,19 +6,15 @@ out of your way.
 
 No terminal. No configuration. Double-click, wait once, use Android.
 
-> **Status: this is 0.3.0, the Rust rewrite, and it is not released yet.** It lives on the
-> `rust-rewrite` branch. The [latest release](https://github.com/filipgal16/open-emulator/releases/latest)
-> is still 0.2.0, the Electron app.
+> **Status: 0.3.1 is the current release.** It is the Rust rewrite, which replaced the Electron app
+> (0.2.0 and older). Get it from the
+> [latest release](https://github.com/filipgal16/open-emulator/releases/latest).
 >
-> CI runs the whole test suite on Windows and the `oe-vmm` tests on Linux, and both pass. Not yet
-> done with this build: booting Android end to end on real hardware, building the installer, and
-> upgrading an Electron install to it.
+> CI runs the whole test suite on Windows and the `oe-vmm` tests on Linux, and both pass.
 
 ---
 
 ## Download
-
-0.3.0 has no installer yet. To try it, [build it from source](#building-from-source).
 
 From 0.3.0 on, each [release](https://github.com/filipgal16/open-emulator/releases) carries
 **`open-emulator-Setup-<version>.exe`**:
