@@ -1,8 +1,8 @@
 //! The device pane: Android's screen, drawn here from the emulator's stream, when it is showing;
 //! otherwise Graphite's hero, saying where the device is and what to do about it.
 
-use iced::widget::{canvas, column, container, image, mouse_area, row, space, text, Row, Stack};
-use iced::{Alignment, ContentFit, Element, Length};
+use iced::widget::{canvas, column, container, mouse_area, row, space, text, Row, Stack};
+use iced::{Alignment, Element, Length};
 use oe_core::device::{DeviceState, EmuPhase};
 
 use super::controls::{self, KeyOverlay};
@@ -11,6 +11,7 @@ use crate::app::{App, Message};
 use crate::mapping::Panel;
 use crate::icons::neon_mark;
 use crate::probe::probe;
+use crate::screen::screen;
 use crate::theme::{self, Kind, Tokens};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -84,7 +85,9 @@ pub fn view(app: &App) -> Element<'_, Message> {
     // Nothing is drawn over an embedded guest: its window is on top of anything here anyway.
     if !app.embedded {
         let overlay: Element<'_, Message> = match &app.frame {
-            Some((handle, _, _)) if app.mirroring => mouse_area(image(handle.clone()).content_fit(ContentFit::Contain).width(Length::Fill).height(Length::Fill))
+            // Each new frame is put on the graphics card as the window draws it, so the picture
+            // never goes missing while a frame is on its way: see `crate::screen`.
+            Some((handle, width, height)) if app.mirroring => mouse_area(screen(handle.clone(), *width, *height))
                 .on_move(Message::PointerMoved)
                 .on_press(Message::PointerDown)
                 .on_release(Message::PointerUp)

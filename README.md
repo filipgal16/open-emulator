@@ -317,7 +317,9 @@ its screen and input over the gRPC service described by `emulator_controller.pro
 That is the protocol Android Studio's built-in emulator uses. `oe-engine/src/grpc.rs` speaks it over
 HTTP/2 directly, with no code generator. The port and the access token come from the discovery file
 each emulator writes for itself. `streamScreenshot` delivers a frame each time the display changes,
-and only the newest one is kept, so a busy moment drops frames instead of building a backlog.
+and only the newest one is kept, so a busy moment drops frames instead of building a backlog. The
+app copies each new frame to the graphics card itself, just before drawing it, rather than leaving
+that to a background upload, so the picture never blinks to black while a frame is on its way.
 `sendTouch`, `sendKey` and `injectWheel` carry input back. Every input goes through one queue, over
 a connection of its own, so a finger's release never overtakes its press; the mouse, the mapped
 keys and a playing macro are each fingers of their own, so they can be down together.
