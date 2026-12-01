@@ -14,7 +14,8 @@ use oe_engine::defender::{self, ExclusionState};
 use oe_engine::download::MessageHandler;
 use oe_engine::engine::AndroidEngine;
 use oe_engine::env_file::{load_device, load_profile};
-use oe_engine::grpc::{self, EmulatorGrpc, Frame, KeyAction, BUTTON_PRIMARY};
+use oe_engine::engine::BoxFuture;
+use oe_engine::grpc::{self, EmulatorGrpc, Frame, KeyAction, TouchPoint};
 use oe_engine::host::{tune_for_host, HostFacts, TuningOverrides};
 use oe_engine::layout::{native_root, SdkLayout};
 use oe_engine::mirror::{EngineMirror, DEFAULT_INTERVAL};
@@ -30,6 +31,10 @@ use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver, UnboundedSender};
 use crate::account::{Account, AccountState, FillField, FillResult};
 use crate::device::{parse_status, DevicePrefsStore, DeviceState, EmuPhase, StatusReport};
 use crate::display::GuestDisplay;
+use crate::input::{Action, Connect, InputPump};
+use crate::json_store::JsonStore;
+use crate::keymap::{foreground_package, KeyMapper, KeyMaps};
+use crate::macros::{Held, Injector, Macro, Macros, PLAYBACK_FINGERS};
 use crate::settings::{move_download_root, storage_usage, Settings, SettingsStore, StorageUsage};
 use crate::setup::{SetupRunner, SetupStepStatus};
 use crate::setup_steps::{build_native_steps, NativeSetupContext};
@@ -53,6 +58,8 @@ pub enum CoreEvent {
     Update(UpdateState),
     /// The setup download's progress, in bytes.
     SetupProgress(u64, u64),
+    /// The macro now playing, or `None` once playback ends or stops.
+    MacroPlaying(Option<String>),
 }
 
 /// Where the app keeps things.
@@ -149,6 +156,15 @@ pub struct Core {
     device_prefs: DevicePrefsStore,
     /// Keeps Android at its whole panel, which is what the pane draws: see [`GuestDisplay`].
     display: GuestDisplay,
+    /// Every input sent to the guest, in order, over a connection of its own: see [`InputPump`].
+    input: InputPump,
+    keymaps: JsonStore<KeyMaps>,
+    mapper: Mutex<KeyMapper>,
+    /// The app on the screen, by package: whose key map is in force.
+    foreground: Mutex<Option<String>>,
+    macros: JsonStore<Macros>,
+    /// The macro playing, and the task playing it.
+    player: Mutex<Option<(String, tokio::task::JoinHandle<()>)>>,
     mirror: Mutex<Option<EngineMirror>>,
     /// The emulator's screen over gRPC, drawn by the app itself: see [`Core::start_mirror`].
     native: Arc<Mutex<Option<NativeDisplay>>>,
@@ -264,8 +280,30 @@ impl Core {
             }
         }));
 
+        // Input reaches the guest over a gRPC connection of its own, found the way the screen's is.
+        let input = {
+            let (home, adb) = (layout.root.join("home").join(".android"), client.clone());
+            let connect: Connect = Arc::new(move || {
+                let (home, adb) = (home.clone(), adb.clone());
+                Box::pin(async move {
+                    let (port, token) = grpc::discover("OpenEmulator_", Some(&home))?;
+                    let grpc = EmulatorGrpc::connect(port, token).await.ok()?;
+                    Some(Arc::new(GuestInput { grpc, adb }) as Arc<dyn Injector>)
+                })
+            });
+            InputPump::start(connect)
+        };
+        let keymaps = JsonStore::new(paths.user_data.join("keymaps.json"));
+        let macros = JsonStore::new(paths.user_data.join("macros.json"));
+
         let core = Arc::new(Core {
             display: GuestDisplay::new(client.clone()).with_log(log.clone()),
+            input,
+            keymaps,
+            mapper: Mutex::default(),
+            foreground: Mutex::default(),
+            macros,
+            player: Mutex::default(),
             #[cfg(windows)]
             guest: Arc::new(Mutex::new(
                 oe_win::guest_window::GuestWindow::new(oe_win::window::Win32Embed).with_log(|line| println!("[guest-window] {line}")),
@@ -435,10 +473,20 @@ impl Core {
         self.guest.lock().unwrap_or_else(|p| p.into_inner()).detach();
     }
 
+    /// A guest is starting or stopping: nothing about the last one carries over to the next.
+    fn forget_guest(&self) {
+        self.display.forget();
+        self.macro_stop();
+        // Its fingers went with it; the next guest starts with none down.
+        let _ = self.mapper.lock().unwrap_or_else(|p| p.into_inner()).release_all();
+        self.input.reset();
+        *self.foreground.lock().unwrap_or_else(|p| p.into_inner()) = None;
+    }
+
     pub async fn device_start(self: &Arc<Self>) -> DeviceState {
         let core = self.clone();
         self.run_device_action(EmuPhase::Starting, |on_log| async move {
-            core.display.forget();
+            core.forget_guest();
             core.detach_guest();
             let started = core.client.start(on_log, false).await;
             core.client.key("KEYCODE_WAKEUP").await;
@@ -450,7 +498,7 @@ impl Core {
     pub async fn device_stop(self: &Arc<Self>) -> DeviceState {
         let core = self.clone();
         self.run_device_action(EmuPhase::Stopping, |on_log| async move {
-            core.display.forget();
+            core.forget_guest();
             core.detach_guest();
             core.client.stop(on_log).await;
             Ok(())
@@ -463,7 +511,7 @@ impl Core {
         let core = self.clone();
         self.run_device_action(EmuPhase::Starting, |on_log| async move {
             // A first boot is a new guest, whatever was checked before it.
-            core.display.forget();
+            core.forget_guest();
             let status = core.setup.run_fix("provisioned", on_log, |_| {}).await?;
             match status.status {
                 crate::setup::StepState::Fail => Err(err!("{}", status.detail)),
@@ -628,9 +676,16 @@ impl Core {
                 native.client = Some(client.clone());
             }
             core.log("[display] drawing Android natively from the emulator's gRPC screen stream");
-            let (latest, pending, events) = (core.latest_frame.clone(), core.frame_pending.clone(), core.events.clone());
+            // Input has a connection of its own; opened now, the first tap does not wait for it.
+            core.input.replay(Action::Connect);
+            let (latest, pending, events, input) = (core.latest_frame.clone(), core.frame_pending.clone(), core.events.clone(), core.input.clone());
+            let mut size = (0, 0);
             let result = client
                 .stream_screenshots(0, 0, move |frame| {
+                    if (frame.width, frame.height) != size {
+                        size = (frame.width, frame.height);
+                        input.set_size(size);
+                    }
                     *latest.lock().unwrap_or_else(|p| p.into_inner()) = Some(frame);
                     if !pending.swap(true, Ordering::AcqRel) {
                         let _ = events.send(CoreEvent::FrameReady);
@@ -697,31 +752,26 @@ impl Core {
     /// Whether input can go straight to the emulator: a finger down, held, dragged and lifted as
     /// it happens, rather than a tap or swipe replayed afterwards through adb.
     pub fn has_native_input(&self) -> bool {
-        self.native_client().is_some()
+        self.native_client().is_some() || self.input.is_connected()
     }
 
-    /// The pointer at a display pixel, pressed or not: a finger on the screen while pressed.
+    /// The mouse at a display pixel, pressed or not: a finger on the screen while pressed. It is a
+    /// touch like the key map's fingers, so the emulator never gives two of them the same slot.
     pub async fn pointer(&self, x: i32, y: i32, pressed: bool) -> bool {
-        match self.native_client() {
-            Some(client) => client.send_mouse(x, y, if pressed { BUTTON_PRIMARY } else { 0 }).await.is_ok(),
-            None => false,
-        }
+        self.input.send(Action::Touch(vec![TouchPoint { id: MOUSE_FINGER, x, y, pressure: if pressed { crate::keymap::PRESSURE } else { 0 } }]));
+        true
     }
 
     /// A mouse wheel turn, 120 units a click; positive scrolls up.
     pub async fn wheel(&self, dy: i32) -> bool {
-        match self.native_client() {
-            Some(client) => client.send_wheel(dy).await.is_ok(),
-            None => false,
-        }
+        self.input.send(Action::Wheel(dy));
+        true
     }
 
     /// A key typed on this PC's keyboard into Android, by its W3C name ("Enter", "Backspace").
     pub async fn key_name(&self, key: &str) -> bool {
-        match self.native_client() {
-            Some(client) => client.send_key(key, KeyAction::Press).await.is_ok(),
-            None => false,
-        }
+        self.input.send(Action::Key(key.to_owned()));
+        true
     }
 
     /// One PNG of the guest, captured now, at its real resolution.
@@ -747,22 +797,172 @@ impl Core {
         self.client.swipe(x1, y1, x2, y2, duration_ms).await
     }
 
+    /// One of the device's buttons: through the input queue, in order with everything else and
+    /// into a recording; over adb when there is no gRPC input.
     pub async fn key(&self, keycode: &str) -> bool {
-        if let (Some(client), Some(name)) = (self.native_client(), grpc_key_name(keycode)) {
-            if client.send_key(name, KeyAction::Press).await.is_ok() {
-                return true;
-            }
+        if self.has_native_input() {
+            self.input.send(Action::Button(keycode.to_owned()));
+            return true;
         }
         self.client.key(keycode).await
     }
 
     pub async fn type_text(&self, value: &str) -> bool {
-        if let Some(client) = self.native_client() {
-            if client.send_text(value).await.is_ok() {
-                return true;
-            }
+        if self.has_native_input() {
+            self.input.send(Action::Text(value.to_owned()));
+            return true;
         }
         self.client.text(value).await
+    }
+
+    // ── Key mapping ──────────────────────────────────────────────────────────────────────────
+
+    pub fn keymaps(&self) -> KeyMaps {
+        self.keymaps.get()
+    }
+
+    /// Changes the maps. Fingers held under the old ones come off first.
+    pub fn keymaps_update(&self, change: impl FnOnce(&mut KeyMaps)) -> KeyMaps {
+        self.release_keys();
+        self.keymaps.update(change)
+    }
+
+    /// The app on the screen, as last seen.
+    pub fn foreground(&self) -> Option<String> {
+        self.foreground.lock().unwrap_or_else(|p| p.into_inner()).clone()
+    }
+
+    /// Asks the guest which app is on the screen. When it changed, what the last app's map held
+    /// comes off.
+    pub async fn refresh_foreground(&self) -> Option<String> {
+        let answer = self.client.shell("dumpsys activity activities | grep -E -m1 'ResumedActivity'", oe_engine::no_log(), None).await;
+        let Some(package) = foreground_package(&answer.stdout.join("\n")) else { return self.foreground() };
+        let changed = self.foreground.lock().unwrap_or_else(|p| p.into_inner()).replace(package.clone()).as_ref() != Some(&package);
+        if changed {
+            self.release_keys();
+        }
+        Some(package)
+    }
+
+    /// A key on this PC went down or up while the screen shows. True when it is the key map's (its
+    /// touches are on their way), false when it is Android's to type. A release always reaches the
+    /// map, so a finger never stays down because the map was turned off mid-press.
+    pub fn key_event(&self, code: &str, down: bool) -> bool {
+        let maps = self.keymaps.get();
+        if down && !maps.enabled {
+            return false;
+        }
+        let Some(size) = self.input.size() else { return false };
+        let foreground = self.foreground();
+        let steps = self.mapper.lock().unwrap_or_else(|p| p.into_inner()).key(maps.controls(foreground.as_deref()), code, down, size);
+        let Some(steps) = steps else { return false };
+        let mut sent_at = 0;
+        for step in steps {
+            if step.after_ms > sent_at {
+                self.input.send(Action::Pause(Duration::from_millis(step.after_ms - sent_at)));
+                sent_at = step.after_ms;
+            }
+            self.input.send(Action::Touch(step.touches));
+        }
+        true
+    }
+
+    /// Lifts every finger the key map holds: the window lost the keyboard, the screen went away, the
+    /// app changed.
+    pub fn release_keys(&self) {
+        let lifted = self.mapper.lock().unwrap_or_else(|p| p.into_inner()).release_all();
+        if !lifted.is_empty() {
+            self.input.send(Action::Touch(lifted));
+        }
+    }
+
+    // ── Macros ───────────────────────────────────────────────────────────────────────────────
+
+    pub fn macros(&self) -> Macros {
+        self.macros.get()
+    }
+
+    pub fn is_recording(&self) -> bool {
+        self.input.is_recording()
+    }
+
+    /// Starts recording what is sent to the guest. False while a macro plays, while one records, or
+    /// without the gRPC input a recording is made from.
+    pub fn macro_record(&self) -> bool {
+        if self.macro_playing().is_some() || !self.has_native_input() {
+            return false;
+        }
+        self.input.start_recording()
+    }
+
+    /// Stops recording, and keeps what was recorded as a new macro.
+    pub fn macro_stop_recording(&self) -> Option<Macro> {
+        let id = format!("m{}", crate::now_ms());
+        let recorded = self.input.stop_recording(id, self.macros.get().next_name())?;
+        self.macros.update(|all| all.macros.push(recorded.clone()));
+        Some(recorded)
+    }
+
+    pub fn macro_update(&self, id: &str, change: impl FnOnce(&mut Macro)) -> Macros {
+        self.macros.update(|all| {
+            if let Some(found) = all.macros.iter_mut().find(|recorded| recorded.id == id) {
+                change(found);
+            }
+        })
+    }
+
+    pub fn macro_delete(&self, id: &str) -> Macros {
+        if self.macro_playing().as_deref() == Some(id) {
+            self.macro_stop();
+        }
+        self.macros.update(|all| all.macros.retain(|recorded| recorded.id != id))
+    }
+
+    pub fn macro_playing(&self) -> Option<String> {
+        self.player.lock().unwrap_or_else(|p| p.into_inner()).as_ref().filter(|(_, task)| !task.is_finished()).map(|(id, _)| id.clone())
+    }
+
+    /// Plays a macro, stopping the one playing. False while recording, before the screen has shown,
+    /// or for a macro that is gone.
+    pub fn macro_play(self: &Arc<Self>, id: &str) -> bool {
+        if self.is_recording() {
+            return false;
+        }
+        let (Some(recorded), Some(size)) = (self.macros.get().get(id).cloned(), self.input.size()) else { return false };
+        self.macro_stop();
+        self.emit(CoreEvent::MacroPlaying(Some(recorded.id.clone())));
+        let core = self.clone();
+        let playing = recorded.id.clone();
+        let task = tokio::spawn(async move {
+            crate::macros::play(&recorded, size, &core.input, &Held::default()).await;
+            let mut player = core.player.lock().unwrap_or_else(|p| p.into_inner());
+            if player.as_ref().is_some_and(|(of, _)| *of == recorded.id) {
+                player.take();
+            }
+            drop(player);
+            core.emit(CoreEvent::MacroPlaying(None));
+        });
+        *self.player.lock().unwrap_or_else(|p| p.into_inner()) = Some((playing, task));
+        true
+    }
+
+    /// Stops the macro playing, and lifts every finger it had down: a stopped task cannot.
+    pub fn macro_stop(&self) {
+        let stopped = self.player.lock().unwrap_or_else(|p| p.into_inner()).take();
+        if let Some((_, task)) = stopped {
+            task.abort();
+            self.input.replay(Action::Lift(PLAYBACK_FINGERS, PLAYBACK_FINGERS + 79));
+            self.emit(CoreEvent::MacroPlaying(None));
+        }
+    }
+
+    /// Lifts every finger, the mouse's included, and waits a moment for that to reach the guest:
+    /// before the app closes.
+    pub async fn release_input(&self) {
+        self.macro_stop();
+        self.release_keys();
+        self.input.replay(Action::Lift(MOUSE_FINGER, MOUSE_FINGER));
+        let _ = tokio::time::timeout(Duration::from_millis(500), self.input.flush()).await;
     }
 
     pub async fn list_apps(&self) -> Vec<InstalledApp> {
@@ -975,10 +1175,46 @@ pub fn profile_exists(android_root: &Path, profile: ProfileId) -> bool {
     load_profile(android_root, profile.id()).is_ok()
 }
 
-/// The natively drawn screen: the task streaming it, and the connection input goes over.
+/// The natively drawn screen: the task streaming it, and its connection.
 struct NativeDisplay {
     task: tokio::task::JoinHandle<()>,
     client: Option<EmulatorGrpc>,
+}
+
+/// The mouse's finger. The key map's are 1 to 10, played-back ones from [`PLAYBACK_FINGERS`].
+const MOUSE_FINGER: i32 = 0;
+
+/// Input to the guest over its gRPC service. A device button gRPC has no name for goes over adb.
+struct GuestInput {
+    grpc: EmulatorGrpc,
+    adb: OpenEmuClient,
+}
+
+impl Injector for GuestInput {
+    fn touch(&self, touches: Vec<TouchPoint>) -> BoxFuture<'_, bool> {
+        Box::pin(async move { self.grpc.send_touch(&touches).await.is_ok() })
+    }
+
+    fn key(&self, name: String) -> BoxFuture<'_, bool> {
+        Box::pin(async move { self.grpc.send_key(&name, KeyAction::Press).await.is_ok() })
+    }
+
+    fn text(&self, text: String) -> BoxFuture<'_, bool> {
+        Box::pin(async move { self.grpc.send_text(&text).await.is_ok() })
+    }
+
+    fn button(&self, code: String) -> BoxFuture<'_, bool> {
+        Box::pin(async move {
+            match grpc_key_name(&code) {
+                Some(name) => self.grpc.send_key(name, KeyAction::Press).await.is_ok(),
+                None => self.adb.key(&code).await,
+            }
+        })
+    }
+
+    fn wheel(&self, dy: i32) -> BoxFuture<'_, bool> {
+        Box::pin(async move { self.grpc.send_wheel(dy).await.is_ok() })
+    }
 }
 
 /// The emulator's gRPC name for an Android keycode the toolbar sends.

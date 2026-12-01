@@ -2,6 +2,8 @@
 
 pub mod app;
 pub mod icons;
+pub mod keys;
+pub mod mapping;
 pub mod probe;
 pub mod theme;
 pub mod views;

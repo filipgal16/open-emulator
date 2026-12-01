@@ -1,12 +1,14 @@
 //! The device pane: Android's screen, drawn here from the emulator's stream, when it is showing;
 //! otherwise Graphite's hero, saying where the device is and what to do about it.
 
-use iced::widget::{column, container, image, mouse_area, row, space, text, Row, Stack};
+use iced::widget::{canvas, column, container, image, mouse_area, row, space, text, Row, Stack};
 use iced::{Alignment, ContentFit, Element, Length};
 use oe_core::device::{DeviceState, EmuPhase};
 
+use super::controls::{self, KeyOverlay};
 use super::{action, go, megabytes};
 use crate::app::{App, Message};
+use crate::mapping::Panel;
 use crate::icons::neon_mark;
 use crate::probe::probe;
 use crate::theme::{self, Kind, Tokens};
@@ -94,8 +96,28 @@ pub fn view(app: &App) -> Element<'_, Message> {
             _ => placeholder(t, app),
         };
         layers = layers.push(overlay);
+        // The app's keys over its screen: always while editing, otherwise when there are some to
+        // show and showing them is on.
+        if let Some((_, width, height)) = app.frame.as_ref().filter(|_| showing) {
+            let editing = app.mapping.panel == Some(Panel::Keys);
+            let shown = app.mapping.maps.enabled && app.mapping.maps.show_on_screen && !app.mapping.controls().is_empty();
+            if editing || shown {
+                let keys = KeyOverlay {
+                    controls: app.mapping.controls(),
+                    frame: (*width, *height),
+                    editing,
+                    selected: app.mapping.selected,
+                    pending: app.mapping.pending,
+                    tokens: t,
+                };
+                layers = layers.push(canvas(keys).width(Length::Fill).height(Length::Fill));
+            }
+        }
     }
-    layers.into()
+    match app.mapping.panel {
+        Some(panel) if app.device.phase == EmuPhase::Running => row![layers, controls::panel(app, panel)].into(),
+        _ => layers.into(),
+    }
 }
 
 /// What this device is, in one muted row, where Graphite lines up its customers' logos.

@@ -20,6 +20,7 @@ use oe_store::app_library::InstalledApp;
 use oe_store::types::{AppDetail, InstallJob, InstallState, PlayGet, SourceId, StoreApp, StoreShelf, StoreState};
 use tokio::sync::mpsc::UnboundedReceiver;
 
+use crate::mapping::{code_of, MapMessage, MappingUi};
 use crate::theme::{self, Tokens};
 use crate::views;
 
@@ -65,7 +66,15 @@ pub enum Message {
     /// The guest's window is back with the emulator, or did not answer in time: quit.
     FinishClose,
     FileDropped(PathBuf),
-    Key(keyboard::Key, keyboard::Modifiers),
+    /// A key went down: what it means, the modifiers held, where it is on the keyboard (`None` for
+    /// a key that cannot be mapped), and whether it is a repeat.
+    Key(keyboard::Key, keyboard::Modifiers, Option<&'static str>, bool),
+    /// A key came up, wherever the keyboard focus was: the key map hears every release.
+    KeyUp(Option<&'static str>),
+    /// The window lost the keyboard: keys held down are let go.
+    Unfocused,
+    /// Key mapping and macros.
+    Mapping(MapMessage),
 
     // Setup
     SetupDone(Vec<SetupStepStatus>),
@@ -255,6 +264,7 @@ pub struct App {
     /// Store art, decoded from the cached files' bytes. The cache names files by a hash with no
     /// extension, and iced decides a file's format from its extension, so a path would not load.
     pub icons: HashMap<PathBuf, image::Handle>,
+    pub mapping: MappingUi,
 }
 
 fn core() -> Arc<Core> {
@@ -292,6 +302,7 @@ impl App {
             account: AccountUi::default(),
             toast: None,
             icons: HashMap::new(),
+            mapping: MappingUi { maps: core.keymaps(), macros: core.macros(), ..MappingUi::default() },
             core: core.clone(),
         };
         let account = core.account_state();
@@ -353,9 +364,15 @@ impl App {
                 Event::Window(window::Event::CloseRequested) => Some(Message::CloseRequested),
                 Event::Window(window::Event::Rescaled(scale)) => Some(Message::Scale(scale)),
                 Event::Window(window::Event::FileDropped(path)) => Some(Message::FileDropped(path)),
-                Event::Keyboard(keyboard::Event::KeyPressed { key, modifiers, .. }) if status == event::Status::Ignored => {
-                    Some(Message::Key(key, modifiers))
+                // iced drops the releases Windows makes up for keys held as focus leaves: let go now.
+                Event::Window(window::Event::Unfocused) => Some(Message::Unfocused),
+                Event::Keyboard(keyboard::Event::KeyPressed { key, physical_key, modifiers, repeat, .. }) if status == event::Status::Ignored => {
+                    Some(Message::Key(key, modifiers, code_of(&physical_key), repeat))
                 }
+                // Every release, whoever had the focus, so no finger stays down.
+                Event::Keyboard(keyboard::Event::KeyReleased { physical_key, .. }) => Some(Message::KeyUp(code_of(&physical_key))),
+                // The mouse let go anywhere: off the screen too, where the screen never hears it.
+                Event::Mouse(iced::mouse::Event::ButtonReleased(iced::mouse::Button::Left)) => Some(Message::PointerUp),
                 _ => None,
             }),
             // The device bar re-reads the guest every ten seconds, as it did.
@@ -364,10 +381,16 @@ impl App {
         if self.device.busy {
             subscriptions.push(time::every(Duration::from_secs(1)).map(|_| Message::Tick));
         }
+        // Which app is on the screen decides which map is in force: asked only while there is a map
+        // to choose, or the editor is open.
+        let maps_matter = self.mapping.panel.is_some() || (self.mapping.maps.enabled && !self.mapping.maps.apps.is_empty());
+        if maps_matter && self.visible() && self.device.phase == EmuPhase::Running {
+            subscriptions.push(time::every(Duration::from_secs(3)).map(|_| Message::Mapping(MapMessage::PollForeground)));
+        }
         Subscription::batch(subscriptions)
     }
 
-    fn visible(&self) -> bool {
+    pub(crate) fn visible(&self) -> bool {
         self.ready && self.workspace == Workspace::Device && !self.show_account
     }
 
@@ -519,8 +542,12 @@ impl App {
                     core.release_guest_window();
                     let _ = done.send(());
                 });
+                let input = self.core.clone();
                 Task::perform(
                     async move {
+                        // Every finger up before the app goes: a key held as the window closes would
+                        // otherwise stay down in Android.
+                        let _ = tokio::time::timeout(Duration::from_secs(1), input.release_input()).await;
                         let _ = tokio::time::timeout(Duration::from_secs(3), finished).await;
                     },
                     |()| Message::FinishClose,
@@ -540,7 +567,24 @@ impl App {
                 self.workspace = Workspace::Store;
                 perform(&self.core, move |core| async move { core.store_install_files(&[path]).await }, Message::FilesQueued)
             }
-            Message::Key(key, modifiers) => self.on_key(key, modifiers),
+            Message::Key(key, modifiers, code, repeat) => match self.mapping_key(code, modifiers, repeat) {
+                Some(task) => task,
+                None => self.on_key(key, modifiers),
+            },
+            Message::KeyUp(code) => {
+                if let Some(code) = code {
+                    self.core.key_event(code, false);
+                }
+                Task::none()
+            }
+            Message::Unfocused => {
+                self.core.release_keys();
+                if self.pressed.is_some() {
+                    return self.update(Message::PointerUp);
+                }
+                Task::none()
+            }
+            Message::Mapping(message) => self.on_mapping(message),
 
             Message::SetupDone(results) => {
                 self.setup.running = false;
@@ -624,13 +668,20 @@ impl App {
                 Task::none()
             }
             Message::PointerDown => {
-                self.pressed = self.pointer.map(|point| (point, Instant::now()));
-                match self.pointer {
-                    Some(point) if self.core.has_native_input() => self.send_pointer(point, true),
+                // A press on the bars beside the picture is no touch: it would land on the edge
+                // of the screen, where a game's buttons or the back gesture can be.
+                self.pressed = self.pointer.filter(|point| self.on_screen(*point)).map(|point| (point, Instant::now()));
+                match self.pressed {
+                    Some((point, _)) if self.core.has_native_input() => self.send_pointer(point, true),
                     _ => Task::none(),
                 }
             }
             Message::PointerUp => {
+                // Heard twice over the screen (there and window-wide), and window-wide for every
+                // click elsewhere: only a press on the screen has a release to send.
+                if self.pressed.is_none() {
+                    return Task::none();
+                }
                 if self.core.has_native_input() {
                     self.pressed = None;
                     return match self.pointer {
@@ -1072,6 +1123,7 @@ impl App {
                 self.setup.progress = Some((done, total));
                 Task::none()
             }
+            CoreEvent::MacroPlaying(id) => self.on_mapping(MapMessage::Playing(id)),
         }
     }
 
@@ -1145,6 +1197,12 @@ impl App {
             },
             _ => Task::none(),
         }
+    }
+
+    /// Whether a point of the pane is on the picture of Android's screen.
+    fn on_screen(&self, point: Point) -> bool {
+        let (Some((_, width, height)), Some(pane)) = (self.frame.as_ref(), self.pane) else { return false };
+        fitted(pane.width, pane.height, *width as f32, *height as f32).contains(point)
     }
 
     /// A press and release on the mirrored screen: a tap if it barely moved, a swipe otherwise.

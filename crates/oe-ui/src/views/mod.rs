@@ -2,6 +2,7 @@
 
 pub mod account;
 pub mod apps;
+pub mod controls;
 pub mod device;
 pub mod settings;
 pub mod setup;

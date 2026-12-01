@@ -13,6 +13,7 @@ use oe_engine::profiles::ProfileId;
 use super::{account, action, apps, device, go, keys, more, settings, store, tip};
 use crate::app::{App, Message, Workspace};
 use crate::icons::{icon, Icon};
+use crate::mapping::{MapMessage, Panel};
 use crate::theme::{self, Kind};
 
 pub fn view(app: &App) -> Element<'_, Message> {
@@ -67,7 +68,9 @@ fn strip(app: &App) -> Element<'_, Message> {
     let t = app.tokens;
     let device = &app.device;
     let latest = app.update.latest_version.clone().unwrap_or_default();
-    let (mark, words, link): (Option<Color>, String, Option<(&str, Message)>) = if let Some(toast) = &app.toast {
+    let (mark, words, link): (Option<Color>, String, Option<(&str, Message)>) = if app.mapping.recording {
+        (Some(t.danger), "Recording a macro: what you do on the screen goes into it.".to_owned(), Some(("Stop", Message::Mapping(MapMessage::StopRecording))))
+    } else if let Some(toast) = &app.toast {
         (None, toast.clone(), None)
     } else if app.update.phase == UpdatePhase::Ready {
         (None, format!("open-emulator {latest} is downloaded and ready."), Some(("Restart to update", Message::UpdateInstall)))
@@ -201,22 +204,30 @@ fn profile_menu(app: &App) -> Element<'_, Message> {
 fn tool_rail(app: &App) -> Element<'_, Message> {
     let t = app.tokens;
     let live = app.device.phase == EmuPhase::Running;
-    let tool = |name: Icon, hint: &'static str, shortcut: &[&'static str], message: Option<Message>| -> Element<'_, Message> {
-        let color = if message.is_some() { t.text_dim } else { t.faint };
+    // A tool on a chip's tile while what it controls is at work: a key map in force, a macro going.
+    let tool_lit = |name: Icon, hint: &'static str, shortcut: &[&'static str], message: Option<Message>, lit: bool| -> Element<'_, Message> {
+        let lit = lit && message.is_some();
+        let color = match (message.is_some(), lit) {
+            (false, _) => t.faint,
+            (true, true) => t.text,
+            (true, false) => t.text_dim,
+        };
         tip(
             t,
             button(container(icon(name, 18.0, color)).center(theme::BEZEL_BUTTON))
                 .padding(0)
                 .width(theme::BEZEL_BUTTON)
                 .height(theme::BEZEL_BUTTON)
-                .style(theme::button_style(t, Kind::Ghost))
+                .style(theme::button_style(t, if lit { Kind::Chip(true) } else { Kind::Ghost }))
                 .on_press_maybe(message),
             hint,
             shortcut,
             tooltip::Position::Left,
         )
     };
+    let tool = |name: Icon, hint: &'static str, shortcut: &[&'static str], message: Option<Message>| tool_lit(name, hint, shortcut, message, false);
     let when_live = |message: Message| live.then_some(message);
+    let mapping = &app.mapping;
     let rail = column![
         tool(Icon::Back, "Back", &["Alt", "←"], when_live(Message::Press("KEYCODE_BACK"))),
         tool(Icon::Home, "Home", &[], when_live(Message::Press("KEYCODE_HOME"))),
@@ -229,6 +240,21 @@ fn tool_rail(app: &App) -> Element<'_, Message> {
         },
         tool(Icon::Rotate, "Rotate", &[], when_live(Message::Rotate)),
         tool(Icon::Screenshot, "Screenshot", &[], when_live(Message::Screenshot)),
+        space().height(12),
+        tool_lit(
+            Icon::Keyboard,
+            "Key mapping",
+            &[],
+            when_live(Message::Mapping(MapMessage::TogglePanel(Panel::Keys))),
+            mapping.active() || mapping.panel == Some(Panel::Keys)
+        ),
+        tool_lit(
+            Icon::Record,
+            "Macros",
+            &[],
+            when_live(Message::Mapping(MapMessage::TogglePanel(Panel::Macros))),
+            mapping.recording || mapping.playing.is_some() || mapping.panel == Some(Panel::Macros)
+        ),
         space().height(Length::Fill),
         tool(Icon::VolumeDown, "Volume down", &[], when_live(Message::Press("KEYCODE_VOLUME_DOWN"))),
         tool(Icon::VolumeUp, "Volume up", &[], when_live(Message::Press("KEYCODE_VOLUME_UP"))),
