@@ -10,6 +10,7 @@
 
 mod avd;
 mod compare;
+mod rom;
 
 use std::collections::{HashMap, HashSet};
 use std::ffi::OsStr;
@@ -30,12 +31,16 @@ cargo xtask bench paired   [--rounds 3] [--mode cold|snapshot] [--profile fast] 
                            [--ld-path C:\\LDPlayer\\LDPlayer9] [--timeout 300] [--root DIR]
                            [--cores N] [--ram-mb N]
 cargo xtask bench ldplayer [--trials 5] [--label ldplayer-default] [--index 0]
-                           [--ld-path C:\\LDPlayer\\LDPlayer9] [--csv android/logs/bench.csv] [--timeout 300]";
+                           [--ld-path C:\\LDPlayer\\LDPlayer9] [--csv android/logs/bench.csv] [--timeout 300]
+cargo xtask bench rom      [--profile openemu] [--warm 3] [--cold 2] [--settle 100] [--trials 3]
+                           [--port 5580] [--out FILE]   (read-only; --help for the rest)
+cargo xtask bench rom      --compare a.json b.json";
 
 pub fn bench(args: &[String]) -> Result<(), String> {
     match args.split_first() {
         Some((sub, rest)) if sub == "paired" => paired(rest),
         Some((sub, rest)) if sub == "ldplayer" => ldplayer(rest),
+        Some((sub, rest)) if sub == "rom" => rom::run(rest),
         Some((sub, _)) if matches!(sub.as_str(), "help" | "--help" | "-h") => {
             println!("{BENCH_USAGE}");
             Ok(())

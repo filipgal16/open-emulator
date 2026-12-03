@@ -112,7 +112,7 @@ pub(crate) fn compare_table(a: &Value, b: &Value) -> Vec<String> {
     lines
 }
 
-fn read_result(path: &str) -> Result<Value, String> {
+pub(crate) fn read_result(path: &str) -> Result<Value, String> {
     let text = std::fs::read_to_string(path).map_err(|e| format!("{path}: {e}"))?;
     serde_json::from_str(&text).map_err(|e| format!("{path}: {e}"))
 }
@@ -135,13 +135,51 @@ pub(crate) fn run(args: &[String]) -> Result<(), String> {
     let trials: usize = p.int("trials", 3)?;
     let component = p.str("component").unwrap_or("io.appium.android.apis/.ApiDemos");
     let adb = AdbCli { binary: PathBuf::from(p.str("adb").unwrap_or("adb")), serial: serial.clone() };
-    let mut suite = Suite { adb, raw: Map::new(), summary: Map::new() };
-    let when = {
-        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
-        format!("{}.{:03}Z", utc_stamp(now.as_secs()).trim_end_matches('Z'), now.subsec_millis())
-    };
+    let when = now_stamp();
 
     println!("== {label} ({serial}) ==");
+    let (facts, raw, summary) = measure(adb, trials, p.str("apk"), component)?;
+
+    let mut result = Map::new();
+    result.insert("label".to_owned(), Value::String(label.clone()));
+    result.insert("serial".to_owned(), Value::String(serial));
+    result.insert("when".to_owned(), Value::String(when));
+    result.insert("facts".to_owned(), Value::Object(facts));
+    result.insert("raw".to_owned(), Value::Object(raw));
+    result.insert("summary".to_owned(), Value::Object(summary.clone()));
+    let file = p.str("out").map_or_else(|| format!("{label}.json"), str::to_owned);
+    std::fs::write(&file, serde_json::to_string_pretty(&Value::Object(result)).map_err(|e| e.to_string())?)
+        .map_err(|e| format!("{file}: {e}"))?;
+    print_summary(&summary);
+    println!("\nwrote {file}");
+    Ok(())
+}
+
+/// The current time as an ISO-8601 UTC stamp with milliseconds.
+pub(crate) fn now_stamp() -> String {
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
+    format!("{}.{:03}Z", utc_stamp(now.as_secs()).trim_end_matches('Z'), now.subsec_millis())
+}
+
+/// Prints the medians, one per line.
+pub(crate) fn print_summary(summary: &Map<String, Value>) {
+    println!("\nsummary (medians):");
+    for (k, v) in summary {
+        let shown = if v.is_null() { "null".to_owned() } else { v.to_string() };
+        println!("  {k:<34} {shown}");
+    }
+}
+
+/// The suite itself, against a guest that has already booted and settled: launches, input,
+/// screenshots, UI frames, CPU and disk. Returns `(facts, raw, summary)`; `raw` keeps every trial
+/// and `summary` their medians. `cargo xtask bench rom` runs it too, after its own measurements.
+pub(crate) fn measure(
+    adb: AdbCli,
+    trials: usize,
+    apk: Option<&str>,
+    component: &str,
+) -> Result<(Map<String, Value>, Map<String, Value>, Map<String, Value>), String> {
+    let mut suite = Suite { adb, raw: Map::new(), summary: Map::new() };
     let mut facts = Map::new();
     for prop in ["ro.build.version.release", "ro.build.version.sdk", "ro.product.model", "ro.product.cpu.abi"] {
         facts.insert(prop.to_owned(), Value::String(suite.sh(&format!("getprop {prop}")).text().trim().to_owned()));
@@ -157,7 +195,7 @@ pub(crate) fn run(args: &[String]) -> Result<(), String> {
     suite.put("adb_roundtrip_ms", &overhead);
 
     let mut components = vec!["com.android.settings/.Settings".to_owned()];
-    if let Some(apk) = p.str("apk") {
+    if let Some(apk) = apk {
         let package = component.split('/').next().unwrap_or(component);
         let size = std::fs::metadata(apk).map_err(|e| format!("{apk}: {e}"))?.len();
         let name = Path::new(apk).file_name().map_or_else(|| apk.to_owned(), |n| n.to_string_lossy().into_owned());
@@ -262,23 +300,7 @@ pub(crate) fn run(args: &[String]) -> Result<(), String> {
     suite.summary.insert("disk_write_mb_s".to_owned(), num(write_mb_s));
     println!("md5 128 MiB: {} ms; write 256 MiB: {} ms; read: {} ms", join(&hash), join(&wr), join(&rd));
 
-    let mut result = Map::new();
-    result.insert("label".to_owned(), Value::String(label.clone()));
-    result.insert("serial".to_owned(), Value::String(serial));
-    result.insert("when".to_owned(), Value::String(when));
-    result.insert("facts".to_owned(), Value::Object(facts));
-    result.insert("raw".to_owned(), Value::Object(suite.raw));
-    result.insert("summary".to_owned(), Value::Object(suite.summary.clone()));
-    let file = p.str("out").map_or_else(|| format!("{label}.json"), str::to_owned);
-    std::fs::write(&file, serde_json::to_string_pretty(&Value::Object(result)).map_err(|e| e.to_string())?)
-        .map_err(|e| format!("{file}: {e}"))?;
-    println!("\nsummary (medians):");
-    for (k, v) in &suite.summary {
-        let shown = if v.is_null() { "null".to_owned() } else { v.to_string() };
-        println!("  {k:<34} {shown}");
-    }
-    println!("\nwrote {file}");
-    Ok(())
+    Ok((facts, suite.raw, suite.summary))
 }
 
 fn sleep(ms: u64) {
