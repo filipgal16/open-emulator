@@ -1,16 +1,20 @@
 # open-emulator
 
 **Android on your PC.** A Windows desktop app that runs Google's Android emulator natively, shows
-Android inside its own single window, installs apps into the guest from a built-in store, and stays
-out of your way.
+Android inside its own single window, installs apps into the guest from a built-in store, lets you
+play games from the keyboard, and stays out of your way.
+
+By default the Android inside is our own: Android 11, built on your PC from Google's open-source
+image, without the phone apps an emulator has no use for. See [Our own Android](#our-own-android).
 
 No terminal. No configuration. Double-click, wait once, use Android.
 
-> **Status: 0.4.0 is the current release.** It is the Rust rewrite, which replaced the Electron app
-> (0.2.0 and older). Get it from the
-> [latest release](https://github.com/filipgal16/open-emulator/releases/latest).
+> **Status: 0.4.0 is the current release.** New in it: [key mapping](#key-mapping) to play games
+> from the keyboard, [macros](#macros), and an Android screen that no longer flashes black. Get it
+> from the [latest release](https://github.com/filipgal16/open-emulator/releases/latest).
 >
-> CI runs the whole test suite on Windows and the `oe-vmm` tests on Linux, and both pass.
+> Since 0.3.0 the app is a Rust rewrite, which replaced the Electron app (0.2.0 and older). CI runs
+> the whole test suite on Windows and the `oe-vmm` tests on Linux, and both pass.
 
 ---
 
@@ -36,7 +40,7 @@ From 0.3.0 on, each [release](https://github.com/filipgal16/open-emulator/releas
 |---|---|
 | **OS** | Windows 10 or 11, x64 |
 | **Virtualization** | Turned on in the PC's firmware (BIOS/UEFI). If the **Windows Hypervisor Platform** is off, setup turns it on; Windows asks for permission, then needs a restart. Without acceleration the emulator falls back to running in software, which is very slow |
-| **Disk** | About 20 GB free. The app itself is about 15 MB. Android takes the rest: about 7.5 GB for the emulator and system images, and up to 12.5 GB for the device, including a snapshot the size of its memory |
+| **Disk** | About 20 GB free. The app itself is about 17 MB. Android takes the rest: about 7.5 GB for the emulator and system images, and up to 12.5 GB for the device, including a snapshot the size of its memory |
 | **Network** | Needed for the first run and to download apps |
 
 No Linux, WSL, JDK or Android Studio is involved. The app downloads the Android SDK parts it needs
@@ -54,10 +58,10 @@ Setup checks three things and fixes what it can:
    setup turns it on, and Windows asks for permission. Windows needs a restart to finish turning it
    on, and setup tells you so. Setup carries on without acceleration, because the emulator can fall
    back to running in software, only much more slowly.
-2. **Android system image.** Downloads the emulator and the system image. The download resumes
-   after an interruption, and each file is checked against the digest Google publishes. For an
-   open-emulator version of Android, setup also builds that ROM from Google's stock image on your
-   PC. This is the only step setup waits for.
+2. **Android system image.** Downloads the emulator and Google's stock system image. The download
+   resumes after an interruption, and each file is checked against the digest Google publishes.
+   For the default version, setup then builds [our own Android](#our-own-android) from that image,
+   on your PC. This is the only step setup waits for.
 3. **Preparing your device.** Setup creates the device, and Android boots once from cold and saves
    a snapshot. Every later start resumes from that snapshot.
 
@@ -88,7 +92,7 @@ The title bar holds:
 - The **Device / Apps / Store / Settings** tabs.
 - The device's state. Once Android is running, this includes its version and API level.
 - **Start** and **Stop**.
-- The Android version menu.
+- The **Android** menu, which switches between [Android versions](#android-versions).
 - The **Account** chip.
 
 ### Device
@@ -232,20 +236,53 @@ until you close the app, which installs it then.
 
 ### Android versions
 
-The version menu switches between Android versions; the device must be stopped first. Each version
-keeps its own device, apps and snapshot, so switching never disturbs the others. The versions are
-defined in `android/profiles/*.env`.
+The **Android** menu in the title bar switches between Android versions; the device must be stopped
+first. Hover over it to see which version the device runs; in the menu, that version is
+highlighted. Each version keeps its own device, apps and snapshot, so switching never disturbs the
+others. The versions are defined in `android/profiles/*.env`.
 
 | Version | Profile | Android | What it is | Ships? |
 |---|---|---|---|---|
-| **open-emulator** | `openemu` | 11 | Our own ROM, built on your PC from Google's stock AOSP image: debloated, tuned and rebranded. No Google Play. The default. | Derived from Apache-2.0 AOSP; see [`LICENSING.md`](LICENSING.md) |
-| **open-emulator Android (Google APIs)** | `openemu-compat` | 14 | The same recipe applied to the Google APIs image, for games. It runs apps made for ARM phones, and has Google Play Services for signing in, but no Play Store app. | Built from Google's image on your PC; personal use only |
+| **open-emulator** | `openemu` | 11 | [Our own ROM](#our-own-android), built on your PC from Google's stock AOSP image: debloated, rebranded and re-signed. No Google Play. The default. | Derived from Apache-2.0 AOSP; see [`LICENSING.md`](LICENSING.md) |
+| **open-emulator Android (Google APIs)** | `openemu-compat` | 14 | [Our second ROM](#our-own-android), for games, built on your PC from Google's image with Google APIs. It runs apps made for ARM phones, and has Google Play Services for signing in, but no Play Store app. | Built from Google's image on your PC; personal use only |
 | **Fast** | `fast` | 11 | Plain stock Android (AOSP). Boots quickest. No Google Play. | Apache-2.0 upstream |
 | **Google apps** | `full` | 11 | Adds Google Play Services for apps that need them. No Play Store app. | Google proprietary; personal use only |
 | **Play Store** | `play` | 11 | Google Play built in. Slowest to start. | Google proprietary; personal use only |
 
 Every version marked "personal use only" contains Google Mobile Services, which cannot be
 redistributed. Read [`LICENSING.md`](LICENSING.md) before shipping anything based on one of them.
+
+### Our own Android
+
+The default version, **open-emulator**, is not an image downloaded as it is. Setup downloads
+Google's stock Android 11 image, the open-source one that **Fast** runs unchanged, and builds ours
+from it on your PC:
+
+- **Fewer apps.** 28 phone apps and services an emulator has no use for come out, such as the
+  dialer, contacts, messaging, calendar, clock, gallery and music: about 84 MB. Every content
+  provider and telephony service stays.
+- **A new name and wallpaper.** The build renames Android to *OpenEmulator One* by open-emulator,
+  running *open-emulator Android 11*, and sets its own wallpaper.
+- **Boots as built.** Google's image checks its system partition at every boot and repairs each
+  change back to Google's bytes. The build turns that check off and signs the image's boot data
+  again, with a key made on your PC.
+
+No Linux, WSL or Android source tree is involved: the app edits the image's partitions itself, with
+the ext4, AVB, GPT and LP code in `oe-formats`. The build is kept and reused. It runs again only if
+the recipe, the builder or Google's image changes, and the next start then boots from cold once,
+because the old snapshot belongs to the old build. `openemu-manifest.json`, next to the built
+`system.img` in the SDK's `system-images\android-30\openemu\x86_64` folder, lists everything the
+build removed and changed.
+
+**open-emulator Android (Google APIs)** is a second build, for games. Nearly every game ships only
+ARM code, and the ARM translator the emulator can use comes inside Google's **Google APIs** image,
+so this build starts from Google's Android 14 image with Google APIs. It takes out the apps an
+emulator has no use for, keeps Google Play Services and Google's device name, which signing in
+needs, and lets ARM apps see every processor core instead of one.
+
+[`design/openemu-rom.md`](design/openemu-rom.md) explains each choice, and
+[`android/MODIFICATIONS.md`](android/MODIFICATIONS.md) puts the result in one table.
+`cargo xtask rom-build` runs a build by hand, and `cargo xtask rom-check` checks one.
 
 ---
 
@@ -284,14 +321,16 @@ cargo xtask dist                    # release build + installer + latest.yml in 
 
 ### Developer switches
 
-Environment variables the app reads:
+Environment variables the app and `cargo xtask` read:
 
 | Variable | Effect |
 |---|---|
 | `OPEN_EMULATOR_USER_DATA` | Use this folder instead of `%APPDATA%\open-emulator` |
 | `OPEN_EMULATOR_SETUP` | `check`: setup only checks what is there. `skip`: go straight to the app, without the multi-gigabyte download |
 | `OPEN_EMULATOR_VIEW` | Open on a screen: `apps`, `store`, `settings`, `account`, `setup` or `menu` |
+| `OPEN_EMULATOR_THEME` | `light` or `dark` overrides Settings → Appearance, without changing the setting |
 | `OPEN_EMULATOR_ANDROID_ROOT` | Where `android/` (profiles, devices, AVD config) is, when running from a checkout |
+| `OPEN_EMULATOR_DOWNLOAD_ROOT` | For `cargo xtask rom-build`, `rom-check` and `bench`: the folder that holds the downloads, if not the app's own |
 | `ICED_BACKEND` | `tiny-skia` makes iced use its software renderer instead of the GPU one |
 | `ANDROID_ADB_SERVER_PORT` | The port of the adb server to use |
 
