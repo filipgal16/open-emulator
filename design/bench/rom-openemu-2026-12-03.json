@@ -1,0 +1,203 @@
+{
+  "label": "openemu",
+  "when": "2026-12-03T19:48:21.947Z",
+  "facts": {
+    "profile": "openemu",
+    "avd": "OpenEmulator_API30_openemu",
+    "avd_cores": 12,
+    "avd_ram_mb": 3072,
+    "avd_gpu": "host",
+    "accelerated": true,
+    "snapshot_cores": 6,
+    "snapshot_ram_mb": 3072,
+    "emulator": "37.1.11",
+    "rom_id": "8da5003831393bff3f196f009710932fd57ffabb2484e8438d541390aa5fd424",
+    "rom_recipe_version": 1,
+    "rom_built_at": "2026-09-27T18:18:17.395Z",
+    "host_cpu": "AMD Ryzen 7 6800H with Radeon Graphics",
+    "host_logical_cpus": 16,
+    "host_ram_gb": 15.3,
+    "host_power": "Online",
+    "host_battery_pct": 100,
+    "host_power_plan": "Silent",
+    "ro.build.display.id": "open-emulator Android 11 (openemu 1)",
+    "ro.build.version.release": "11",
+    "ro.build.version.sdk": "30",
+    "ro.build.version.security_patch": "2021-08-05",
+    "ro.build.type": "userdebug",
+    "ro.build.tags": "test-keys",
+    "ro.product.model": "OpenEmulator One",
+    "ro.openemu.rom.version": "1",
+    "suite": {
+      "ro.build.version.release": "11",
+      "ro.build.version.sdk": "30",
+      "ro.product.model": "OpenEmulator One",
+      "ro.product.cpu.abi": "x86_64",
+      "nproc": "6",
+      "memTotal": "3056872 kB"
+    }
+  },
+  "raw": {
+    "snapshot_start_boot_s": [
+      7.43,
+      4.94,
+      4.94
+    ],
+    "snapshot_start_usable_s": [
+      8.3,
+      5.43,
+      5.45
+    ],
+    "cold_boot_s": [
+      42.23,
+      39.63
+    ],
+    "cold_usable_s": [
+      42.79,
+      41.19
+    ],
+    "mem_total_mb": [
+      2985
+    ],
+    "idle_mem_available_mb": [
+      2281
+    ],
+    "idle_used_ram_mb": [
+      916
+    ],
+    "idle_processes": [
+      273
+    ],
+    "idle_user_processes": [
+      115
+    ],
+    "packages": [
+      136
+    ],
+    "idle_guest_cpu_pct": [
+      0.2
+    ],
+    "idle_host_cpu_pct_of_one_core": [
+      5.9
+    ],
+    "idle_host_private_mb": [
+      4486
+    ],
+    "adb_roundtrip_ms": [
+      96,
+      102,
+      98,
+      96,
+      97
+    ],
+    "launch_cold_settings_ms": [
+      995,
+      742,
+      709
+    ],
+    "launch_cold_wall_settings_ms": [
+      1374,
+      1125,
+      1085
+    ],
+    "launch_hot_settings_ms": [
+      193,
+      199,
+      170
+    ],
+    "launch_via_monkey_settings_ms": [
+      395,
+      364,
+      382
+    ],
+    "input_tap_ms": [
+      825,
+      759,
+      788,
+      755,
+      729,
+      703,
+      728,
+      722
+    ],
+    "input_keyevent_ms": [
+      690,
+      698,
+      687,
+      774,
+      684,
+      679,
+      687,
+      669
+    ],
+    "screencap_png_ms": [
+      330,
+      324,
+      308,
+      308,
+      324,
+      317,
+      306,
+      304,
+      308,
+      357
+    ],
+    "screencap_raw_ms": [
+      582,
+      549,
+      488,
+      526,
+      518
+    ],
+    "cpu_md5_128MiB_ms": [
+      500,
+      485,
+      484
+    ],
+    "disk_write_256MiB_ms": [
+      4353,
+      677,
+      673
+    ],
+    "disk_read_256MiB_cached_ms": [
+      138,
+      142,
+      143
+    ]
+  },
+  "summary": {
+    "snapshot_start_boot_s": 4.94,
+    "snapshot_start_usable_s": 5.45,
+    "cold_boot_s": 40.93,
+    "cold_usable_s": 41.989999999999995,
+    "mem_total_mb": 2985,
+    "idle_mem_available_mb": 2281,
+    "idle_used_ram_mb": 916,
+    "idle_processes": 273,
+    "idle_user_processes": 115,
+    "packages": 136,
+    "idle_guest_cpu_pct": 0.2,
+    "idle_host_cpu_pct_of_one_core": 5.9,
+    "idle_host_private_mb": 4486,
+    "adb_roundtrip_ms": 97,
+    "launch_cold_settings_ms": 742,
+    "launch_cold_wall_settings_ms": 1125,
+    "launch_hot_settings_ms": 193,
+    "launch_via_monkey_settings_ms": 382,
+    "input_tap_ms": 742,
+    "input_keyevent_ms": 687,
+    "screencap_png_ms": 312.5,
+    "screencap_raw_ms": 526,
+    "oe_mirror_fps_native": 2,
+    "ui_frames": 900,
+    "ui_janky_pct": 0.22,
+    "ui_frame_p50_ms": 7,
+    "ui_frame_p90_ms": 9,
+    "ui_frame_p99_ms": 12,
+    "cpu_md5_128MiB_ms": 485,
+    "disk_write_256MiB_ms": 677,
+    "disk_read_256MiB_cached_ms": 142,
+    "disk_write_mb_s": 378.1
+  },
+  "notes": []
+}

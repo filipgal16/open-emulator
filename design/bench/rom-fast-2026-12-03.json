@@ -1,0 +1,200 @@
+{
+  "label": "fast",
+  "when": "2026-12-03T19:54:05.070Z",
+  "facts": {
+    "profile": "fast",
+    "avd": "OpenEmulator_API30_fast",
+    "avd_cores": 12,
+    "avd_ram_mb": 3072,
+    "avd_gpu": "host",
+    "accelerated": true,
+    "snapshot_cores": 6,
+    "snapshot_ram_mb": 3072,
+    "emulator": "37.1.11",
+    "host_cpu": "AMD Ryzen 7 6800H with Radeon Graphics",
+    "host_logical_cpus": 16,
+    "host_ram_gb": 15.3,
+    "host_power": "Online",
+    "host_battery_pct": 100,
+    "host_power_plan": "Silent",
+    "ro.build.display.id": "sdk_phone_x86_64-userdebug 11 RSR1.210722.013.A2 10067904 test-keys",
+    "ro.build.version.release": "11",
+    "ro.build.version.sdk": "30",
+    "ro.build.version.security_patch": "2021-08-05",
+    "ro.build.type": "userdebug",
+    "ro.build.tags": "test-keys",
+    "ro.product.model": "Android SDK built for x86_64",
+    "ro.openemu.rom.version": "",
+    "suite": {
+      "ro.build.version.release": "11",
+      "ro.build.version.sdk": "30",
+      "ro.product.model": "Android SDK built for x86_64",
+      "ro.product.cpu.abi": "x86_64",
+      "nproc": "6",
+      "memTotal": "3056872 kB"
+    }
+  },
+  "raw": {
+    "snapshot_start_boot_s": [
+      5.85,
+      4.97,
+      5.05
+    ],
+    "snapshot_start_usable_s": [
+      6.75,
+      5.5,
+      5.56
+    ],
+    "cold_boot_s": [
+      43.27,
+      40.23
+    ],
+    "cold_usable_s": [
+      43.93,
+      40.8
+    ],
+    "mem_total_mb": [
+      2985
+    ],
+    "idle_mem_available_mb": [
+      2207
+    ],
+    "idle_used_ram_mb": [
+      1016
+    ],
+    "idle_processes": [
+      283
+    ],
+    "idle_user_processes": [
+      118
+    ],
+    "packages": [
+      163
+    ],
+    "idle_guest_cpu_pct": [
+      0.2
+    ],
+    "idle_host_cpu_pct_of_one_core": [
+      15.4
+    ],
+    "idle_host_private_mb": [
+      4330
+    ],
+    "adb_roundtrip_ms": [
+      108,
+      96,
+      102,
+      97,
+      95
+    ],
+    "launch_cold_settings_ms": [
+      830,
+      754,
+      768
+    ],
+    "launch_cold_wall_settings_ms": [
+      1217,
+      1151,
+      1143
+    ],
+    "launch_hot_settings_ms": [
+      173,
+      192,
+      178
+    ],
+    "launch_via_monkey_settings_ms": [
+      398,
+      373,
+      348
+    ],
+    "input_tap_ms": [
+      758,
+      789,
+      820,
+      751,
+      723,
+      800,
+      714,
+      787
+    ],
+    "input_keyevent_ms": [
+      722,
+      676,
+      693,
+      679,
+      670,
+      680,
+      704,
+      683
+    ],
+    "screencap_png_ms": [
+      320,
+      315,
+      303,
+      311,
+      304,
+      304,
+      304,
+      304,
+      334,
+      346
+    ],
+    "screencap_raw_ms": [
+      527,
+      509,
+      672,
+      562,
+      549
+    ],
+    "cpu_md5_128MiB_ms": [
+      535,
+      510,
+      479
+    ],
+    "disk_write_256MiB_ms": [
+      4201,
+      689,
+      717
+    ],
+    "disk_read_256MiB_cached_ms": [
+      144,
+      151,
+      136
+    ]
+  },
+  "summary": {
+    "snapshot_start_boot_s": 5.05,
+    "snapshot_start_usable_s": 5.56,
+    "cold_boot_s": 41.75,
+    "cold_usable_s": 42.364999999999995,
+    "mem_total_mb": 2985,
+    "idle_mem_available_mb": 2207,
+    "idle_used_ram_mb": 1016,
+    "idle_processes": 283,
+    "idle_user_processes": 118,
+    "packages": 163,
+    "idle_guest_cpu_pct": 0.2,
+    "idle_host_cpu_pct_of_one_core": 15.4,
+    "idle_host_private_mb": 4330,
+    "adb_roundtrip_ms": 97,
+    "launch_cold_settings_ms": 768,
+    "launch_cold_wall_settings_ms": 1151,
+    "launch_hot_settings_ms": 178,
+    "launch_via_monkey_settings_ms": 373,
+    "input_tap_ms": 772.5,
+    "input_keyevent_ms": 681.5,
+    "screencap_png_ms": 307.5,
+    "screencap_raw_ms": 549,
+    "oe_mirror_fps_native": 2,
+    "ui_frames": 725,
+    "ui_janky_pct": 5.93,
+    "ui_frame_p50_ms": 7,
+    "ui_frame_p90_ms": 9,
+    "ui_frame_p99_ms": 20,
+    "cpu_md5_128MiB_ms": 510,
+    "disk_write_256MiB_ms": 717,
+    "disk_read_256MiB_cached_ms": 144,
+    "disk_write_mb_s": 357
+  },
+  "notes": []
+}
