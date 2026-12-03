@@ -6,7 +6,7 @@ out of your way.
 
 No terminal. No configuration. Double-click, wait once, use Android.
 
-> **Status: 0.3.1 is the current release.** It is the Rust rewrite, which replaced the Electron app
+> **Status: 0.4.0 is the current release.** It is the Rust rewrite, which replaced the Electron app
 > (0.2.0 and older). Get it from the
 > [latest release](https://github.com/filipgal16/open-emulator/releases/latest).
 >
