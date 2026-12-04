@@ -349,11 +349,14 @@ was read without unpacking it (`design/bench/phase0/partitions.py`). Nothing ins
   it is a static overlay for `android`, like the image's own in `/product/overlay`.
 - **No navigation bar.** The app's rail already has Back, Home and Recents. Set `hw.mainKeys=yes`
   in the AVD settings, with no image change. Games get the bar's 48 dp back.
-- **A status bar for a PC**: no SIM, mobile-signal or airplane icons, through the `icon_blacklist`
-  setting at provisioning (S1).
+- **A status bar for a PC**: no SIM, mobile-signal, airplane or battery icons, through the
+  `icon_blacklist` setting at provisioning (S1). *Done: `ROM_SETTINGS` in
+  `crates/oe-engine/src/sdk/provision.rs`.*
 - **About**: Settings → About names openemu OS, its version and OpenEmulator One.
 - **Defaults for a PC**: no lock screen, no screen timeout, no haptics and no ringtones. Removing
-  the ringtone files also frees space.
+  the ringtone files also frees space. *Provisioning already turned off the lock screen and the
+  timeout; it now also turns off touch sounds, dial-pad tones, the charging sound and haptics.
+  Removing the ringtones is builder work.*
 
 **Builder work:**
 
