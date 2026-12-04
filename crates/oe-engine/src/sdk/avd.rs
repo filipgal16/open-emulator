@@ -141,6 +141,7 @@ mod tests {
         let config = std::fs::read_to_string(&paths.config_ini).unwrap();
         assert!(config.contains("hw.cpu.ncore=4\n"));
         assert!(config.contains("image.sysdir.1=system-images/android-30/openemu/x86_64/\n"));
+        assert!(config.contains("hw.mainKeys=yes\n"), "no navigation bar: the app's rail has Back, Home and Recents");
         let pointer = std::fs::read_to_string(&paths.pointer_ini).unwrap();
         assert!(pointer.contains(&format!("path.rel=avd/{}.avd", profile.avd_name)));
         assert!(pointer.contains("target=android-30"));

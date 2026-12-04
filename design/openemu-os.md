@@ -348,7 +348,9 @@ was read without unpacking it (`design/bench/phase0/partitions.py`). Nothing ins
 - **Our colours.** An overlay carries the app's palette into Android's accent and surfaces. Per S1,
   it is a static overlay for `android`, like the image's own in `/product/overlay`.
 - **No navigation bar.** The app's rail already has Back, Home and Recents. Set `hw.mainKeys=yes`
-  in the AVD settings, with no image change. Games get the bar's 48 dp back.
+  in the AVD settings, with no image change. Games get the bar's 48 dp back. *Done:
+  `android/config/avd_config.ini`, for every profile. A device's first start after the change may
+  cold-boot once, because its snapshot was saved with the bar.*
 - **A status bar for a PC**: no SIM, mobile-signal, airplane or battery icons, through the
   `icon_blacklist` setting at provisioning (S1). *Done: `ROM_SETTINGS` in
   `crates/oe-engine/src/sdk/provision.rs`.*
