@@ -8,3 +8,6 @@
   regenerates it.
 - `build.prop.*`: the four `build.prop` files of the stock API 30 image, byte for byte. Kept with
   their original line endings (see `.gitattributes`).
+- `fonts.xml`: `/system/etc/fonts.xml` of the stock API 30 image, byte for byte, read out of the
+  image's system volume. The font list edit is tested against it. Kept with its original line
+  endings too.

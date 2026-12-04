@@ -8,6 +8,7 @@
 # shipped.
 *.img.gz                                binary
 crates/oe-formats/testdata/build.prop.* -text
+crates/oe-formats/testdata/fonts.xml     -text
 
 # Written into our ROMs byte for byte, and pinned by SHA-256 in oe-formats' tests: the fonts are
 # binary anyway, and the licence beside them must keep its LF line endings on every checkout too.
