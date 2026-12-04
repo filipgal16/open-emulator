@@ -15,6 +15,7 @@ path = "src/main.rs"
 iced = { workspace = true }
 oe-core = { workspace = true }
 oe-engine = { workspace = true }
+oe-formats = { workspace = true }
 oe-store = { workspace = true }
 oe-win = { workspace = true }
 raw-window-handle = { workspace = true }

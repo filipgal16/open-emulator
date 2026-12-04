@@ -14,6 +14,7 @@ pub mod builder;
 pub mod bytes;
 pub mod cpio;
 pub mod ext4;
+pub mod fonts;
 pub mod gpt;
 pub mod initrd;
 pub mod iso9660;

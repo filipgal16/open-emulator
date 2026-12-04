@@ -3,6 +3,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 use oe_core::core::{Core, CorePaths};
+use oe_formats::fonts::Inter;
 use oe_ui::app::{App, CORE, EVENTS};
 
 fn main() -> iced::Result {
@@ -26,13 +27,14 @@ fn main() -> iced::Result {
     *EVENTS.lock().unwrap_or_else(|p| p.into_inner()) = Some(events);
 
     // Inter, the closest open font to Graphite's type, built in so it looks the same on every PC.
+    // The same copy the ROM builder writes into our Android images.
     let result = iced::application(App::boot, App::update, App::view)
         .title("open-emulator")
         .theme(App::theme)
         .subscription(App::subscription)
-        .font(include_bytes!("../assets/fonts/Inter-Regular.ttf").as_slice())
-        .font(include_bytes!("../assets/fonts/Inter-Medium.ttf").as_slice())
-        .font(include_bytes!("../assets/fonts/Inter-SemiBold.ttf").as_slice())
+        .font(Inter::Regular.bytes())
+        .font(Inter::Medium.bytes())
+        .font(Inter::SemiBold.bytes())
         .default_font(oe_ui::theme::REGULAR)
         .window(iced::window::Settings {
             size: iced::Size::new(1100.0, 760.0),
