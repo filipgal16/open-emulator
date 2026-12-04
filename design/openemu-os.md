@@ -1,10 +1,10 @@
 # openemu OS: an Android that is ours
 
-Status: **plan; Phase 0 done on 2026-12-03 except S4 and S5.** Written on 2026-12-03, after
-reading `design/openemu-rom.md`, `LICENSING.md`, the ROM builder in `crates/oe-formats`, and every
-place the app talks to Android, and after checking the images on a development PC. The baseline
-and spikes S0 to S3 are answered in "Phase 0 results". S4 waits for a download, S5 for a build
-machine.
+Status: **plan; Phase 0 done except S5.** Written on 2026-12-03, after reading
+`design/openemu-rom.md`, `LICENSING.md`, the ROM builder in `crates/oe-formats`, and every place the
+app talks to Android, and after checking the images on a development PC. The baseline and spikes
+S0 to S4 are answered in "Phase 0 results" (S4 on 2026-12-04). S5 waits for a build machine, and the
+baseline for a low-end reference PC.
 
 Working names: **openemu OS** for the system, and **OpenEmulator One** for the virtual device, the
 name the ROM already gives it. Both are placeholders until they are chosen.
@@ -301,11 +301,37 @@ went when that boot ended.
   core. That is more than everything else Android does at idle: the baseline's 0.2 % of six cores
   is about 1.4 % of one. An agent that is told removes this cost.
 
-**S4. Waiting for a download.** The builder reads only ext4: `crates/oe-formats` has no EROFS code.
-Google's newer AOSP images (`sys-img2-3.xml`, read on 3 December 2026) are 746 MB for API 35
-(`x86_64-35_r02.zip`), 805 MB for API 36 (`x86_64-36_r02.zip`) and 866 MB for API 37.0
-(`x86_64-37.0_r06.zip`). Answering S4 means downloading one into a scratch folder and reading its
-partitions. Nothing installed changes.
+**S4. Yes: Android 17's image is still ext4, laid out like Android 11's** (answered 4 December 2026).
+Google's `x86_64-37.0_r06.zip` (866 MB, SHA-1 as in `sys-img2-3.xml`) went into a scratch folder and
+was read without unpacking it (`design/bench/phase0/partitions.py`). Nothing installed changed.
+
+| | Android 11 (API 30), openemu 1's base | Android 17 (API 37.0, r06) |
+|---|---|---|
+| Disk | GPT: `vbmeta`, `super` 3,080 MB | GPT: `vbmeta`, `super` 2,408 MB |
+| Logical partitions (LP metadata 10.0) | 1,448 MB used, 1,624 MB unused | 1,871 MB used, 529 MB unused |
+| `system` | ext4, 1,012 MB: 64 MB and 56 inodes free | ext4, 1,091 MB: 64 MB and 90 inodes free |
+| `system_ext` | ext4, 100 MB: 0.3 MB free | ext4, 227 MB: 0.7 MB free |
+| `product` | ext4, 248 MB: 0.8 MB free | ext4, 422 MB: 1.3 MB free |
+| `vendor` | ext4, 64 MB: 0.2 MB and 1 inode free | ext4, 94 MB: 0.3 MB and 2 inodes free |
+| New | | `system_dlkm`, the kernel's modules: EROFS, 7.6 MB |
+| Security patch | 2021-08-05 | **2026-08-05** |
+| Build | `userdebug`, `test-keys` | `userdebug`, `test-keys` |
+| Emulator it needs | | 37.2.11 (the development PC has 37.1.11) |
+
+- Every partition the builder edits is ext4 with the same features as on Android 11
+  (`shared_blocks`, `dir_index`). The image carries the same `VerifiedBootParams.textproto` that
+  the builder already rewrites (`crates/oe-formats/src/avb.rs`). The one EROFS partition,
+  `system_dlkm`, holds kernel modules, which the builder never touches.
+- Room is as tight as on Android 11, so it has to come from removals, as openemu 1's did. `super` has
+  529 MB unused, which only a builder that can grow logical partitions could use (`lp.rs` only
+  reads).
+- Not checked yet:
+  - whether any stock directory is htree-indexed (`dir_index` allows it; on Android 11 none was);
+  - everything above the file system: the app's provisioning, the `dumpsys` output it parses, and
+    Android 12 to 17's permission changes. For example, S3's `MANAGE_ACTIVITY_STACKS` became
+    `MANAGE_ACTIVITY_TASKS`.
+- So moving Track A to Android 17 looks possible, and it would move the security patch from 2021 to
+  2026. It stays `test-keys` (S0), so it does not replace Track B.
 
 **S5. Waiting for a build machine** (decision 2).
 
@@ -484,14 +510,15 @@ download at all.
 2. **A Linux build machine for spike S5.** Recommended: it decides Track B.
 3. **ARM games and Google Play in a product that is sold.** Get legal advice first, before selling
    anything that includes Google's translator or Google's apps (`LICENSING.md`).
-4. **Android version.** Recommended: stay on Android 11 for Track A, and build Track B on the newest
-   Android.
+4. **Android version.** Recommended: build Track B on the newest Android. For Track A, S4 found
+   that Google's Android 17 image fits the builder and has a 2026 security patch instead of 2021.
+   Decide whether Track A moves there before Phase 1 builds on Android 11, or after.
 5. **Animations.** Turn them back on if Phase 3's measurements agree.
 
 ## Order
 
-1. Phase 0: the baseline and spikes S0 to S3 are done (3 December 2026). S4 needs a download of
-   about 0.8 GB. Start S5 once a build machine is approved.
+1. Phase 0: the baseline and spikes S0 to S4 are done (3 and 4 December 2026). Start S5 once a
+   build machine is approved.
 2. Phase 1: our look.
 3. Phase 2: the clipboard, then the agent, then Home.
 4. Phase 3: the budget, the tuning, the animations.
