@@ -345,7 +345,14 @@ was read without unpacking it (`design/bench/phase0/partitions.py`). Nothing ins
   Android's. Our brand during a cold boot belongs on that screen, which is app work.
 - **Our font.** The app uses Inter (`crates/oe-ui/src/main.rs`, SIL Open Font Licence). Put it in
   `/system/fonts` and point Android's `sans-serif` at it in `fonts.xml`, so Android's text matches
-  the app's. That takes about 2 MB.
+  the app's. That takes about 1 MB: three weights of about 325 KB. *Builder side done: one copy of
+  Inter in `crates/oe-formats/assets/fonts/`, shared with the app and pinned by SHA-256
+  (`fonts.rs`); `Source::Font` and `Source::FontLicence`; the `fonts.xml` edit (`fonts_xml.rs`),
+  which keeps Roboto right behind Inter as the first fallback; and `Transform::InterSansSerif`,
+  which validation refuses unless the recipe creates the three font files. Measured on the stock
+  image: `/system/fonts` is a linear directory (259 entries in 3 blocks), so the ext4 editor can
+  add to it, and its fonts are `system_file`, mode 0644. Left: recipe version 2, which needs a ROM
+  build and a cold boot to check.*
 - **Our colours.** An overlay carries the app's palette into Android's accent and surfaces. Per S1,
   it is a static overlay for `android`, like the image's own in `/product/overlay`.
 - **No navigation bar.** The app's rail already has Back, Home and Recents. Set `hw.mainKeys=yes`
@@ -363,9 +370,12 @@ was read without unpacking it (`design/bench/phase0/partitions.py`). Nothing ins
 
 **Builder work:**
 
-- a new `Source` kind for files kept in `android/openemu/` and pinned by SHA-256;
-- a `fonts.xml` edit;
-- parent directories other than `/system`;
+- a new `Source` kind for files kept in `android/openemu/` and pinned by SHA-256; *done another
+  way: the fonts are built into the binary from `crates/oe-formats/assets/fonts/`, so the app and
+  the builder share one copy and a build reads nothing from disk;*
+- a `fonts.xml` edit; *done;*
+- parent directories other than `/system`; *`/system/fonts` is measured (above), so it can be
+  listed in `stock_dirs` when recipe 2 uses it;*
 - recipe version 2.
 
 **Done when:**
