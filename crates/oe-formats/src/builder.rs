@@ -23,6 +23,7 @@ use crate::avb::{
 use crate::build_prop::{rewrite_identity, upsert_props};
 use crate::bytes::{hex, js_line_spans, replace_first_line};
 use crate::ext4::{Ext4Volume, FileDisk, NewInodeOptions, OpenOptions};
+use crate::fonts;
 use crate::gpt::{find_partition, read_gpt};
 use crate::lp::{find_logical, read_lp_metadata};
 use crate::recipe::{
@@ -303,17 +304,25 @@ pub struct RomState {
 /// cannot change within a run, while `rom_state` is asked on every launch and every cold start.
 static WALLPAPER: OnceLock<Vec<u8>> = OnceLock::new();
 
+/// The bytes of every source the recipe's files use, and of no other.
 fn contents_for(recipe: &RomRecipe) -> Result<HashMap<Source, Vec<u8>>> {
     let mut contents = HashMap::new();
-    if recipe.files.iter().any(|f| f.source == Some(Source::Wallpaper)) {
-        let wallpaper = match WALLPAPER.get() {
-            Some(wallpaper) => wallpaper.clone(),
-            None => {
-                let rendered = render_wallpaper()?;
-                WALLPAPER.get_or_init(|| rendered).clone()
-            }
+    for source in recipe.files.iter().filter_map(|f| f.source) {
+        if contents.contains_key(&source) {
+            continue;
+        }
+        let bytes = match source {
+            Source::Wallpaper => match WALLPAPER.get() {
+                Some(wallpaper) => wallpaper.clone(),
+                None => {
+                    let rendered = render_wallpaper()?;
+                    WALLPAPER.get_or_init(|| rendered).clone()
+                }
+            },
+            Source::Font(face) => face.bytes().to_vec(),
+            Source::FontLicence => fonts::OFL.as_bytes().to_vec(),
         };
-        contents.insert(Source::Wallpaper, wallpaper);
+        contents.insert(source, bytes);
     }
     Ok(contents)
 }
@@ -727,7 +736,8 @@ fn edit_volume(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::recipe::openemu_recipe;
+    use crate::fonts::Inter;
+    use crate::recipe::{openemu_recipe, RomFile};
 
     fn make_image(dir: &Path, manifest: Option<&str>) {
         fs::create_dir_all(dir).unwrap();
@@ -811,6 +821,28 @@ mod tests {
             Some(r#"{"builder":"openemu-rom","builderRevision":-1,"recipeHash":"x","baseDigest":"y","romId":"z"}"#),
         );
         assert!(state_of().reason.contains("builder changed"));
+    }
+
+    #[test]
+    fn contents_are_those_of_the_sources_the_files_use() {
+        let mut recipe = openemu_recipe();
+        recipe.files.retain(|file| file.source.is_none());
+        assert!(contents_for(&recipe).unwrap().is_empty(), "nothing is drawn or read that no file uses");
+
+        let file = |path: &str, source| RomFile {
+            volume: Volume::System,
+            path: path.into(),
+            kind: FileKind::File,
+            mode: 0o644,
+            selinux: "u:object_r:system_file:s0".into(),
+            source: Some(source),
+        };
+        recipe.files.push(file("/system/fonts/Inter-Medium.ttf", Source::Font(Inter::Medium)));
+        recipe.files.push(file("/system/fonts/Inter-OFL.txt", Source::FontLicence));
+        let contents = contents_for(&recipe).unwrap();
+        assert_eq!(contents.len(), 2);
+        assert_eq!(contents[&Source::Font(Inter::Medium)], Inter::Medium.bytes());
+        assert_eq!(contents[&Source::FontLicence], fonts::OFL.as_bytes());
     }
 
     #[test]

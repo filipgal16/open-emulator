@@ -16,6 +16,7 @@ use sha2::{Digest, Sha256};
 
 use crate::build_prop::{check_identity, check_prop, RomIdentity};
 use crate::bytes::{hex, json_quote};
+use crate::fonts::Inter;
 use crate::{fail, Result};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -94,12 +95,22 @@ impl FileKind {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Source {
     Wallpaper,
+    /// One weight of Inter, the same file the app draws its window with ([`crate::fonts`]).
+    Font(Inter),
+    /// The licence Inter is under, which goes wherever the fonts go.
+    FontLicence,
 }
 
 impl Source {
+    /// How the recipe hash names it: one name per source, never reused for another, or a changed
+    /// file could hide behind an unchanged one.
     pub fn name(self) -> &'static str {
         match self {
             Source::Wallpaper => "wallpaper",
+            Source::Font(Inter::Regular) => "inter-regular",
+            Source::Font(Inter::Medium) => "inter-medium",
+            Source::Font(Inter::SemiBold) => "inter-semibold",
+            Source::FontLicence => "inter-licence",
         }
     }
 }
@@ -863,6 +874,14 @@ mod tests {
     fn a_missing_content_is_an_error_not_a_hash_of_nothing() {
         let error = recipe_hash(&openemu_recipe(), &HashMap::new(), BUILDER_REVISION, RomParams::default()).unwrap_err();
         assert!(error.0.contains("wallpaper.png is built from 'wallpaper'"), "{error}");
+    }
+
+    #[test]
+    fn every_source_has_a_name_of_its_own() {
+        let sources: Vec<Source> =
+            [Source::Wallpaper, Source::FontLicence].into_iter().chain(Inter::ALL.map(Source::Font)).collect();
+        let names: HashSet<&str> = sources.iter().map(|source| source.name()).collect();
+        assert_eq!(names.len(), sources.len(), "{names:?}");
     }
 
     // ── validate_recipe refusals ────────────────────────────────────────────────────────────────
