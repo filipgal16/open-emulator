@@ -339,9 +339,10 @@ was read without unpacking it (`design/bench/phase0/partitions.py`). Nothing ins
 
 ## Phase 1: our look (Track A, recipe openemu 2; medium)
 
-- **Boot animation.** Made in code from the mark, the way the wallpaper is
-  (`crates/oe-formats/src/wallpaper.rs`), into `/system/media/bootanimation.zip`. Starts resume
-  from a snapshot, so it shows only on cold boots. Keep it short.
+- ~~**Boot animation.**~~ *Dropped on 2026-12-04: it would never be seen.* The app starts the
+  emulator with `-no-boot-anim` (`crates/oe-engine/src/sdk/avd_config.rs`), and until Android is
+  ready it shows its own boot screen ("Booting Android.", `crates/oe-ui/src/views/device.rs`), not
+  Android's. Our brand during a cold boot belongs on that screen, which is app work.
 - **Our font.** The app uses Inter (`crates/oe-ui/src/main.rs`, SIL Open Font Licence). Put it in
   `/system/fonts` and point Android's `sans-serif` at it in `fonts.xml`, so Android's text matches
   the app's. That takes about 2 MB.
@@ -362,16 +363,14 @@ was read without unpacking it (`design/bench/phase0/partitions.py`). Nothing ins
 
 **Builder work:**
 
-- new `Source` kinds, one for files kept in `android/openemu/` and pinned by SHA-256, and one for
-  the generated boot animation;
+- a new `Source` kind for files kept in `android/openemu/` and pinned by SHA-256;
 - a `fonts.xml` edit;
 - parent directories other than `/system`;
 - recipe version 2.
 
 **Done when:**
 
-- a cold boot shows our animation, then lands on Android in Inter with our colours, no navigation
-  bar and a clean status bar;
+- a cold boot lands on Android in Inter with our colours, no navigation bar and a clean status bar;
 - `cargo xtask rom-check` passes;
 - no Phase 0 number gets worse.
 
