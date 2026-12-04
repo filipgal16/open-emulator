@@ -3183,6 +3183,7 @@ dependencies = [
  "iced",
  "oe-core",
  "oe-engine",
+ "oe-formats",
  "oe-store",
  "oe-win",
  "raw-window-handle",

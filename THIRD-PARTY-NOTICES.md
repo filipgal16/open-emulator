@@ -741,7 +741,7 @@ Total: 582 crates, 33 distinct licence expressions.
 
 ### Inter 4.001
 
-Built into the app as `crates/oe-ui/assets/fonts/Inter-Regular.ttf`, `Inter-Medium.ttf` and
+Built into the app as `crates/oe-formats/assets/fonts/Inter-Regular.ttf`, `Inter-Medium.ttf` and
 `Inter-SemiBold.ttf`, the static instances Google Fonts serves (https://fonts.google.com/specimen/Inter).
 
 Copyright 2016 The Inter Project Authors (https://github.com/rsms/inter)
