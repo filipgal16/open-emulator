@@ -69,12 +69,25 @@ const DEXOPT_PACKAGES: &[&str] = &["com.android.settings", "com.android.systemui
 /// mouse, and transitions read as lag there. Bluetooth off by default: nothing on a PC pairs with
 /// the guest's virtual radio. The screensaver off: both recipes remove the stock dreams, and one
 /// that started anyway would cover the game. All stay changeable in Settings.
+///
+/// A status bar and sounds for a PC (`design/openemu-os.md`, Phase 1; spike S1 showed the setting
+/// works on this image):
+/// - `icon_blacklist` hides the icons of a phone that is not there: mobile signal and SIM,
+///   airplane mode, and a battery that is always full. Setting it replaces Android's own list, so
+///   that list (`rotate`, `headset`) is kept. Wi-Fi stays: its icon is how a lost network shows.
+/// - No touch sounds, dial-pad tones or charging sound, which would come out of the PC's speakers
+///   on every click, and no haptic feedback, which a PC cannot give.
 const ROM_SETTINGS: &[&str] = &[
     "settings put global window_animation_scale 0",
     "settings put global transition_animation_scale 0",
     "settings put global animator_duration_scale 0",
     "settings put global bluetooth_on 0",
     "settings put secure screensaver_enabled 0",
+    "settings put secure icon_blacklist rotate,headset,mobile,airplane,battery",
+    "settings put system sound_effects_enabled 0",
+    "settings put system dtmf_tone 0",
+    "settings put global charging_sounds_enabled 0",
+    "settings put system haptic_feedback_enabled 0",
 ];
 
 /// Quick Boot's own snapshot name. Saved under any other name, the emulator ignores it on launch
@@ -145,4 +158,32 @@ pub async fn provision_guest(input: ProvisionInput<'_>) -> CommandResult {
     }
     log("provisioned");
     CommandResult::synthetic(0, vec!["provisioned=1".into()], Vec::new())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Provisioning is best-effort and ignores failures, so a typo here would fail silently.
+    #[test]
+    fn rom_settings_are_one_key_and_one_value_in_a_real_namespace() {
+        for command in ROM_SETTINGS {
+            let words: Vec<&str> = command.split_whitespace().collect();
+            assert_eq!(words.len(), 5, "{command}");
+            assert_eq!(words[..2], ["settings", "put"], "{command}");
+            assert!(matches!(words[2], "global" | "secure" | "system"), "{command}");
+        }
+    }
+
+    #[test]
+    fn the_status_bar_hides_the_phone_icons_and_keeps_androids_own_list() {
+        let list = ROM_SETTINGS.iter().find_map(|c| c.strip_prefix("settings put secure icon_blacklist ")).expect("icon_blacklist is set");
+        let slots: Vec<&str> = list.split(',').collect();
+        for slot in ["rotate", "headset", "mobile", "airplane", "battery"] {
+            assert!(slots.contains(&slot), "{slot} missing from {list}");
+        }
+        for slot in ["wifi", "clock"] {
+            assert!(!slots.contains(&slot), "{slot} must stay visible: {list}");
+        }
+    }
 }
