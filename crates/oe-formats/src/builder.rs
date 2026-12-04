@@ -24,6 +24,7 @@ use crate::build_prop::{rewrite_identity, upsert_props};
 use crate::bytes::{hex, js_line_spans, replace_first_line};
 use crate::ext4::{Ext4Volume, FileDisk, NewInodeOptions, OpenOptions};
 use crate::fonts;
+use crate::fonts_xml::inter_as_sans_serif;
 use crate::gpt::{find_partition, read_gpt};
 use crate::lp::{find_logical, read_lp_metadata};
 use crate::recipe::{
@@ -594,6 +595,7 @@ fn apply_transform(edit: &RomEdit, stock: &[u8], params: RomParams) -> Result<Ve
             };
             expand_arm_cpuinfo(stock, cores)
         }
+        Transform::InterSansSerif => inter_as_sans_serif(stock),
     }
 }
 

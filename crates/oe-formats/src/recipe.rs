@@ -129,17 +129,22 @@ pub struct RomFile {
     pub source: Option<Source>,
 }
 
-/// `arm-cpuinfo`: the `/proc/cpuinfo` the ARM translator shows translated apps, repeated once per
-/// guest core. See [`crate::arm_cpuinfo`]. Needs [`RomParams::arm_cpu_cores`].
+/// How a stock file is rewritten.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Transform {
+    /// `arm-cpuinfo`: the `/proc/cpuinfo` the ARM translator shows translated apps, repeated once
+    /// per guest core. See [`crate::arm_cpuinfo`]. Needs [`RomParams::arm_cpu_cores`].
     ArmCpuinfo,
+    /// `inter-sans-serif`: Android's font list with Inter as its default family. See
+    /// [`crate::fonts_xml`]. The recipe has to create the font files it names, in [`FONTS_DIR`].
+    InterSansSerif,
 }
 
 impl Transform {
     pub fn name(self) -> &'static str {
         match self {
             Transform::ArmCpuinfo => "arm-cpuinfo",
+            Transform::InterSansSerif => "inter-sans-serif",
         }
     }
 }
@@ -220,6 +225,9 @@ pub(crate) const SYSTEM_FILE: &str = "u:object_r:system_file:s0";
 const MEDIA_DIR: &str = "/system/media";
 const WALLPAPER_DIR: &str = "/system/media/openemu";
 const WALLPAPER: &str = "/system/media/openemu/wallpaper.png";
+
+/// Where Android's font list finds the files it names: on the system volume, also as Android sees it.
+pub const FONTS_DIR: &str = "/system/fonts";
 
 pub(crate) fn under(dir: &str, names: &[&str]) -> Vec<String> {
     names.iter().map(|name| format!("{dir}/{name}")).collect()
@@ -711,6 +719,24 @@ pub fn validate_recipe(recipe: &RomRecipe) -> Result<()> {
 
         created.insert(key, file.kind);
     }
+
+    // A font list naming files that are not there leaves Android without its default typeface,
+    // the one its own UI and every app that asks for no other draw with.
+    if recipe.edits().iter().any(|edit| edit.transform == Transform::InterSansSerif) {
+        for face in Inter::ALL {
+            let path = format!("{FONTS_DIR}/{}", face.file_name());
+            let shipped = recipe.files.iter().any(|file| {
+                file.volume == Volume::System && file.path == path && file.source == Some(Source::Font(face))
+            });
+            if !shipped {
+                fail!(
+                    "{}: its font list names {}, but it does not create system:{path} from that font",
+                    recipe.id,
+                    face.file_name()
+                );
+            }
+        }
+    }
     Ok(())
 }
 
@@ -874,6 +900,33 @@ mod tests {
     fn a_missing_content_is_an_error_not_a_hash_of_nothing() {
         let error = recipe_hash(&openemu_recipe(), &HashMap::new(), BUILDER_REVISION, RomParams::default()).unwrap_err();
         assert!(error.0.contains("wallpaper.png is built from 'wallpaper'"), "{error}");
+    }
+
+    #[test]
+    fn a_font_list_naming_inter_needs_each_of_its_files() {
+        let mut recipe = openemu_recipe();
+        let fonts_xml = RomEdit { volume: Volume::System, path: "/system/etc/fonts.xml".into(), transform: Transform::InterSansSerif };
+        recipe.edits = Some(vec![fonts_xml]);
+        let error = validate_recipe(&recipe).unwrap_err().0;
+        assert!(error.contains("does not create system:/system/fonts/Inter-Regular.ttf"), "{error}");
+
+        let file = |path: String, kind, source| RomFile {
+            volume: Volume::System,
+            path,
+            kind,
+            mode: if kind == FileKind::Dir { 0o755 } else { 0o644 },
+            selinux: SYSTEM_FILE.into(),
+            source,
+        };
+        recipe.files.push(file(FONTS_DIR.into(), FileKind::Dir, None));
+        for face in Inter::ALL {
+            recipe.files.push(file(format!("{FONTS_DIR}/{}", face.file_name()), FileKind::File, Some(Source::Font(face))));
+        }
+        validate_recipe(&recipe).unwrap();
+
+        recipe.files.last_mut().unwrap().source = Some(Source::Font(Inter::Regular));
+        let error = validate_recipe(&recipe).unwrap_err().0;
+        assert!(error.contains("names Inter-SemiBold.ttf"), "each file from its own weight: {error}");
     }
 
     #[test]
