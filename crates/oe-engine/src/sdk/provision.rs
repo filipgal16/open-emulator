@@ -6,6 +6,7 @@
 
 use std::time::Duration;
 
+use oe_formats::recipe::RomRecipe;
 use oe_formats::recipes::recipe_by_id;
 
 use crate::env_file::GuestProfile;
@@ -90,6 +91,22 @@ const ROM_SETTINGS: &[&str] = &[
     "settings put system haptic_feedback_enabled 0",
 ];
 
+/// For a ROM without ringtones (openemu from recipe 3). Android sets a default ringtone only when
+/// its media scan finds the file, so a new device has none. A device set up on an older image keeps
+/// the default it had, which now names a file that is gone, and Settings then gives the phone
+/// ringtone its media row's number for a name. Deleting the setting leaves it as a new device is:
+/// "None". Like the settings above, it is applied again after each ROM update.
+const NO_RINGTONE: &str = "settings delete system ringtone";
+
+/// What provisioning runs inside one of our ROMs.
+fn rom_commands(recipe: &RomRecipe) -> Vec<&'static str> {
+    let mut commands = ROM_SETTINGS.to_vec();
+    if !recipe.has_ringtones() {
+        commands.push(NO_RINGTONE);
+    }
+    commands
+}
+
 /// Quick Boot's own snapshot name. Saved under any other name, the emulator ignores it on launch
 /// and cold-boots instead, which is what made provisioning look successful while every later
 /// start still took half a minute.
@@ -122,10 +139,10 @@ pub async fn provision_guest(input: ProvisionInput<'_>) -> CommandResult {
         }
     }
 
-    if recipe_by_id(&profile.image_tag).is_some() {
+    if let Some(recipe) = recipe_by_id(&profile.image_tag) {
         log("provisioning: open-emulator image tunings");
-        for command in ROM_SETTINGS {
-            shell((*command).to_owned(), Duration::from_secs(30)).await;
+        for command in rom_commands(&recipe) {
+            shell(command.to_owned(), Duration::from_secs(30)).await;
         }
     }
 
@@ -185,5 +202,16 @@ mod tests {
         for slot in ["wifi", "clock"] {
             assert!(!slots.contains(&slot), "{slot} must stay visible: {list}");
         }
+    }
+
+    /// A device updated to a ROM without ringtones keeps no default naming one; a ROM that still
+    /// has them keeps the device's.
+    #[test]
+    fn only_a_rom_without_ringtones_clears_the_default_ringtone() {
+        let openemu = recipe_by_id("openemu").expect("openemu");
+        assert_eq!(rom_commands(&openemu).last(), Some(&NO_RINGTONE));
+        assert_eq!(NO_RINGTONE.split_whitespace().collect::<Vec<_>>(), ["settings", "delete", "system", "ringtone"]);
+        let compat = recipe_by_id("openemu-compat").expect("openemu-compat");
+        assert_eq!(rom_commands(&compat), ROM_SETTINGS);
     }
 }

@@ -204,6 +204,12 @@ impl RomRecipe {
     pub fn edits(&self) -> &[RomEdit] {
         self.edits.as_deref().unwrap_or(&[])
     }
+
+    /// Whether the image keeps Android's ringtones. openemu has none from recipe 3, so a new device
+    /// gets no default ringtone; one set up on an older image keeps a default that is not there.
+    pub fn has_ringtones(&self) -> bool {
+        !self.debloat.product.iter().any(|path| path == RINGTONES)
+    }
 }
 
 /// Bumped whenever the builder changes how it applies a recipe (a different edit order, a fixed
@@ -890,6 +896,8 @@ mod tests {
         );
         assert!(r.files.iter().all(|f| f.volume == Volume::System && f.selinux == SYSTEM_FILE));
         // Of Android's sounds only the ringtones go, from the product volume, which holds them.
+        assert!(!r.has_ringtones());
+        assert!(recipe_1().has_ringtones());
         for volume in Volume::ALL {
             let sounds: Vec<&String> = r.debloat.get(volume).iter().filter(|p| p.contains("/media/")).collect();
             let expected: &[&str] = if volume == Volume::Product { &["/media/audio/ringtones"] } else { &[] };
