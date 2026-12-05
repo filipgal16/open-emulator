@@ -806,7 +806,9 @@ mod tests {
     #[test]
     fn state_nothing_built_an_old_builder_a_changed_builder_revision() {
         let dir = tempfile::tempdir().unwrap();
-        let contents = HashMap::from([(Source::Wallpaper, b"png".to_vec())]);
+        let mut contents: HashMap<Source, Vec<u8>> = Inter::ALL.map(|face| (Source::Font(face), face.bytes().to_vec())).into();
+        contents.insert(Source::FontLicence, fonts::OFL.as_bytes().to_vec());
+        contents.insert(Source::Wallpaper, b"png".to_vec());
         let recipe = openemu_recipe();
         let state_of = || rom_state(dir.path(), &recipe, Some(&contents), RomParams::default()).unwrap();
         assert_eq!(state_of().reason, "not built");

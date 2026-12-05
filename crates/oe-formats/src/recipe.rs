@@ -214,9 +214,11 @@ impl RomRecipe {
 // 2: the ROM id became a build id over recipe, base and vbmeta, not the vbmeta digest alone.
 pub const BUILDER_REVISION: u32 = 2;
 
-// ── Recipe v1 ───────────────────────────────────────────────────────────────────────────────────
+// ── Recipe v2 ───────────────────────────────────────────────────────────────────────────────────
 
-const VERSION: u32 = 1;
+/// 1: debloat, identity and the wallpaper. 2: Inter as Android's typeface (`design/openemu-os.md`,
+/// Phase 1).
+const VERSION: u32 = 2;
 
 pub(crate) const SYSTEM_FILE: &str = "u:object_r:system_file:s0";
 
@@ -228,6 +230,10 @@ const WALLPAPER: &str = "/system/media/openemu/wallpaper.png";
 
 /// Where Android's font list finds the files it names: on the system volume, also as Android sees it.
 pub const FONTS_DIR: &str = "/system/fonts";
+
+/// Inter's licence, which goes wherever the fonts go. In our own directory beside the wallpaper,
+/// not in `/system/fonts`, where an app that tries every file as a font would find one that is not.
+const FONT_LICENCE: &str = "/system/media/openemu/Inter-OFL.txt";
 
 pub(crate) fn under(dir: &str, names: &[&str]) -> Vec<String> {
     names.iter().map(|name| format!("{dir}/{name}")).collect()
@@ -350,7 +356,11 @@ pub fn openemu_recipe() -> RomRecipe {
             // upgrades.
             ("ro.config.wallpaper".into(), WALLPAPER.into()),
         ],
-        edits: None,
+        edits: Some(vec![RomEdit {
+            volume: Volume::System,
+            path: "/system/etc/fonts.xml".into(),
+            transform: Transform::InterSansSerif,
+        }]),
         files: vec![
             // This image keeps its media under /product/media; /system/media, the usual AOSP home
             // for boot animations and wallpapers, does not exist on it, so the ROM makes it.
@@ -378,7 +388,31 @@ pub fn openemu_recipe() -> RomRecipe {
                 selinux: SYSTEM_FILE.into(),
                 source: Some(Source::Wallpaper),
             },
+            // Inter, the app's typeface, as Android's: the three files the edited `fonts.xml`
+            // names, with the mode and label of the stock fonts beside them (measured).
+            font_file(Inter::Regular),
+            font_file(Inter::Medium),
+            font_file(Inter::SemiBold),
+            RomFile {
+                volume: Volume::System,
+                path: FONT_LICENCE.into(),
+                kind: FileKind::File,
+                mode: 0o644,
+                selinux: SYSTEM_FILE.into(),
+                source: Some(Source::FontLicence),
+            },
         ],
+    }
+}
+
+fn font_file(face: Inter) -> RomFile {
+    RomFile {
+        volume: Volume::System,
+        path: format!("{FONTS_DIR}/{}", face.file_name()),
+        kind: FileKind::File,
+        mode: 0o644,
+        selinux: SYSTEM_FILE.into(),
+        source: Some(Source::Font(face)),
     }
 }
 
@@ -580,11 +614,13 @@ pub fn used_params(recipe: &RomRecipe, params: RomParams) -> Result<Option<RomPa
 
 /// Directories new files may go into without declaring them: measured on the stock volumes, not
 /// assumed. `/system` is a linear directory of 17 entries in one block on the stock system
-/// volume. Adding one here is a claim about Google's image, so it needs a measurement behind it:
-/// an earlier revision listed `/system/media`, which that image does not have.
+/// volume, and `/system/fonts` one of 259 entries in three blocks (2026-12-04; the ext4 editor
+/// cannot add to a hashed one). Adding one here is a claim about Google's image, so it needs a
+/// measurement behind it: an earlier revision listed `/system/media`, which that image does not
+/// have.
 fn stock_dirs(volume: Volume) -> &'static [&'static str] {
     match volume {
-        Volume::System => &["/system"],
+        Volume::System => &["/system", FONTS_DIR],
         _ => &[],
     }
 }
@@ -770,7 +806,25 @@ mod tests {
     const TEST_WALLPAPER: &[u8] = b"\x89PNG\r\n\x1a\n not really a wallpaper";
 
     fn contents() -> HashMap<Source, Vec<u8>> {
-        HashMap::from([(Source::Wallpaper, TEST_WALLPAPER.to_vec())])
+        let mut contents: HashMap<Source, Vec<u8>> = Inter::ALL.map(|face| (Source::Font(face), face.bytes().to_vec())).into();
+        contents.insert(Source::FontLicence, crate::fonts::OFL.as_bytes().to_vec());
+        contents.insert(Source::Wallpaper, TEST_WALLPAPER.to_vec());
+        contents
+    }
+
+    /// Recipe 1, the one the TypeScript builder knew: recipe 2 without Inter, numbered 1.
+    fn recipe_1() -> RomRecipe {
+        let mut r = openemu_recipe();
+        r.version = 1;
+        r.identity.as_mut().unwrap().display_id = "open-emulator Android 11 (openemu 1)".into();
+        for (key, value) in &mut r.system_props {
+            if key == "ro.openemu.rom.version" {
+                *value = "1".into();
+            }
+        }
+        r.edits = None;
+        r.files.retain(|file| !matches!(file.source, Some(Source::Font(_) | Source::FontLicence)));
+        r
     }
 
     fn hash(recipe: &RomRecipe) -> String {
@@ -781,10 +835,13 @@ mod tests {
         &p[p.rfind('/').map_or(0, |i| i + 1)..]
     }
 
+    /// Recipe 2 has content the TypeScript builder never had, so what is pinned is that the port
+    /// hashes recipe 1 the way it did: the serialisation behind every hash is the same.
     #[test]
-    fn the_hash_is_the_one_the_typescript_builder_computed() {
+    fn the_hash_of_recipe_1_is_the_one_the_typescript_builder_computed() {
         // recipeHash(OPENEMU_RECIPE, { wallpaper: <the test bytes above> }) in desktop v0.2.0.
-        assert_eq!(hash(&openemu_recipe()), "45bd300a85ac3cc65949e9874c9855b7c575f56b2a33ead72a750aafbc15a47b");
+        assert_eq!(hash(&recipe_1()), "45bd300a85ac3cc65949e9874c9855b7c575f56b2a33ead72a750aafbc15a47b");
+        assert_ne!(hash(&openemu_recipe()), hash(&recipe_1()));
     }
 
     #[test]
@@ -796,18 +853,31 @@ mod tests {
     fn the_recipe_carries_exactly_the_plans_identity_props_and_files() {
         let r = openemu_recipe();
         assert_eq!(r.id, "openemu");
-        assert_eq!(r.version, 1);
+        assert_eq!(r.version, 2);
         assert_eq!(r.display_name, "open-emulator Android");
         assert_eq!(r.base_tag, "default");
         assert_eq!(r.api_level, 30);
         let identity = r.identity.as_ref().unwrap();
-        assert_eq!(identity.display_id, "open-emulator Android 11 (openemu 1)");
+        assert_eq!(identity.display_id, "open-emulator Android 11 (openemu 2)");
         assert_eq!(identity.description, "openemu_x86_64-userdebug 11 RSR1.210722.013.A2 10067904 test-keys");
         assert_eq!(r.build_prop_path.system, "/system/build.prop");
         assert_eq!(r.build_prop_path.vendor, "/build.prop");
         assert_eq!(r.system_prop("ro.config.wallpaper"), Some("/system/media/openemu/wallpaper.png"));
-        assert_eq!(r.files.len(), 3);
-        assert_eq!(r.files[2].source, Some(Source::Wallpaper));
+        assert_eq!(r.edits(), [RomEdit { volume: Volume::System, path: "/system/etc/fonts.xml".into(), transform: Transform::InterSansSerif }]);
+        let made: Vec<(&str, Option<Source>)> = r.files.iter().map(|f| (f.path.as_str(), f.source)).collect();
+        assert_eq!(
+            made,
+            [
+                ("/system/media", None),
+                ("/system/media/openemu", None),
+                ("/system/media/openemu/wallpaper.png", Some(Source::Wallpaper)),
+                ("/system/fonts/Inter-Regular.ttf", Some(Source::Font(Inter::Regular))),
+                ("/system/fonts/Inter-Medium.ttf", Some(Source::Font(Inter::Medium))),
+                ("/system/fonts/Inter-SemiBold.ttf", Some(Source::Font(Inter::SemiBold))),
+                ("/system/media/openemu/Inter-OFL.txt", Some(Source::FontLicence)),
+            ]
+        );
+        assert!(r.files.iter().all(|f| f.volume == Volume::System && f.selinux == SYSTEM_FILE));
     }
 
     #[test]
@@ -890,10 +960,13 @@ mod tests {
         let next = recipe_hash(&openemu_recipe(), &contents(), BUILDER_REVISION + 1, RomParams::default()).unwrap();
         assert_ne!(next, base);
 
-        let mut repainted = TEST_WALLPAPER.to_vec();
-        *repainted.last_mut().unwrap() ^= 1;
-        let other = HashMap::from([(Source::Wallpaper, repainted)]);
-        assert_ne!(recipe_hash(&openemu_recipe(), &other, BUILDER_REVISION, RomParams::default()).unwrap(), base);
+        let mut repainted = contents();
+        repainted.get_mut(&Source::Wallpaper).unwrap().push(0);
+        assert_ne!(recipe_hash(&openemu_recipe(), &repainted, BUILDER_REVISION, RomParams::default()).unwrap(), base);
+
+        let mut another_font = contents();
+        another_font.insert(Source::Font(Inter::Medium), Inter::SemiBold.bytes().to_vec());
+        assert_ne!(recipe_hash(&openemu_recipe(), &another_font, BUILDER_REVISION, RomParams::default()).unwrap(), base);
     }
 
     #[test]
@@ -904,24 +977,14 @@ mod tests {
 
     #[test]
     fn a_font_list_naming_inter_needs_each_of_its_files() {
-        let mut recipe = openemu_recipe();
+        let mut recipe = recipe_1();
         let fonts_xml = RomEdit { volume: Volume::System, path: "/system/etc/fonts.xml".into(), transform: Transform::InterSansSerif };
         recipe.edits = Some(vec![fonts_xml]);
         let error = validate_recipe(&recipe).unwrap_err().0;
         assert!(error.contains("does not create system:/system/fonts/Inter-Regular.ttf"), "{error}");
 
-        let file = |path: String, kind, source| RomFile {
-            volume: Volume::System,
-            path,
-            kind,
-            mode: if kind == FileKind::Dir { 0o755 } else { 0o644 },
-            selinux: SYSTEM_FILE.into(),
-            source,
-        };
-        recipe.files.push(file(FONTS_DIR.into(), FileKind::Dir, None));
-        for face in Inter::ALL {
-            recipe.files.push(file(format!("{FONTS_DIR}/{}", face.file_name()), FileKind::File, Some(Source::Font(face))));
-        }
+        // `/system/fonts` is a stock directory, so the files need no directory entry before them.
+        recipe.files.extend(Inter::ALL.map(font_file));
         validate_recipe(&recipe).unwrap();
 
         recipe.files.last_mut().unwrap().source = Some(Source::Font(Inter::Regular));
@@ -984,7 +1047,7 @@ mod tests {
     fn a_file_whose_parent_is_neither_a_stock_directory_nor_declared_first_is_refused() {
         refuses(|r| drop(r.files.remove(0)), "parent /system/media is neither");
         refuses(|r| r.files.reverse(), "parent /system/media/openemu is neither");
-        refuses(|r| r.files[2].path = "/system/fonts/openemu.png".into(), "parent /system/fonts is neither");
+        refuses(|r| r.files[2].path = "/system/etc/openemu.png".into(), "parent /system/etc is neither");
         refuses(|r| r.files[0].kind = FileKind::File, "parent /system/media is neither");
     }
 
