@@ -1,0 +1,226 @@
+{
+  "label": "openemu-v2-final",
+  "when": "2026-12-05T17:16:50.674Z",
+  "facts": {
+    "profile": "openemu",
+    "avd": "OpenEmulator_API30_openemu",
+    "avd_cores": 12,
+    "avd_ram_mb": 3072,
+    "avd_gpu": "host",
+    "accelerated": true,
+    "snapshot_cores": 6,
+    "snapshot_ram_mb": 3072,
+    "emulator": "37.1.11",
+    "sysdir": "<scratch download root>/sdk/system-images/android-30/openemu/x86_64",
+    "rom_id": "cbf27f47cc0750d459eb6cfdee24a9e456679e4fb9d66ccbf35d421167a63a47",
+    "rom_recipe_version": 2,
+    "rom_built_at": "2026-12-05T16:14:00.982Z",
+    "host_cpu": "AMD Ryzen 7 6800H with Radeon Graphics",
+    "host_logical_cpus": 16,
+    "host_ram_gb": 15.3,
+    "host_power": "Online",
+    "host_battery_pct": 100,
+    "host_power_plan": "Silent",
+    "ro.build.display.id": "open-emulator Android 11 (openemu 2)",
+    "ro.build.version.release": "11",
+    "ro.build.version.sdk": "30",
+    "ro.build.version.security_patch": "2021-08-05",
+    "ro.build.type": "userdebug",
+    "ro.build.tags": "test-keys",
+    "ro.product.model": "OpenEmulator One",
+    "ro.openemu.rom.version": "2",
+    "suite": {
+      "ro.build.version.release": "11",
+      "ro.build.version.sdk": "30",
+      "ro.product.model": "OpenEmulator One",
+      "ro.product.cpu.abi": "x86_64",
+      "nproc": "6",
+      "memTotal": "3056872 kB"
+    }
+  },
+  "raw": {
+    "cold_boot_s": [
+      41.43,
+      38.28
+    ],
+    "cold_usable_s": [
+      43.39,
+      40.03
+    ],
+    "mem_total_mb": [
+      2985
+    ],
+    "idle_mem_available_mb": [
+      2273
+    ],
+    "idle_used_ram_mb": [
+      925
+    ],
+    "idle_processes": [
+      271
+    ],
+    "idle_user_processes": [
+      115
+    ],
+    "packages": [
+      136
+    ],
+    "idle_guest_cpu_pct": [
+      0.2
+    ],
+    "idle_host_cpu_pct_of_one_core": [
+      9.3
+    ],
+    "idle_host_private_mb": [
+      4482
+    ],
+    "adb_roundtrip_ms": [
+      79,
+      78,
+      80,
+      79,
+      84
+    ],
+    "launch_cold_settings_ms": [
+      1042,
+      725,
+      676
+    ],
+    "launch_cold_wall_settings_ms": [
+      1416,
+      1090,
+      1033
+    ],
+    "launch_hot_settings_ms": [
+      220,
+      174,
+      152
+    ],
+    "launch_via_monkey_settings_ms": [
+      357,
+      316,
+      335
+    ],
+    "input_tap_ms": [
+      818,
+      809,
+      718,
+      729,
+      715,
+      678,
+      768,
+      711
+    ],
+    "input_keyevent_ms": [
+      680,
+      661,
+      676,
+      678,
+      668,
+      657,
+      676,
+      651
+    ],
+    "screencap_png_ms": [
+      302,
+      289,
+      286,
+      289,
+      294,
+      290,
+      298,
+      296,
+      292,
+      284
+    ],
+    "screencap_raw_ms": [
+      549,
+      584,
+      565,
+      494,
+      515
+    ],
+    "ui_frames": [
+      812,
+      757,
+      747
+    ],
+    "ui_janky_pct": [
+      4.68,
+      0.53,
+      10.17
+    ],
+    "ui_deadline_missed_pct": [
+      0.62,
+      0.53,
+      0.94
+    ],
+    "ui_frame_p50_ms": [
+      7,
+      7,
+      7
+    ],
+    "ui_frame_p90_ms": [
+      9,
+      9,
+      16
+    ],
+    "ui_frame_p99_ms": [
+      19,
+      13,
+      22
+    ],
+    "cpu_md5_128MiB_ms": [
+      461,
+      451,
+      484
+    ],
+    "disk_write_256MiB_ms": [
+      4184,
+      700,
+      3794
+    ],
+    "disk_read_256MiB_cached_ms": [
+      124,
+      119,
+      128
+    ]
+  },
+  "summary": {
+    "cold_boot_s": 39.855000000000004,
+    "cold_usable_s": 41.71,
+    "mem_total_mb": 2985,
+    "idle_mem_available_mb": 2273,
+    "idle_used_ram_mb": 925,
+    "idle_processes": 271,
+    "idle_user_processes": 115,
+    "packages": 136,
+    "idle_guest_cpu_pct": 0.2,
+    "idle_host_cpu_pct_of_one_core": 9.3,
+    "idle_host_private_mb": 4482,
+    "adb_roundtrip_ms": 79,
+    "launch_cold_settings_ms": 725,
+    "launch_cold_wall_settings_ms": 1090,
+    "launch_hot_settings_ms": 174,
+    "launch_via_monkey_settings_ms": 335,
+    "input_tap_ms": 723.5,
+    "input_keyevent_ms": 672,
+    "screencap_png_ms": 291,
+    "screencap_raw_ms": 549,
+    "oe_mirror_fps_native": 2,
+    "ui_frames": 757,
+    "ui_janky_pct": 4.68,
+    "ui_deadline_missed_pct": 0.62,
+    "ui_frame_p50_ms": 7,
+    "ui_frame_p90_ms": 9,
+    "ui_frame_p99_ms": 19,
+    "cpu_md5_128MiB_ms": 461,
+    "disk_write_256MiB_ms": 3794,
+    "disk_read_256MiB_cached_ms": 124,
+    "disk_write_mb_s": 67.5
+  },
+  "notes": [
+    "Roblox was open on the PC, using 2.1 % of all threads during the run; the first run of the pair.",
+    "The third disk write stalled at 3794 ms, against 700 ms for the second."
+  ]
+}
