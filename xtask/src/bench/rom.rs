@@ -46,7 +46,8 @@ cargo xtask bench rom [--profile openemu] [--device generic] [--label <profile>]
 cargo xtask bench rom --compare a.json b.json
 
 Starts the profile's AVD read-only, so nothing is saved to it, and measures snapshot starts, cold
-boots, idle RAM, processes and CPU, app launches, UI frames, CPU and disk.
+boots, idle RAM, processes and CPU, app launches, UI frames, CPU and disk. An adb server it had to
+start, it stops again at the end.
 
 --sysdir boots another system image under the same AVD: say a ROM that `rom-build` wrote under
 another OPEN_EMULATOR_DOWNLOAD_ROOT, measured without installing it. Cold boots only, because the
@@ -310,6 +311,25 @@ impl Rig {
     }
 }
 
+/// The adb server, when this run started it: dropping it stops that server, however the run ends,
+/// so a run leaves no `adb.exe` behind. A server that was already running is someone else's, the
+/// app's say, and stays.
+struct OwnServer<'a>(Option<&'a AdbCli>);
+
+impl Drop for OwnServer<'_> {
+    fn drop(&mut self) {
+        if let Some(adb) = self.0 {
+            adb.global(&["kill-server"]);
+        }
+    }
+}
+
+/// Whether `adb start-server` started a server rather than finding one: it says so, on stderr,
+/// only when it starts one.
+fn started_a_server(stderr: &[u8]) -> bool {
+    String::from_utf8_lossy(stderr).contains("daemon started successfully")
+}
+
 pub(crate) fn run(args: &[String]) -> Result<(), String> {
     if args.first().map(String::as_str) == Some("--compare") {
         let [a, b] = [args.get(1), args.get(2)].map(|f| f.ok_or("--compare needs two result files"));
@@ -378,7 +398,8 @@ pub(crate) fn run(args: &[String]) -> Result<(), String> {
 
     let serial = format!("emulator-{}", o.port);
     let rig = Rig { emulator: layout.emulator.clone(), adb: AdbCli { binary: layout.adb.clone(), serial: serial.clone() }, layout };
-    rig.adb.global(&["start-server"]);
+    let server = rig.adb.global(&["start-server"]);
+    let _server = OwnServer(started_a_server(&server.stderr).then_some(&rig.adb));
     if rig.adb.shell("true", Duration::from_secs(10)).ok() {
         return Err(format!("{serial} is already running: stop it, or pick another --port"));
     }
@@ -645,5 +666,13 @@ mod tests {
         assert_eq!(parse(&[]), Ok((3, None)));
         assert_eq!(parse(&["--sysdir", "D:\\rom"]), Ok((0, Some(PathBuf::from("D:\\rom")))));
         assert!(parse(&["--sysdir", "D:\\rom", "--warm", "2"]).unwrap_err().contains("cold only"));
+    }
+
+    #[test]
+    fn only_a_server_this_run_started_is_its_own_to_stop() {
+        // adb 37.0.1's words, starting one, finding one running, and failing to start one.
+        assert!(started_a_server(b"* daemon not running; starting now at tcp:5037\r\n* daemon started successfully\r\n"));
+        assert!(!started_a_server(b""));
+        assert!(!started_a_server(b"* daemon not running; starting now at tcp:5037\r\n* failed to start daemon\r\n"));
     }
 }
