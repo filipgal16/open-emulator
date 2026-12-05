@@ -42,11 +42,15 @@ use super::{no_window, parse_args, poll_events, repo_root, run_capture, AdbCli, 
 const USAGE: &str = "\
 cargo xtask bench rom [--profile openemu] [--device generic] [--label <profile>] [--warm 3]
                       [--cold 2] [--settle 100] [--trials 3] [--port 5580] [--cores N] [--ram-mb N]
-                      [--root DIR] [--timeout 300] [--out target/bench/rom-<label>.json]
+                      [--root DIR] [--timeout 300] [--out target/bench/rom-<label>.json] [--sysdir DIR]
 cargo xtask bench rom --compare a.json b.json
 
 Starts the profile's AVD read-only, so nothing is saved to it, and measures snapshot starts, cold
-boots, idle RAM, processes and CPU, app launches, UI frames, CPU and disk.";
+boots, idle RAM, processes and CPU, app launches, UI frames, CPU and disk.
+
+--sysdir boots another system image under the same AVD: say a ROM that `rom-build` wrote under
+another OPEN_EMULATOR_DOWNLOAD_ROOT, measured without installing it. Cold boots only, because the
+AVD's snapshot was taken with its own image.";
 
 /// How long idle CPU is sampled for.
 const IDLE_WINDOW: Duration = Duration::from_secs(20);
@@ -69,6 +73,7 @@ struct Options {
     ram_mb: Option<u32>,
     timeout: Duration,
     out: Option<PathBuf>,
+    sysdir: Option<PathBuf>,
 }
 
 impl Options {
@@ -86,10 +91,15 @@ impl Options {
         let whole = |name: &str| -> Result<Option<u32>, String> {
             p.str(name).map(|v| v.trim().parse().map_err(|_| format!("--{name} needs a whole number, not `{v}`"))).transpose()
         };
+        let sysdir = p.str("sysdir").map(PathBuf::from);
+        let warm: usize = p.int("warm", if sysdir.is_some() { 0 } else { 3 })?;
+        if sysdir.is_some() && warm > 0 {
+            return Err("--sysdir starts cold only: the AVD's snapshot was taken with its own system image".into());
+        }
         Ok(Options {
             label: p.str("label").unwrap_or(&profile).to_owned(),
             device: p.str("device").unwrap_or("generic").to_owned(),
-            warm: p.int("warm", 3)?,
+            warm,
             cold,
             settle: Duration::from_secs(p.int("settle", 100)?),
             trials: p.int("trials", 3)?,
@@ -98,6 +108,7 @@ impl Options {
             ram_mb: whole("ram-mb")?,
             timeout: Duration::from_secs(p.int("timeout", 300)?),
             out: p.str("out").map(PathBuf::from),
+            sysdir,
             profile,
         })
     }
@@ -310,7 +321,7 @@ pub(crate) fn run(args: &[String]) -> Result<(), String> {
     }
     let p = parse_args(
         args,
-        &["profile", "device", "label", "warm", "cold", "settle", "trials", "port", "cores", "ram-mb", "root", "timeout", "out"],
+        &["profile", "device", "label", "warm", "cold", "settle", "trials", "port", "cores", "ram-mb", "root", "timeout", "out", "sysdir"],
         &["help"],
     )?;
     if p.flag("help") {
@@ -318,6 +329,9 @@ pub(crate) fn run(args: &[String]) -> Result<(), String> {
         return Ok(());
     }
     let o = Options::parse(&p)?;
+    if let Some(dir) = o.sysdir.as_ref().filter(|dir| !dir.join("system.img").exists()) {
+        return Err(format!("--sysdir {}: there is no system.img in it", dir.display()));
+    }
 
     let layout = SdkLayout::new(native_root(p.str("root").map(Path::new)));
     for path in [&layout.emulator, &layout.adb] {
@@ -357,7 +371,10 @@ pub(crate) fn run(args: &[String]) -> Result<(), String> {
     let (snapshot_cores, snapshot_ram) =
         (snapshot.as_deref().and_then(|t| whole(t, "hw.cpu.ncore")), snapshot.as_deref().and_then(|t| whole(t, "hw.ramSize")));
     let warm_args = rig_args(app_args(true), true, o.port, snapshot_cores, snapshot_ram);
-    let cold_args = rig_args(app_args(false), false, o.port, o.cores, o.ram_mb);
+    let mut cold_args = rig_args(app_args(false), false, o.port, o.cores, o.ram_mb);
+    if let Some(dir) = &o.sysdir {
+        cold_args.extend(["-sysdir".to_owned(), dir.display().to_string()]);
+    }
 
     let serial = format!("emulator-{}", o.port);
     let rig = Rig { emulator: layout.emulator.clone(), adb: AdbCli { binary: layout.adb.clone(), serial: serial.clone() }, layout };
@@ -380,14 +397,11 @@ pub(crate) fn run(args: &[String]) -> Result<(), String> {
     facts.insert("snapshot_ram_mb".into(), snapshot_ram.map_or(Value::Null, |r| num(f64::from(r))));
     let emulator_version = std::fs::read_to_string(rig.layout.sdk_root.join("emulator").join("source.properties")).ok();
     facts.insert("emulator".into(), emulator_version.as_deref().and_then(|t| ini_value(t, "Pkg.Revision")).map_or(Value::Null, Value::String));
-    let manifest = rig
-        .layout
-        .sdk_root
-        .join("system-images")
-        .join(format!("android-{}", profile.api_level))
-        .join(&profile.image_tag)
-        .join("x86_64")
-        .join("openemu-manifest.json");
+    let image_dir = o.sysdir.clone().unwrap_or_else(|| {
+        rig.layout.sdk_root.join("system-images").join(format!("android-{}", profile.api_level)).join(&profile.image_tag).join("x86_64")
+    });
+    facts.insert("sysdir".into(), o.sysdir.as_ref().map_or(Value::Null, |dir| Value::String(dir.display().to_string())));
+    let manifest = image_dir.join("openemu-manifest.json");
     if let Some(m) = std::fs::read_to_string(&manifest).ok().and_then(|t| serde_json::from_str::<Value>(&t).ok()) {
         for (key, field) in [("rom_id", "romId"), ("rom_recipe_version", "recipeVersion"), ("rom_built_at", "builtAt")] {
             facts.insert(key.into(), m[field].clone());
@@ -620,5 +634,16 @@ mod tests {
         assert!(parse(&["--port", "5581"]).is_err());
         assert!(parse(&["--port", "5600"]).is_err());
         assert!(parse(&["--cold", "0"]).is_err());
+    }
+
+    #[test]
+    fn another_system_image_boots_cold_only() {
+        let parse = |list: &[&str]| {
+            let p = parse_args(&args(list), &["sysdir", "warm"], &[]).unwrap();
+            Options::parse(&p).map(|o| (o.warm, o.sysdir))
+        };
+        assert_eq!(parse(&[]), Ok((3, None)));
+        assert_eq!(parse(&["--sysdir", "D:\\rom"]), Ok((0, Some(PathBuf::from("D:\\rom")))));
+        assert!(parse(&["--sysdir", "D:\\rom", "--warm", "2"]).unwrap_err().contains("cold only"));
     }
 }
