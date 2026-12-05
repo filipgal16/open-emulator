@@ -1,0 +1,226 @@
+{
+  "label": "openemu-v3-r3",
+  "when": "2026-12-05T18:47:11.930Z",
+  "facts": {
+    "profile": "openemu",
+    "avd": "OpenEmulator_API30_openemu",
+    "avd_cores": 12,
+    "avd_ram_mb": 3072,
+    "avd_gpu": "host",
+    "accelerated": true,
+    "snapshot_cores": 6,
+    "snapshot_ram_mb": 3072,
+    "emulator": "37.1.11",
+    "sysdir": "<scratch download root>/sdk/system-images/android-30/openemu/x86_64",
+    "rom_id": "a02dc9675c807adf1be8e460348e732b091d33289c98c5a8a0d8029191cac4ba",
+    "rom_recipe_version": 3,
+    "rom_built_at": "2026-12-05T18:23:28.458Z",
+    "host_cpu": "AMD Ryzen 7 6800H with Radeon Graphics",
+    "host_logical_cpus": 16,
+    "host_ram_gb": 15.3,
+    "host_power": "Online",
+    "host_battery_pct": 100,
+    "host_power_plan": "Silent",
+    "ro.build.display.id": "open-emulator Android 11 (openemu 3)",
+    "ro.build.version.release": "11",
+    "ro.build.version.sdk": "30",
+    "ro.build.version.security_patch": "2021-08-05",
+    "ro.build.type": "userdebug",
+    "ro.build.tags": "test-keys",
+    "ro.product.model": "OpenEmulator One",
+    "ro.openemu.rom.version": "3",
+    "suite": {
+      "ro.build.version.release": "11",
+      "ro.build.version.sdk": "30",
+      "ro.product.model": "OpenEmulator One",
+      "ro.product.cpu.abi": "x86_64",
+      "nproc": "6",
+      "memTotal": "3056872 kB"
+    }
+  },
+  "raw": {
+    "cold_boot_s": [
+      44.42,
+      39.61
+    ],
+    "cold_usable_s": [
+      46.61,
+      40.2
+    ],
+    "mem_total_mb": [
+      2985
+    ],
+    "idle_mem_available_mb": [
+      2277
+    ],
+    "idle_used_ram_mb": [
+      920
+    ],
+    "idle_processes": [
+      274
+    ],
+    "idle_user_processes": [
+      115
+    ],
+    "packages": [
+      136
+    ],
+    "idle_guest_cpu_pct": [
+      0.2
+    ],
+    "idle_host_cpu_pct_of_one_core": [
+      9.4
+    ],
+    "idle_host_private_mb": [
+      4486
+    ],
+    "adb_roundtrip_ms": [
+      97,
+      97,
+      101,
+      102,
+      98
+    ],
+    "launch_cold_settings_ms": [
+      1102,
+      728,
+      708
+    ],
+    "launch_cold_wall_settings_ms": [
+      1474,
+      1098,
+      1080
+    ],
+    "launch_hot_settings_ms": [
+      161,
+      182,
+      156
+    ],
+    "launch_via_monkey_settings_ms": [
+      431,
+      328,
+      330
+    ],
+    "input_tap_ms": [
+      872,
+      725,
+      706,
+      737,
+      731,
+      736,
+      744,
+      727
+    ],
+    "input_keyevent_ms": [
+      695,
+      679,
+      681,
+      665,
+      672,
+      679,
+      682,
+      698
+    ],
+    "screencap_png_ms": [
+      299,
+      299,
+      301,
+      296,
+      311,
+      313,
+      295,
+      290,
+      295,
+      336
+    ],
+    "screencap_raw_ms": [
+      600,
+      601,
+      533,
+      614,
+      597
+    ],
+    "ui_frames": [
+      757,
+      767,
+      767
+    ],
+    "ui_janky_pct": [
+      5.02,
+      0.52,
+      1.04
+    ],
+    "ui_deadline_missed_pct": [
+      0.53,
+      0.26,
+      0.78
+    ],
+    "ui_frame_p50_ms": [
+      7,
+      7,
+      8
+    ],
+    "ui_frame_p90_ms": [
+      10,
+      9,
+      10
+    ],
+    "ui_frame_p99_ms": [
+      20,
+      13,
+      16
+    ],
+    "cpu_md5_128MiB_ms": [
+      524,
+      483,
+      502
+    ],
+    "disk_write_256MiB_ms": [
+      4426,
+      726,
+      716
+    ],
+    "disk_read_256MiB_cached_ms": [
+      129,
+      134,
+      128
+    ]
+  },
+  "summary": {
+    "cold_boot_s": 42.015,
+    "cold_usable_s": 43.405,
+    "mem_total_mb": 2985,
+    "idle_mem_available_mb": 2277,
+    "idle_used_ram_mb": 920,
+    "idle_processes": 274,
+    "idle_user_processes": 115,
+    "packages": 136,
+    "idle_guest_cpu_pct": 0.2,
+    "idle_host_cpu_pct_of_one_core": 9.4,
+    "idle_host_private_mb": 4486,
+    "adb_roundtrip_ms": 98,
+    "launch_cold_settings_ms": 728,
+    "launch_cold_wall_settings_ms": 1098,
+    "launch_hot_settings_ms": 161,
+    "launch_via_monkey_settings_ms": 330,
+    "input_tap_ms": 733.5,
+    "input_keyevent_ms": 680,
+    "screencap_png_ms": 299,
+    "screencap_raw_ms": 600,
+    "oe_mirror_fps_native": 2,
+    "ui_frames": 767,
+    "ui_janky_pct": 1.04,
+    "ui_deadline_missed_pct": 0.53,
+    "ui_frame_p50_ms": 7,
+    "ui_frame_p90_ms": 10,
+    "ui_frame_p99_ms": 16,
+    "cpu_md5_128MiB_ms": 502,
+    "disk_write_256MiB_ms": 726,
+    "disk_read_256MiB_cached_ms": 129,
+    "disk_write_mb_s": 352.6
+  },
+  "notes": [
+    "Roblox was open on the PC, using 6.7 % of all threads during the run; the first run of the pair.",
+    "Every boot is read-only on an AVD whose media database still lists the ringtones, so each one deletes those rows again; on a real update that happens once."
+  ]
+}

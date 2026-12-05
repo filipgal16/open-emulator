@@ -342,7 +342,7 @@ was read without unpacking it (`design/bench/phase0/partitions.py`). Nothing ins
 
 ---
 
-## Phase 1: our look (Track A, recipe openemu 2; medium)
+## Phase 1: our look (Track A, recipes openemu 2 and 3; medium)
 
 - ~~**Boot animation.**~~ *Dropped on 2026-12-04: it would never be seen.* The app starts the
   emulator with `-no-boot-anim` (`crates/oe-engine/src/sdk/avd_config.rs`), and until Android is
@@ -373,7 +373,8 @@ was read without unpacking it (`design/bench/phase0/partitions.py`). Nothing ins
 - **Defaults for a PC**: no lock screen, no screen timeout, no haptics and no ringtones. Removing
   the ringtone files also frees space. *Provisioning already turned off the lock screen and the
   timeout; it now also turns off touch sounds, dial-pad tones, the charging sound and haptics.
-  Removing the ringtones is builder work.*
+  Done on 2026-12-05 in recipe 3: the 102 ringtones (5.8 MiB) are gone, and provisioning deletes
+  the default ringtone that a device set up on an older image keeps (below).*
 
 **Builder work:**
 
@@ -384,15 +385,19 @@ was read without unpacking it (`design/bench/phase0/partitions.py`). Nothing ins
 - parent directories other than `/system`; *done: recipe 2 lists the measured `/system/fonts` in
   `stock_dirs`;*
 - recipe version 2; *done: Inter as Android's typeface. It builds in 15.5 s from a copy of the
-  stock image, and `cargo xtask rom-check` passes.*
+  stock image, and `cargo xtask rom-check` passes;*
+- recipe version 3; *done: no ringtones. Debloat already removed whole directories, so the
+  product volume's `/media/audio/ringtones` goes the way an app does. It builds in 21 s, and
+  `rom-check` passes.*
 
 **Done when:**
 
 - a cold boot lands on Android in Inter with our colours, no navigation bar and a clean status bar;
   *a cold boot of recipe 2 shows all of it but the colours (below);*
-- `cargo xtask rom-check` passes; *it does on recipe 2;*
-- no Phase 0 number gets worse. *Recipe 2 keeps them. Occasional disk-write stalls, so far only
-  in its runs, come from the PC's side of the emulator's disk, not from Android (below).*
+- `cargo xtask rom-check` passes; *it does on recipes 2 and 3;*
+- no Phase 0 number gets worse. *Recipes 2 and 3 keep them. Occasional disk-write stalls, so far
+  only in recipe 2's runs, come from the PC's side of the emulator's disk, not from Android
+  (below).*
 
 ### Recipe 2 results (5 December 2026)
 
@@ -440,6 +445,54 @@ idle on the PC throughout.
   the file system's journal, alike on both. That leaves the PC's side of the emulator's disk. All
   three stalls falling on openemu 2 has about a one-in-ten chance of being luck; later runs should
   watch for them.
+
+### Recipe 3 results (5 December 2026)
+
+Recipe 3 (ROM `a02dc967…`) is recipe 2 without the ringtones. It was built and checked as recipe 2
+was, then booted cold, read-only and with `-no-audio` on two devices: the openemu AVD, which had
+the ringtones, and a new AVD in a scratch folder, wiped first, which is what a new user gets.
+
+- **The ringtones are gone and the other sounds stay.** `/product/media/audio` keeps its 23
+  alarms, 75 notification sounds and 24 UI sounds. The product volume has 1,486 more free blocks
+  (5.8 MiB) and 103 more free inodes.
+- **A new device has no default ringtone, and nothing misses it.** `ro.config.ringtone` still
+  names `Ring_Synth_04.ogg` (in the product volume's `build.prop`), but Android sets a default only
+  when its media scan finds the file. The ringtone setting stays empty, and the notification and
+  alarm defaults are set as before. Settings → Sound shows "Phone ringtone: None", the picker
+  offers "None" and "Add ringtone", and a call from the emulator's console is not rung
+  (`SKIP_RINGING … isRingtonePresent=false`). No crashes, ANRs or sound errors.
+- **A device that had them keeps one setting from before.** Its first media scan deleted the 98
+  rows of the missing files, so its picker matches a new device's. But its ringtone setting still
+  named one of those rows, and Settings showed "Phone ringtone: 54", the row's number. Provisioning
+  runs again after every ROM change, and on a ROM without ringtones it now deletes that setting
+  (`NO_RINGTONE` in `crates/oe-engine/src/sdk/provision.rs`). Run on that device, it brought
+  Settings to "None" and left the call unrung, as on a new device
+  (`design/bench/phase1/recipe3-sounds.jpg`).
+- **Phase 0's numbers hold.** openemu 3, then openemu 1, benched back to back
+  (`design/bench/rom-openemu-v3-2026-12-05.json` and `rom-openemu-v1-2026-12-05-b.json`), with the
+  cold boots of that pair and of four more rounds, alternating, both images in one scratch folder:
+
+| | openemu 1 | openemu 3 |
+|---|---|---|
+| Cold boot: boot completed, then a window has focus (median of 6 boots) | 41.2 s, 42.3 s | 40.9 s, 42.5 s |
+| RAM used at idle (`dumpsys meminfo`) | 917 MB | 920 MB |
+| Processes at idle: user space, of all; packages | 115 of 275; 136 | 115 of 274; 136 |
+| Guest CPU at idle; the emulator's CPU on the PC, of one core | 0.1 %; 12.5 % | 0.2 %; 9.4 % |
+| Settings: cold start, warm start | 692 ms, 158 ms | 728 ms, 161 ms |
+| Settings scroll, a round: frames; late to the screen; p90 / p99 | 870; 0.12 %; 10 / 21 ms | 767; 0.53 %; 10 / 16 ms |
+| One `input tap` over adb | 778 ms | 734 ms |
+| CPU: md5 of 128 MiB | 490 ms | 502 ms |
+| Disk: write 256 MiB, second and third write | 749, 681 ms | 726, 716 ms |
+
+- **Boot is as fast.** In the bench pair openemu 3's median was 1.6 s behind, most of it from one
+  slow first boot (44.4 s; a run's first boot is often its slowest). In the four alternating
+  rounds openemu 3 was ahead three times, with medians of 40.9 s against 41.3 s.
+- **The rest is the font or noise.** RAM is 3 MB up, as with recipe 2. Inter again draws fewer
+  frames a round at the same frame times, and frames late to the screen are as noisy as recipe 2
+  showed. Settings started 36 ms slower and a tap answered 44 ms faster, both inside a run's
+  spread.
+- **No disk-write stalls** on either image this time. One run each is not enough to close
+  recipe 2's loose end.
 
 ---
 
@@ -514,8 +567,8 @@ games above a grid of apps, and no Google search bar. Launcher3 stays only to pr
 - **Every update for every user.** The virtual device is the same on every PC, so no user is ever
   left behind. Updates keep apps and data, as the builder already does, and cost one cold boot.
 
-**Done when** the budget is written down, one command enforces it, and openemu 2 meets it on the
-reference PC.
+**Done when** the budget is written down, one command enforces it, and the latest openemu recipe
+meets it on the reference PC.
 
 ---
 
@@ -590,8 +643,8 @@ download at all.
 
 1. Phase 0: the baseline and spikes S0 to S4 are done (3 and 4 December 2026). Start S5 once a
    build machine is approved.
-2. Phase 1: our look. Recipe 2 (Inter), the navigation bar and the status bar are done and checked
-   (5 December 2026). Left: our colours, About, and removing the ringtones.
+2. Phase 1: our look. Recipe 2 (Inter), the navigation bar, the status bar and recipe 3 (no
+   ringtones) are done and checked (5 December 2026). Left: our colours and About.
 3. Phase 2: the clipboard, then the agent, then Home.
 4. Phase 3: the budget, the tuning, the animations.
 5. Phase 4: shaped by S5's answer.
