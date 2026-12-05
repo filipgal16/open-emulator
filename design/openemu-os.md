@@ -216,9 +216,14 @@ What it says:
   removals.
 - **Scrolling already holds 60 fps.** The p90 frame is 9 ms against a 16.7 ms budget. The jank gap
   (0.22 % against 5.93 %) is one run each, with animations off on openemu 1 and at 0.5 on Fast. Phase
-  3 should measure it again before reading anything into it.
+  3 should measure it again before reading anything into it. *Measured again on 2026-12-05: in one
+  boot, one scroll round's janky share went from none to 14 % between identical rounds. Nearly all
+  of it is what gfxinfo calls "High input latency": frames late against the injected swipe that
+  triple buffering still put on the screen on time. The bench now scrolls three rounds and also
+  reports `ui_deadline_missed_pct`, the frames that reached the screen late.*
 - **The idle CPU on the PC needs more than one sample** before it can be a budget: 5.9 % against
-  15.4 % from one 20-second window each.
+  15.4 % from one 20-second window each. *openemu 1 alone has since measured 11.2 % and 8.6 %
+  (2026-12-05, with a game open but idle on the PC).*
 - **Every `input` command costs about 0.7 s**, because it starts a Java process in Android. Key
   mapping is not affected, since it uses gRPC. "Type my password" (`input text`) is, which is one
   more reason for Phase 2's keyboard.
@@ -345,14 +350,16 @@ was read without unpacking it (`design/bench/phase0/partitions.py`). Nothing ins
   Android's. Our brand during a cold boot belongs on that screen, which is app work.
 - **Our font.** The app uses Inter (`crates/oe-ui/src/main.rs`, SIL Open Font Licence). Put it in
   `/system/fonts` and point Android's `sans-serif` at it in `fonts.xml`, so Android's text matches
-  the app's. That takes about 1 MB: three weights of about 325 KB. *Builder side done: one copy of
-  Inter in `crates/oe-formats/assets/fonts/`, shared with the app and pinned by SHA-256
-  (`fonts.rs`); `Source::Font` and `Source::FontLicence`; the `fonts.xml` edit (`fonts_xml.rs`),
-  which keeps Roboto right behind Inter as the first fallback; and `Transform::InterSansSerif`,
-  which validation refuses unless the recipe creates the three font files. Measured on the stock
-  image: `/system/fonts` is a linear directory (259 entries in 3 blocks), so the ext4 editor can
-  add to it, and its fonts are `system_file`, mode 0644. Left: recipe version 2, which needs a ROM
-  build and a cold boot to check.*
+  the app's. That takes about 1 MB: three weights of about 325 KB. *Done on 2026-12-05, in recipe
+  2: one copy of Inter in `crates/oe-formats/assets/fonts/`, shared with the app and pinned by
+  SHA-256 (`fonts.rs`); `Source::Font`, and `Source::FontLicence` for
+  `/system/media/openemu/Inter-OFL.txt`; the `fonts.xml` edit (`fonts_xml.rs`), which keeps Roboto
+  right behind Inter as the first fallback; and `Transform::InterSansSerif`, which validation
+  refuses unless the recipe creates the three font files. Measured on the stock image:
+  `/system/fonts` is a linear directory (259 entries in 3 blocks), so the ext4 editor can add to
+  it, and its fonts are `system_file`, mode 0644. On a cold boot of recipe 2 (below), zygote,
+  `system_server` and SystemUI map the three Inter files with Roboto behind them, logcat has no
+  font errors, and Settings draws in Inter.*
 - **Our colours.** An overlay carries the app's palette into Android's accent and surfaces. Per S1,
   it is a static overlay for `android`, like the image's own in `/product/overlay`.
 - **No navigation bar.** The app's rail already has Back, Home and Recents. Set `hw.mainKeys=yes`
@@ -374,15 +381,65 @@ was read without unpacking it (`design/bench/phase0/partitions.py`). Nothing ins
   way: the fonts are built into the binary from `crates/oe-formats/assets/fonts/`, so the app and
   the builder share one copy and a build reads nothing from disk;*
 - a `fonts.xml` edit; *done;*
-- parent directories other than `/system`; *`/system/fonts` is measured (above), so it can be
-  listed in `stock_dirs` when recipe 2 uses it;*
-- recipe version 2.
+- parent directories other than `/system`; *done: recipe 2 lists the measured `/system/fonts` in
+  `stock_dirs`;*
+- recipe version 2; *done: Inter as Android's typeface. It builds in 15.5 s from a copy of the
+  stock image, and `cargo xtask rom-check` passes.*
 
 **Done when:**
 
 - a cold boot lands on Android in Inter with our colours, no navigation bar and a clean status bar;
-- `cargo xtask rom-check` passes;
-- no Phase 0 number gets worse.
+  *a cold boot of recipe 2 shows all of it but the colours (below);*
+- `cargo xtask rom-check` passes; *it does on recipe 2;*
+- no Phase 0 number gets worse. *Recipe 2 keeps them. Occasional disk-write stalls, so far only
+  in its runs, come from the PC's side of the emulator's disk, not from Android (below).*
+
+### Recipe 2 results (5 December 2026)
+
+Recipe 2 (ROM `cbf27f47…`) was built in a scratch folder from a copy of the stock image
+(`OPEN_EMULATOR_DOWNLOAD_ROOT`), so nothing installed changed. It was booted cold and read-only on
+the openemu AVD with `-sysdir`, as `cargo xtask bench rom --sysdir` now does. A game was open but
+idle on the PC throughout.
+
+- **Android draws in Inter.** zygote, `system_server` and SystemUI map the three Inter files with
+  Roboto behind them, logcat has no font errors, and Settings and About are in Inter
+  (`design/bench/phase1/recipe2-screens.jpg`).
+- **No navigation bar, and a status bar for a PC.** Started with `qemu.hw.mainkeys=1`, which
+  `hw.mainKeys=yes` gives, Android has no navigation-bar window. (This PC's AVD still says `no`
+  until the app next writes its settings.) Provisioning's ten settings all read back, and the
+  status bar then shows only the clock and Wi-Fi.
+- **Phase 0's numbers hold.** openemu 2, then openemu 1, benched back to back
+  (`design/bench/rom-openemu-v{1,2}-2026-12-05.json`); cold boots over all of the day's bench runs:
+
+| | openemu 1 | openemu 2 |
+|---|---|---|
+| Cold boot: boot completed, then a window has focus (median of 4 and 6 boots) | 39.4 s, 40.9 s | 39.9 s, 41.2 s |
+| RAM used at idle (`dumpsys meminfo`) | 918 MB | 925 MB |
+| Processes at idle: user space, of all; packages | 115 of 274; 136 | 115 of 271; 136 |
+| Guest CPU at idle; the emulator's CPU on the PC, of one core | 0.2 %; 8.6 % | 0.2 %; 9.3 % |
+| Settings: cold start, warm start | 750 ms, 188 ms | 725 ms, 174 ms |
+| Settings scroll, a round: frames; late to the screen; p90 / p99 | 877; 0.23 %; 10 / 20 ms | 757; 0.62 %; 9 / 19 ms |
+| One `input tap` over adb | 742 ms | 724 ms |
+| CPU: md5 of 128 MiB | 495 ms | 461 ms |
+| Disk: write 256 MiB, second and third write | 715, 704 ms | 700, **3,794** ms |
+
+- **RAM** is the one steady move: 916 to 919 MB on openemu 1 in three runs (Phase 0's and two
+  today), 919 to 925 MB on openemu 2 in three. A few MB, under 1 %.
+- **Scrolling is as fast.** Inter draws about 10 % fewer frames a round (739 to 830, against 835
+  to 900 with Roboto), but its frames take as long: in the median round, p50 is 7 to 8 ms and p90
+  9 to 10 ms with either font. Frames late to the screen are noise: openemu 2 had 16 to openemu
+  1's 5 in the pair above, then 2 to 11 in four more boots alternating from one folder. In one
+  boot of openemu 2, putting the stock `fonts.xml` back over ours (a bind mount, then a framework
+  restart) and then taking it away again changed neither them nor the jank.
+- **The emulator's numbers on the PC** (idle CPU, private memory) matched within a run's noise.
+- **Disk writes are the same, with a loose end on the PC's side.** In each paired test the steady
+  writes overlap: with both images in one folder, 767 to 804 ms on openemu 1 and 756 to 816 ms on
+  openemu 2. But in 3 of 8 boots of openemu 2 one or two writes stalled, for 1.3 to 5.1 s, and in
+  none of 8 boots of openemu 1. Android is not the cause: over two idle minutes neither image wrote
+  anything, every test write put exactly its 256 MiB on the data disk, and nothing else wrote but
+  the file system's journal, alike on both. That leaves the PC's side of the emulator's disk. All
+  three stalls falling on openemu 2 has about a one-in-ten chance of being luck; later runs should
+  watch for them.
 
 ---
 
@@ -533,7 +590,8 @@ download at all.
 
 1. Phase 0: the baseline and spikes S0 to S4 are done (3 and 4 December 2026). Start S5 once a
    build machine is approved.
-2. Phase 1: our look.
+2. Phase 1: our look. Recipe 2 (Inter), the navigation bar and the status bar are done and checked
+   (5 December 2026). Left: our colours, About, and removing the ringtones.
 3. Phase 2: the clipboard, then the agent, then Home.
 4. Phase 3: the budget, the tuning, the animations.
 5. Phase 4: shaped by S5's answer.
