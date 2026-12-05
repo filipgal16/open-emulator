@@ -16,7 +16,7 @@ use std::time::Duration;
 
 use serde_json::{Map, Value};
 
-use super::{parse_args, utc_stamp, AdbCli, Captured};
+use super::{parse_args, round2, utc_stamp, AdbCli, Captured};
 
 const USAGE: &str = "\
 cargo xtask emu-compare --adb <adb> --serial <serial> [--label <name>] [--apk file.apk]
@@ -55,10 +55,17 @@ pub(crate) fn number_after(text: &str, prefix: &str) -> f64 {
 }
 
 /// The numbers `dumpsys gfxinfo` reports for a window's frames.
+///
+/// Android counts a frame as janky when it finished more than one refresh after its intended
+/// vsync. On the emulator most of those still reached the screen on time, being triple buffered:
+/// gfxinfo files them under "High input latency", and their share swung from none to a seventh of
+/// the frames between identical scroll rounds in one boot. `deadline_missed` counts the frames
+/// that reached the screen late, the stutter a user sees; NaN where Android does not report it.
 #[derive(Debug, PartialEq)]
 pub(crate) struct Gfx {
     pub frames: f64,
     pub janky_pct: f64,
+    pub deadline_missed: f64,
     pub p50: f64,
     pub p90: f64,
     pub p99: f64,
@@ -73,6 +80,7 @@ pub(crate) fn parse_gfxinfo(text: &str) -> Gfx {
     Gfx {
         frames: number_after(text, "Total frames rendered: "),
         janky_pct: janky,
+        deadline_missed: number_after(text, "Number Frame deadline missed: "),
         p50: number_after(text, "50th percentile: "),
         p90: number_after(text, "90th percentile: "),
         p99: number_after(text, "99th percentile: "),
@@ -265,24 +273,30 @@ pub(crate) fn measure(
     suite.summary.insert("oe_mirror_fps_native".to_owned(), num(mirror_fps(median(&png).unwrap_or(f64::NAN))));
     println!("screencap -p: {} ms ({png_bytes} B); raw: {} ms", join(&png), join(&raw));
 
-    suite.sh("dumpsys gfxinfo com.android.settings reset");
-    for _ in 0..5 {
-        suite.sh("input swipe 300 900 300 300 300");
-        sleep(700);
-        suite.sh("input swipe 300 300 300 900 300");
-        sleep(700);
+    // One scroll round per trial, and their medians: a single round's jank is mostly noise (`Gfx`).
+    let mut rounds = Vec::new();
+    for i in 1..=trials {
+        suite.sh("dumpsys gfxinfo com.android.settings reset");
+        for _ in 0..5 {
+            suite.sh("input swipe 300 900 300 300 300");
+            sleep(700);
+            suite.sh("input swipe 300 300 300 900 300");
+            sleep(700);
+        }
+        let gfx = parse_gfxinfo(&suite.sh("dumpsys gfxinfo com.android.settings").text());
+        println!(
+            "UI #{i}: {} frames, {}% janky, {} late to the screen, p50 {} ms, p90 {} ms, p99 {} ms",
+            gfx.frames, gfx.janky_pct, gfx.deadline_missed, gfx.p50, gfx.p90, gfx.p99
+        );
+        rounds.push(gfx);
     }
-    let gfx = parse_gfxinfo(&suite.sh("dumpsys gfxinfo com.android.settings").text());
-    for (key, value) in [
-        ("ui_frames", gfx.frames),
-        ("ui_janky_pct", gfx.janky_pct),
-        ("ui_frame_p50_ms", gfx.p50),
-        ("ui_frame_p90_ms", gfx.p90),
-        ("ui_frame_p99_ms", gfx.p99),
-    ] {
-        suite.summary.insert(key.to_owned(), num(value));
-    }
-    println!("UI: {} frames, {}% janky, p50 {} ms, p90 {} ms", gfx.frames, gfx.janky_pct, gfx.p50, gfx.p90);
+    let column = |field: fn(&Gfx) -> f64| rounds.iter().map(field).collect::<Vec<f64>>();
+    suite.put("ui_frames", &column(|g| g.frames));
+    suite.put("ui_janky_pct", &column(|g| g.janky_pct));
+    suite.put("ui_deadline_missed_pct", &column(|g| round2(g.deadline_missed / g.frames * 100.0)));
+    suite.put("ui_frame_p50_ms", &column(|g| g.p50));
+    suite.put("ui_frame_p90_ms", &column(|g| g.p90));
+    suite.put("ui_frame_p99_ms", &column(|g| g.p99));
     suite.sh("input keyevent KEYCODE_HOME");
 
     // CPU and storage with tools every Android build has (toybox), so no binary needs pushing.
@@ -362,9 +376,17 @@ mod tests {
     }
 
     #[test]
-    fn gfxinfo_yields_frames_jank_and_percentiles() {
-        let dump = "Total frames rendered: 240\nJanky frames: 12 (5.00%)\n50th percentile: 9ms\n90th percentile: 17ms\n95th percentile: 21ms\n99th percentile: 40ms\n";
-        assert_eq!(parse_gfxinfo(dump), Gfx { frames: 240.0, janky_pct: 5.0, p50: 9.0, p90: 17.0, p99: 40.0 });
+    fn gfxinfo_yields_frames_jank_deadlines_and_percentiles() {
+        // Android 11's words, from a scroll round on the openemu ROM.
+        let dump = "Total frames rendered: 780\nJanky frames: 107 (13.72%)\n50th percentile: 7ms\n90th percentile: 19ms\n\
+                    95th percentile: 20ms\n99th percentile: 28ms\nNumber Missed Vsync: 1\nNumber High input latency: 105\n\
+                    Number Slow UI thread: 3\nNumber Slow bitmap uploads: 0\nNumber Slow issue draw commands: 4\n\
+                    Number Frame deadline missed: 6\nHISTOGRAM: 5ms=63 6ms=210\n";
+        let gfx = Gfx { frames: 780.0, janky_pct: 13.72, deadline_missed: 6.0, p50: 7.0, p90: 19.0, p99: 28.0 };
+        assert_eq!(parse_gfxinfo(dump), gfx);
+        let without_deadlines = parse_gfxinfo("Total frames rendered: 240\nJanky frames: 12 (5.00%)\n");
+        assert_eq!((without_deadlines.frames, without_deadlines.janky_pct), (240.0, 5.0));
+        assert!(without_deadlines.deadline_missed.is_nan());
         assert!(parse_gfxinfo("nothing").frames.is_nan());
     }
 
