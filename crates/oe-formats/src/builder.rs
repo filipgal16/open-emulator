@@ -632,7 +632,7 @@ fn edit_volume(
     }
     if !report.removed.is_empty() {
         log(&format!(
-            "{name}: removed {} apps, freed {} blocks ({} stayed, shared with other files)",
+            "{name}: removed {} directories, freed {} blocks ({} stayed, shared with other files)",
             report.removed.len(),
             report.blocks_freed,
             report.blocks_still_shared

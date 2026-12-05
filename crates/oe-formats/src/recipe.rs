@@ -217,8 +217,8 @@ pub const BUILDER_REVISION: u32 = 2;
 // ── Recipe v2 ───────────────────────────────────────────────────────────────────────────────────
 
 /// 1: debloat, identity and the wallpaper. 2: Inter as Android's typeface (`design/openemu-os.md`,
-/// Phase 1).
-const VERSION: u32 = 2;
+/// Phase 1). 3: no ringtones (Phase 1).
+const VERSION: u32 = 3;
 
 pub(crate) const SYSTEM_FILE: &str = "u:object_r:system_file:s0";
 
@@ -234,6 +234,10 @@ pub const FONTS_DIR: &str = "/system/fonts";
 /// Inter's licence, which goes wherever the fonts go. In our own directory beside the wallpaper,
 /// not in `/system/fonts`, where an app that tries every file as a font would find one that is not.
 const FONT_LICENCE: &str = "/system/media/openemu/Inter-OFL.txt";
+
+/// The stock ringtones, on the product volume, which keeps this image's media: `/product/media`
+/// as Android sees it, so in-volume without the `/product`.
+const RINGTONES: &str = "/media/audio/ringtones";
 
 pub(crate) fn under(dir: &str, names: &[&str]) -> Vec<String> {
     names.iter().map(|name| format!("{dir}/{name}")).collect()
@@ -344,6 +348,11 @@ pub fn openemu_recipe() -> RomRecipe {
                 // ContactsProvider stays. Without a dialer Telecom logs a missing default dialer
                 // and keeps running; there is no in-call UI, which is accepted here.
                 under("/priv-app", &["Contacts", "Dialer"]),
+                // The ringtones, 102 files and 5.8 MB (measured): a PC takes no calls, and without
+                // the Dialer nothing would show one. `ro.config.ringtone` still names one of them,
+                // but Android makes it the default only when its media scan finds the file. The
+                // notification and alarm sounds stay for apps, and the UI sounds for the system.
+                vec![RINGTONES.into()],
             ]
             .concat(),
             // Nothing: vendor holds the goldfish HALs and one free inode.
@@ -812,7 +821,8 @@ mod tests {
         contents
     }
 
-    /// Recipe 1, the one the TypeScript builder knew: recipe 2 without Inter, numbered 1.
+    /// Recipe 1, the one the TypeScript builder knew: today's without Inter and keeping the
+    /// ringtones, numbered 1.
     fn recipe_1() -> RomRecipe {
         let mut r = openemu_recipe();
         r.version = 1;
@@ -824,6 +834,7 @@ mod tests {
         }
         r.edits = None;
         r.files.retain(|file| !matches!(file.source, Some(Source::Font(_) | Source::FontLicence)));
+        r.debloat.product.retain(|path| path != RINGTONES);
         r
     }
 
@@ -853,12 +864,12 @@ mod tests {
     fn the_recipe_carries_exactly_the_plans_identity_props_and_files() {
         let r = openemu_recipe();
         assert_eq!(r.id, "openemu");
-        assert_eq!(r.version, 2);
+        assert_eq!(r.version, 3);
         assert_eq!(r.display_name, "open-emulator Android");
         assert_eq!(r.base_tag, "default");
         assert_eq!(r.api_level, 30);
         let identity = r.identity.as_ref().unwrap();
-        assert_eq!(identity.display_id, "open-emulator Android 11 (openemu 2)");
+        assert_eq!(identity.display_id, "open-emulator Android 11 (openemu 3)");
         assert_eq!(identity.description, "openemu_x86_64-userdebug 11 RSR1.210722.013.A2 10067904 test-keys");
         assert_eq!(r.build_prop_path.system, "/system/build.prop");
         assert_eq!(r.build_prop_path.vendor, "/build.prop");
@@ -878,6 +889,12 @@ mod tests {
             ]
         );
         assert!(r.files.iter().all(|f| f.volume == Volume::System && f.selinux == SYSTEM_FILE));
+        // Of Android's sounds only the ringtones go, from the product volume, which holds them.
+        for volume in Volume::ALL {
+            let sounds: Vec<&String> = r.debloat.get(volume).iter().filter(|p| p.contains("/media/")).collect();
+            let expected: &[&str] = if volume == Volume::Product { &["/media/audio/ringtones"] } else { &[] };
+            assert_eq!(sounds, expected, "{volume}");
+        }
     }
 
     #[test]
@@ -895,7 +912,8 @@ mod tests {
         }
         for volume in [Volume::SystemExt, Volume::Product, Volume::Vendor] {
             for p in r.debloat.get(volume) {
-                assert!(p.starts_with("/app/") || p.starts_with("/priv-app/"), "{volume}: {p}");
+                let media = volume == Volume::Product && p.starts_with("/media/audio/");
+                assert!(p.starts_with("/app/") || p.starts_with("/priv-app/") || media, "{volume}: {p}");
             }
         }
     }
