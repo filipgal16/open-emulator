@@ -109,8 +109,9 @@ runs with no window of its own. It renders Android on the graphics card, then ha
 to the app over its local gRPC service, inside your PC. The app draws the frames itself: at full
 resolution, without compression, and up to 60 frames a second. Android takes the shape of the window:
 a wide window gets a landscape Android that fills it, a tall one a portrait Android, and when you
-resize the window Android lays itself out again once you stop dragging. Apps stay the size they are
-on the phone. While the key mapping or macro panel is open, Android keeps its shape, so a game's
+resize the window Android lays itself out again once you stop dragging. The picture is never
+stretched: while you drag, and while Android redraws for the new shape, the last picture stays at its
+own shape, then the new one fades in. Apps stay the size they are on the phone. While the key mapping or macro panel is open, Android keeps its shape, so a game's
 buttons stay where you are putting keys.
 
 Mouse and keyboard go back over the same gRPC service, so a tap reaches Android in about a fifth of

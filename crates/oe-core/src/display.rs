@@ -15,6 +15,12 @@
 //! nothing else, and [`GuestDisplay::to_panel`] puts a touch given on the band back where it is on
 //! the panel.
 //!
+//! Android shows a change of display in its own way: it freezes the screen on a snapshot of the old
+//! picture, stretched to the new shape, until the apps have drawn again, then cross-fades to them.
+//! Those frames are never drawn: [`GuestDisplay::holding`] is true from just before a change until
+//! Android has finished showing it, and the picture from before the change stands meanwhile, at its
+//! own shape.
+//!
 //! The display follows the pane for as long as the app draws it. Where the emulator's own window
 //! shows the guest, there is nothing to crop, and the display goes back to the whole panel.
 
@@ -62,7 +68,17 @@ const POLL: Duration = Duration::from_secs(2);
 const PATIENCE: Duration = Duration::from_secs(180);
 /// How long the pane has to keep its size before the display follows it. Each change re-lays out
 /// every app on the screen, so a window being dragged is followed once it stops.
-const SETTLE: Duration = Duration::from_millis(350);
+const SETTLE: Duration = Duration::from_millis(250);
+
+/// Run in the guest after a change of display, returns once Android has finished showing it. A new
+/// size or density freezes the screen on a snapshot of the old picture, scaled to the new shape,
+/// until the apps have drawn again, then cross-fades to them: about a second, measured on API 30.
+/// The snapshot (`RotationLayer`) and the black behind the fade (`BackColorSurface`) are
+/// SurfaceFlinger layers for exactly that long; the snapshot alone goes before the fade ends. A
+/// change that brings no snapshot is given a few polls to show one. Four seconds at most.
+pub const SETTLED: &str = "i=0; seen=0; while [ $i -lt 80 ]; do \
+    if dumpsys SurfaceFlinger --list | grep -q -e RotationLayer -e BackColorSurface; then seen=1; \
+    elif [ $seen = 1 ] || [ $i -ge 4 ]; then break; fi; sleep 0.04; i=$((i+1)); done";
 
 /// The display's limits. Below the smallest edge apps stop fitting; past the widest aspect they
 /// lay out as a sliver, and the pane keeps bars at its sides instead.
@@ -184,9 +200,11 @@ struct State {
     panel: Option<(Size, u32)>,
     /// The display the guest shows now: an override, or the panel itself.
     shown: Option<Size>,
+    /// A change of display is under way, and its frames are not to be drawn.
+    holding: bool,
 }
 
-/// Told that Android moved on the panel.
+/// Told that Android moved on the panel, or that its frames can be drawn again.
 pub type ChangeHandler = Arc<dyn Fn() + Send + Sync>;
 
 /// Keeps the guest's display the shape of the pane, and says where on the panel it is.
@@ -208,9 +226,9 @@ impl GuestDisplay {
         self
     }
 
-    /// Called each time the band moves. The emulator sends a frame only when the screen changes,
-    /// and the last one may have come before the band moved: a still screen would go on being cut
-    /// where Android was, not where it is.
+    /// Called each time the band moves, and when a change of display is over. The emulator sends a
+    /// frame only when the screen changes, and the last one may have come before: a still screen
+    /// would go on being cut where Android was, not where it is, or not be drawn at all.
     pub fn with_on_change(mut self, on_change: ChangeHandler) -> GuestDisplay {
         self.on_change = Some(on_change);
         self
@@ -234,6 +252,7 @@ impl GuestDisplay {
         state.done = None;
         state.panel = None;
         state.shown = None;
+        state.holding = false;
     }
 
     /// The pane is `viewport` device pixels now, or `None` when the guest is shown in the emulator's
@@ -285,6 +304,12 @@ impl GuestDisplay {
         Some(band_of(panel, state.shown?))
     }
 
+    /// Whether Android is in the middle of a change of display. Its frames are not to be drawn: the
+    /// picture from before the change stands until it is over. See [`SETTLED`].
+    pub fn holding(&self) -> bool {
+        self.state().holding
+    }
+
     /// A frame of the panel cut down to where Android is: see [`crop`].
     pub fn crop(&self, frame: Frame) -> Frame {
         match self.band() {
@@ -333,8 +358,8 @@ impl GuestDisplay {
                 Some(viewport) => {
                     let next = resolve_display(viewport, panel, density);
                     if worth_applying(shown, next) {
-                        self.apply(guest, &format!("wm size {}x{} && wm density {}", next.width, next.height, next.density)).await?;
-                        self.show(guest, Size { width: next.width, height: next.height })?;
+                        let command = format!("wm size {}x{} && wm density {}", next.width, next.height, next.density);
+                        self.change(guest, &command, Size { width: next.width, height: next.height }).await?;
                         self.log(&format!(
                             "[display] Android at {}x{}, {} dpi, for a {}x{} pane",
                             next.width, next.height, next.density, viewport.width, viewport.height
@@ -342,8 +367,7 @@ impl GuestDisplay {
                     }
                 }
                 None if shown != panel => {
-                    self.apply(guest, "wm size reset && wm density reset").await?;
-                    self.show(guest, panel)?;
+                    self.change(guest, "wm size reset && wm density reset", panel).await?;
                     self.log(&format!("[display] Android back at its whole {}x{} panel", panel.width, panel.height));
                 }
                 None => {}
@@ -358,12 +382,32 @@ impl GuestDisplay {
         }
     }
 
-    /// Runs `command` in the guest; `None` if the guest went away or it failed.
-    async fn apply(&self, guest: u64, command: &str) -> Option<()> {
-        if !self.is_current(guest) {
-            return None;
+    /// Runs `command` in the guest, which leaves it showing `display`, and holds the picture while
+    /// Android shows the change: from before the command, as frames change while it runs, until
+    /// [`SETTLED`] says it is over. Then frames are drawn again, cut where Android is now. `None` if
+    /// the guest went away or refused, and then nothing has moved.
+    async fn change(&self, guest: u64, command: &str, display: Size) -> Option<()> {
+        {
+            let mut state = self.state();
+            if state.guest != guest {
+                return None;
+            }
+            state.holding = true;
         }
-        if !self.client.shell(command, no_log(), None).await.success() {
+        let applied = self.client.shell(&format!("{command} && {{ {SETTLED}; }}"), no_log(), None).await.success();
+        {
+            let mut state = self.state();
+            // A guest started since has been told nothing, and holds nothing.
+            if state.guest != guest {
+                return None;
+            }
+            state.holding = false;
+            if applied {
+                state.shown = Some(display);
+            }
+        }
+        self.changed();
+        if !applied {
             self.log(&format!("[display] {command} failed; trying again next time the screen shows"));
             return None;
         }
@@ -379,10 +423,14 @@ impl GuestDisplay {
             }
             state.shown = Some(display);
         }
+        self.changed();
+        Some(())
+    }
+
+    fn changed(&self) {
         if let Some(on_change) = &self.on_change {
             on_change();
         }
-        Some(())
     }
 
     /// Waits for the guest's window manager, which answers only a while after the emulator process
@@ -453,6 +501,15 @@ mod tests {
 
     fn shells(engine: &FakeEngine) -> Vec<String> {
         engine.shells.lock().unwrap().clone()
+    }
+
+    /// A change of display as the guest is asked for it: waiting out Android's showing it.
+    fn changed(command: &str) -> String {
+        format!("{command} && {{ {SETTLED}; }}")
+    }
+
+    fn strings<const N: usize>(commands: [&str; N]) -> Vec<String> {
+        commands.iter().map(|command| command.to_string()).collect()
     }
 
     #[test]
@@ -538,7 +595,7 @@ mod tests {
         let engine = square_guest(None);
         let display = display(&engine);
         display.follow(Some(size(1300, 834))).expect("a first look").await.unwrap();
-        assert_eq!(shells(&engine), ["wm size", "wm density", "wm size 1280x820 && wm density 274"]);
+        assert_eq!(shells(&engine), [strings(["wm size", "wm density"]), vec![changed("wm size 1280x820 && wm density 274")]].concat());
         assert_eq!(display.band(), Some(Band { panel: PANEL, x: 0, y: 230, width: 1280, height: 820 }));
         assert_eq!(display.to_panel(10, 20), (10, 250), "a touch on the band lands where the band is");
 
@@ -547,7 +604,7 @@ mod tests {
         assert_eq!(shells(&engine).len(), 3, "a few pixels are not worth a relayout");
 
         display.follow(Some(size(723, 1009))).unwrap().await.unwrap();
-        assert_eq!(shells(&engine)[3..], ["wm size 722x1008 && wm density 241"], "the panel is not asked again");
+        assert_eq!(shells(&engine)[3..], [changed("wm size 722x1008 && wm density 241")], "the panel is not asked again");
         assert_eq!(display.band().map(|band| (band.x, band.width)), Some((182, 916)), "scaled up to the panel's height");
     }
 
@@ -562,7 +619,7 @@ mod tests {
         }
         first.await.unwrap();
         let sized: Vec<String> = shells(&engine).into_iter().filter(|c| c.starts_with("wm size ")).collect();
-        assert_eq!(sized, ["wm size 1200x700 && wm density 234"], "one relayout, for where the drag ended");
+        assert_eq!(sized, [changed("wm size 1200x700 && wm density 234")], "one relayout, for where the drag ended");
     }
 
     #[tokio::test(start_paused = true)]
@@ -580,6 +637,37 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn the_picture_is_held_while_android_shows_a_change_and_drawn_again_after() {
+        let slot: Arc<Mutex<Option<GuestDisplay>>> = Arc::default();
+        let held = Arc::new(Mutex::new(Vec::new()));
+        let engine = {
+            let (slot, held) = (slot.clone(), held.clone());
+            Arc::new(FakeEngine::new().answering(move |command| {
+                if command.starts_with("wm size ") {
+                    held.lock().unwrap().push(slot.lock().unwrap().as_ref().is_some_and(GuestDisplay::holding));
+                }
+                match command {
+                    "wm size" => ok(&["Physical size: 1280x1280"]),
+                    "wm density" => ok(&["Physical density: 427"]),
+                    _ => ok(&[]),
+                }
+            }))
+        };
+        let told = Arc::new(AtomicUsize::new(0));
+        let count = told.clone();
+        let display = display(&engine).with_on_change(Arc::new(move || {
+            count.fetch_add(1, Ordering::SeqCst);
+        }));
+        *slot.lock().unwrap() = Some(display.clone());
+        assert!(!display.holding());
+        display.follow(Some(size(1300, 834))).unwrap().await.unwrap();
+        assert_eq!(*held.lock().unwrap(), [true], "held while the guest changed and showed it");
+        assert!(!display.holding(), "and drawn again once that was over");
+        assert_eq!(told.load(Ordering::SeqCst), 2, "once for the panel, once when the change was over");
+        slot.lock().unwrap().take();
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn a_display_left_in_a_snapshot_is_where_android_is_until_it_changes() {
         let engine = square_guest(Some("Override size: 1280x820"));
         let display = display(&engine);
@@ -593,7 +681,7 @@ mod tests {
         let engine = square_guest(Some("Override size: 1280x820"));
         let display = display(&engine);
         display.follow(None).unwrap().await.unwrap();
-        assert_eq!(shells(&engine), ["wm size", "wm density", "wm size reset && wm density reset"]);
+        assert_eq!(shells(&engine), [strings(["wm size", "wm density"]), vec![changed("wm size reset && wm density reset")]].concat());
         assert_eq!(display.band().map(|band| band.is_whole_panel()), Some(true));
     }
 
@@ -621,7 +709,7 @@ mod tests {
             _ => ok(&[]),
         }));
         display(&engine).follow(Some(size(1300, 834))).unwrap().await.unwrap();
-        assert_eq!(shells(&engine), ["wm size", "wm size", "wm size", "wm density", "wm size 1280x820 && wm density 274"]);
+        assert_eq!(shells(&engine), [strings(["wm size", "wm size", "wm size", "wm density"]), vec![changed("wm size 1280x820 && wm density 274")]].concat());
     }
 
     #[tokio::test(start_paused = true)]
@@ -634,6 +722,7 @@ mod tests {
         let display = display(&engine);
         display.follow(Some(size(1300, 834))).unwrap().await.unwrap();
         assert_eq!(display.band().map(|band| band.is_whole_panel()), Some(true), "Android is still on its whole panel");
+        assert!(!display.holding(), "a refused change holds nothing back");
         assert!(display.ensure().is_some());
     }
 
