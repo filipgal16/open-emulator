@@ -406,6 +406,25 @@ impl Core {
         self.setup.run_fix(id, self.log_handler(), |status| self.emit(CoreEvent::SetupStep(status.clone()))).await
     }
 
+    /// Whether first-run setup should ask which Android to download before it starts.
+    ///
+    /// Only on a first launch: nobody has picked a version, and the one setup would fetch is not on
+    /// this PC. Someone updating from a release that never asked already has Android, so they are
+    /// not asked; the version they have is saved as their choice instead.
+    pub async fn android_choice_needed(&self) -> bool {
+        if self.device_prefs.chosen() {
+            return false;
+        }
+        let present = match self.setup.steps().iter().find(|step| step.id == "sdk") {
+            Some(step) => (step.check)().await.is_ok_and(|result| result.pass),
+            None => true,
+        };
+        if present {
+            self.device_prefs.set(self.device_prefs.get());
+        }
+        !present
+    }
+
     // ── Device ───────────────────────────────────────────────────────────────────────────────
 
     fn device_runtime(&self) -> std::sync::MutexGuard<'_, DeviceRuntime> {

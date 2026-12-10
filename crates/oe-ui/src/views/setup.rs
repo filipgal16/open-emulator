@@ -1,8 +1,10 @@
-//! First run: the checks setup makes, the one long download, and what to do if something fails.
+//! First run: which Android to download, the checks setup makes, the one long download, and what to
+//! do if something fails.
 
-use iced::widget::{column, container, progress_bar, row, scrollable, text, Column};
+use iced::widget::{button, column, container, progress_bar, row, scrollable, text, Column};
 use iced::{Alignment, Element, Length};
 use oe_core::setup::StepState;
+use oe_engine::profiles::ProfileId;
 
 use super::{action, go, quiet};
 use crate::app::{App, Message};
@@ -10,6 +12,9 @@ use crate::icons::{icon, neon_mark, Icon};
 use crate::theme::{self, Kind};
 
 pub fn view(app: &App) -> Element<'_, Message> {
+    if let Some(picked) = app.setup.picking {
+        return hero(app, choose_android(app, picked));
+    }
     let t = app.tokens;
     let setup = &app.setup;
     let failed = setup.finished && !app.setup_passed();
@@ -85,8 +90,55 @@ pub fn view(app: &App) -> Element<'_, Message> {
         card = card.push(container(scrollable(log).height(220).anchor_bottom()).padding(10).width(Length::Fill).style(theme::panel(t)));
     }
 
-    // The device screen's hero layout: the words and steps at the left, the neon mark floating at
-    // the right.
+    hero(app, card)
+}
+
+/// The first launch's question: which Android setup should download. Every version the Android
+/// menu offers, with what it is and what it costs, and the default picked to begin with.
+fn choose_android(app: &App, picked: ProfileId) -> Column<'_, Message> {
+    let t = app.tokens;
+    let mut options = Column::new().spacing(4);
+    for profile in ProfileId::ALL {
+        let spec = profile.spec();
+        let chosen = profile == picked;
+        let mut name = row![text(spec.label).size(theme::TEXT_MD).font(theme::SEMIBOLD).color(t.text)].spacing(8).align_y(Alignment::Center);
+        if profile == ProfileId::Openemu {
+            name = name.push(text("Recommended").size(theme::TEXT_XS).font(theme::MEDIUM).color(t.accent));
+        }
+        let mut facts = row![text(spec.download_hint).size(theme::TEXT_XS).color(t.muted)].spacing(10);
+        if spec.proprietary {
+            facts = facts.push(text("Includes Google software: personal use").size(theme::TEXT_XS).color(t.warn));
+        }
+        let entry = row![
+            icon(if chosen { Icon::Check } else { Icon::Circle }, 16.0, if chosen { t.accent } else { t.faint }),
+            column![name, text(spec.description).size(theme::TEXT_SM).color(t.muted), facts].spacing(3),
+        ]
+        .spacing(10)
+        .align_y(Alignment::Start);
+        options = options.push(
+            button(entry).width(Length::Fill).padding([8, 10]).style(theme::button_style(t, Kind::Nav(chosen))).on_press(Message::PickAndroid(profile)),
+        );
+    }
+
+    column![
+        row![icon(Icon::Brand, 20.0, t.text), text("open-emulator").size(theme::TEXT_LG).font(theme::SEMIBOLD).color(t.text)]
+            .spacing(8)
+            .align_y(Alignment::Center),
+        text("Choose your Android").size(theme::DISPLAY).font(theme::HEADLINE).color(t.text),
+        text("Setup downloads it once and keeps it on this PC. You can switch to another version later from the Android menu.")
+            .size(theme::TEXT_LG)
+            .color(t.muted),
+        container(options).padding(6).width(Length::Fill).style(theme::panel(t)),
+        row![go(t, "Download and set up", Some(Message::ConfirmAndroid))].align_y(Alignment::Center),
+    ]
+    .spacing(14)
+    .max_width(520)
+}
+
+/// The device screen's hero layout: the words and steps at the left, the neon mark floating at the
+/// right.
+fn hero<'a>(app: &'a App, card: Column<'a, Message>) -> Element<'a, Message> {
+    let t = app.tokens;
     let split = row![
         container(card).width(Length::FillPortion(11)),
         container(neon_mark(280.0, t.dark)).center_x(Length::FillPortion(9)),

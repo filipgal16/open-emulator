@@ -77,6 +77,13 @@ pub enum Message {
     Mapping(MapMessage),
 
     // Setup
+    /// Whether to ask which Android to download before setup starts: true on a first launch.
+    AndroidChoiceNeeded(bool),
+    /// A version picked in the first-launch list, not yet confirmed.
+    PickAndroid(ProfileId),
+    /// The picked version is the one to download: save it, then run setup.
+    ConfirmAndroid,
+    AndroidChosen(DeviceState),
     SetupDone(Vec<SetupStepStatus>),
     SetupRetry,
     SetupContinue,
@@ -183,6 +190,9 @@ pub struct SetupUi {
     pub show_details: bool,
     pub log: Vec<String>,
     pub progress: Option<(u64, u64)>,
+    /// The first-launch question, which Android to download, is on screen with this version
+    /// picked. Setup waits for the answer.
+    pub picking: Option<ProfileId>,
 }
 
 #[derive(Default)]
@@ -309,9 +319,10 @@ impl App {
         // `OPEN_EMULATOR_SETUP=check` only checks, and `skip` goes straight to the app: for
         // development runs that must not start a multi-gigabyte download.
         let mode = std::env::var("OPEN_EMULATOR_SETUP").unwrap_or_default();
+        // A first launch asks which Android to download before setup fetches one.
         let setup = match mode.as_str() {
             "check" | "skip" => perform(&core, |core| async move { core.run_setup_checks().await }, Message::SetupDone),
-            _ => perform(&core, |core| async move { core.run_setup_auto().await }, Message::SetupDone),
+            _ => perform(&core, |core| async move { core.android_choice_needed().await }, Message::AndroidChoiceNeeded),
         };
         let mut app = app;
         app.ready = mode == "skip";
@@ -329,6 +340,12 @@ impl App {
             }
             "setup" => {
                 app.ready = false;
+                Task::none()
+            }
+            "android" => {
+                app.ready = false;
+                app.setup.running = false;
+                app.setup.picking = Some(ProfileId::Openemu);
                 Task::none()
             }
             "menu" => {
@@ -586,6 +603,33 @@ impl App {
             }
             Message::Mapping(message) => self.on_mapping(message),
 
+            Message::AndroidChoiceNeeded(needed) => {
+                if needed || self.setup.picking.is_some() {
+                    self.setup.running = false;
+                    // The default, open-emulator's own build, is picked to begin with.
+                    self.setup.picking.get_or_insert(ProfileId::Openemu);
+                    return Task::none();
+                }
+                perform(&self.core, |core| async move { core.run_setup_auto().await }, Message::SetupDone)
+            }
+            Message::PickAndroid(profile) => {
+                if self.setup.picking.is_some() {
+                    self.setup.picking = Some(profile);
+                }
+                Task::none()
+            }
+            Message::ConfirmAndroid => {
+                let Some(profile) = self.setup.picking.take() else {
+                    return Task::none();
+                };
+                self.setup.running = true;
+                self.setup.finished = false;
+                perform(&self.core, move |core| async move { core.device_set_profile(profile).await }, Message::AndroidChosen)
+            }
+            Message::AndroidChosen(device) => {
+                let shown = self.set_device(device);
+                Task::batch([shown, perform(&self.core, |core| async move { core.run_setup_auto().await }, Message::SetupDone)])
+            }
             Message::SetupDone(results) => {
                 self.setup.running = false;
                 self.setup.finished = true;
@@ -594,7 +638,9 @@ impl App {
                         *step = status;
                     }
                 }
-                if self.setup_passed() {
+                // The question is still open, which happens only with `OPEN_EMULATOR_VIEW=android`
+                // and the checks it runs beside it: setup has not started, so nothing to hand over.
+                if self.setup_passed() && self.setup.picking.is_none() {
                     self.ready = true;
                 }
                 self.report_viewport()

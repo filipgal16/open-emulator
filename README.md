@@ -7,7 +7,7 @@ play games from the keyboard, and stays out of your way.
 By default the Android inside is our own: Android 11, built on your PC from Google's open-source
 image, without the phone apps an emulator has no use for. See [Our own Android](#our-own-android).
 
-No terminal. No configuration. Double-click, wait once, use Android.
+No terminal. Double-click, choose which Android you want, wait once, use Android.
 
 > **Status: 0.4.0 is the current release.** New in it: [key mapping](#key-mapping) to play games
 > from the keyboard, [macros](#macros), and an Android screen that no longer flashes black. Get it
@@ -50,9 +50,16 @@ No Linux, WSL, JDK or Android Studio is involved. The app downloads the Android 
 
 ## First run
 
-Double-click and wait. There is nothing to configure and no terminal involved.
+Double-click, pick an Android, and wait. There is no terminal involved.
 
-Setup checks three things and fixes what it can:
+**The first launch asks which Android to download.** The list is the same as the
+[Android menu](#android-versions): what each version is, roughly what it downloads, and which ones
+include Google software. **open-emulator**, our own Android 11, is picked to begin with. Setup then
+downloads only that version. You can switch to another one later from the Android menu, and each
+is downloaded the first time you switch to it. Someone updating from a release that did not ask
+already has Android, and is not asked.
+
+Setup then checks three things and fixes what it can:
 
 1. **Hardware acceleration.** If the Windows Hypervisor Platform is off but this PC can run it,
    setup turns it on, and Windows asks for permission. Windows needs a restart to finish turning it
@@ -327,7 +334,7 @@ Environment variables the app and `cargo xtask` read:
 |---|---|
 | `OPEN_EMULATOR_USER_DATA` | Use this folder instead of `%APPDATA%\open-emulator` |
 | `OPEN_EMULATOR_SETUP` | `check`: setup only checks what is there. `skip`: go straight to the app, without the multi-gigabyte download |
-| `OPEN_EMULATOR_VIEW` | Open on a screen: `apps`, `store`, `settings`, `account`, `setup` or `menu` |
+| `OPEN_EMULATOR_VIEW` | Open on a screen: `apps`, `store`, `settings`, `account`, `setup`, `android` (the first-launch choice of Android) or `menu` |
 | `OPEN_EMULATOR_THEME` | `light` or `dark` overrides Settings → Appearance, without changing the setting |
 | `OPEN_EMULATOR_ANDROID_ROOT` | Where `android/` (profiles, devices, AVD config) is, when running from a checkout |
 | `OPEN_EMULATOR_DOWNLOAD_ROOT` | For `cargo xtask rom-build`, `rom-check` and `bench`: the folder that holds the downloads, if not the app's own |
