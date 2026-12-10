@@ -75,6 +75,9 @@ pub fn view(app: &App) -> Element<'_, Message> {
     if setup.finished && !failed {
         buttons = buttons.push(go(t, "Continue", Some(Message::SetupContinue)));
     }
+    if failed && setup.can_leave {
+        buttons = buttons.push(action(t, "Back to the app", Kind::Secondary, (!setup.running).then_some(Message::SetupContinue)));
+    }
     buttons = buttons.push(action(t, if setup.show_details { "Hide details" } else { "Details" }, Kind::Ghost, Some(Message::SetupDetails)));
     card = card.push(buttons);
 
