@@ -287,8 +287,9 @@ impl Core {
         }));
 
         let (latest_frame, last_frame, frame_pending) = (Arc::<Mutex<Option<Frame>>>::default(), Arc::<Mutex<Option<Frame>>>::default(), Arc::<AtomicBool>::default());
-        // When Android moves on the panel, the screen may stay still and send nothing new: the
-        // newest frame is drawn again, cut where Android is now.
+        // When Android moves on the panel, or has finished showing a change of display, the screen
+        // may stay still and send nothing new: the newest frame is drawn again, cut where Android
+        // is now.
         let redraw = {
             let (latest, last, pending, events) = (latest_frame.clone(), last_frame.clone(), frame_pending.clone(), events.clone());
             Arc::new(move || {
@@ -776,8 +777,15 @@ impl Core {
     /// The newest natively drawn frame, once per [`CoreEvent::FrameReady`]: Android, cut out of
     /// the panel where it is now.
     pub fn take_frame(&self) -> Option<Frame> {
-        let frame = self.latest_frame.lock().unwrap_or_else(|p| p.into_inner()).take().map(|frame| self.display.crop(frame));
+        let frame = self.latest_frame.lock().unwrap_or_else(|p| p.into_inner()).take();
         self.frame_pending.store(false, Ordering::Release);
+        // While Android shows a change of display, its frames are a snapshot of the old picture
+        // stretched to the new shape: the picture drawn last stands, at its own shape, and the
+        // newest frame is drawn once the change is over.
+        if self.display.holding() {
+            return None;
+        }
+        let frame = frame.map(|frame| self.display.crop(frame));
         if let Some(frame) = &frame {
             // What the app draws is what touches are given on, and what recorded ones are fractions of.
             if self.input.size() != Some((frame.width, frame.height)) {

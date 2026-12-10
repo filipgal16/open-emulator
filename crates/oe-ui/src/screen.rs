@@ -11,13 +11,22 @@
 //! on the GPU and draws at once. A frame already there is not uploaded again, and the one it
 //! replaces is freed as the window draws. The fallback mirror's PNG screenshots, at most four a
 //! second, are decoded here too, as they are drawn.
+//!
+//! When Android takes the pane's shape, the picture from before stands at its own shape until
+//! Android has drawn the new one, and the new one fades in over it rather than replacing it at
+//! once: a frame of another size is that, and fades in over [`FADE`].
+
+use std::time::Duration;
 
 use iced::advanced::image;
 use iced::advanced::layout::{self, Layout};
-use iced::advanced::renderer;
-use iced::advanced::widget::{Tree, Widget};
 use iced::advanced::mouse;
-use iced::{Element, Length, Rectangle, Size};
+use iced::advanced::renderer;
+use iced::advanced::widget::tree::{self, Tree};
+use iced::advanced::widget::Widget;
+use iced::advanced::{Clipboard, Shell};
+use iced::time::Instant;
+use iced::{window, Element, Event, Length, Rectangle, Size};
 
 use crate::app::fitted;
 
@@ -25,6 +34,30 @@ pub struct Screen {
     frame: image::Handle,
     width: u32,
     height: u32,
+}
+
+/// How long a picture of a new shape takes to fade in over the last one.
+const FADE: Duration = Duration::from_millis(200);
+
+/// How far a fade begun `elapsed` ago is: 0 to 1, easing in and out.
+fn faded(elapsed: Duration) -> f32 {
+    let t = (elapsed.as_secs_f32() / FADE.as_secs_f32()).clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
+}
+
+/// A picture being faded out, at its own size, and when the one replacing it came.
+struct Fade {
+    from: image::Handle,
+    width: u32,
+    height: u32,
+    start: Instant,
+}
+
+#[derive(Default)]
+struct State {
+    /// The frame drawn last, and its size.
+    drawn: Option<(image::Handle, u32, u32)>,
+    fading: Option<Fade>,
 }
 
 /// Android's screen showing `frame`, `width` by `height` pixels, as large as it fits, centred: where
@@ -37,8 +70,43 @@ impl<Message, Theme, Renderer> Widget<Message, Theme, Renderer> for Screen
 where
     Renderer: image::Renderer<Handle = image::Handle>,
 {
+    fn tag(&self) -> tree::Tag {
+        tree::Tag::of::<State>()
+    }
+
+    fn state(&self) -> tree::State {
+        tree::State::new(State::default())
+    }
+
     fn size(&self) -> Size<Length> {
         Size::new(Length::Fill, Length::Fill)
+    }
+
+    /// Notes each frame as it is drawn; one of another size starts a fade from the last, which
+    /// asks for frames until it is done.
+    fn update(
+        &mut self,
+        tree: &mut Tree,
+        event: &Event,
+        _layout: Layout<'_>,
+        _cursor: mouse::Cursor,
+        _renderer: &Renderer,
+        _clipboard: &mut dyn Clipboard,
+        shell: &mut Shell<'_, Message>,
+        _viewport: &Rectangle,
+    ) {
+        let Event::Window(window::Event::RedrawRequested(now)) = event else { return };
+        let state = tree.state.downcast_mut::<State>();
+        if let Some((from, width, height)) = state.drawn.take()
+            && (width, height) != (self.width, self.height)
+        {
+            state.fading = Some(Fade { from, width, height, start: *now });
+        }
+        state.drawn = Some((self.frame.clone(), self.width, self.height));
+        match &state.fading {
+            Some(fade) if now.saturating_duration_since(fade.start) < FADE => shell.request_redraw(),
+            _ => state.fading = None,
+        }
     }
 
     fn layout(&mut self, _tree: &mut Tree, _renderer: &Renderer, limits: &layout::Limits) -> layout::Node {
@@ -47,7 +115,7 @@ where
 
     fn draw(
         &self,
-        _tree: &Tree,
+        tree: &Tree,
         renderer: &mut Renderer,
         _theme: &Theme,
         _style: &renderer::Style,
@@ -62,8 +130,21 @@ where
             return;
         }
         let bounds = layout.bounds();
+        // The picture being replaced stays under the new one, each at its own shape, until the new
+        // one has faded in.
+        let mut opacity = 1.0;
+        if let Some(fade) = &tree.state.downcast_ref::<State>().fading
+            && renderer.load_image(&fade.from).is_ok()
+        {
+            renderer.draw_image(image::Image::new(fade.from.clone()).snap(true), placed(bounds, fade.width, fade.height), bounds);
+            opacity = faded(Instant::now().saturating_duration_since(fade.start));
+        }
         // As iced's `image` draws: smoothly scaled, on whole pixels.
-        renderer.draw_image(image::Image::new(self.frame.clone()).snap(true), placed(bounds, self.width, self.height), bounds);
+        renderer.draw_image(
+            image::Image::new(self.frame.clone()).snap(true).opacity(opacity),
+            placed(bounds, self.width, self.height),
+            bounds,
+        );
     }
 }
 
@@ -101,6 +182,16 @@ mod tests {
         assert!(drawn.x <= pane.x && drawn.y <= pane.y, "{drawn:?}");
         assert!(drawn.x + drawn.width >= pane.x + pane.width && drawn.y + drawn.height >= pane.y + pane.height, "{drawn:?}");
         assert!(drawn.height - pane.height < 2.0, "only the rounding is lost off the edge: {drawn:?}");
+    }
+
+    #[test]
+    fn a_new_shape_fades_in_smoothly_and_is_whole_at_the_end() {
+        assert_eq!(faded(Duration::ZERO), 0.0);
+        assert_eq!(faded(FADE), 1.0);
+        assert_eq!(faded(FADE * 3), 1.0);
+        let steps: Vec<f32> = (0..=10).map(|i| faded(FADE * i / 10)).collect();
+        assert!(steps.windows(2).all(|pair| pair[0] < pair[1]), "{steps:?}");
+        assert!((faded(FADE / 2) - 0.5).abs() < 1e-6, "half way at half time");
     }
 
     #[test]
