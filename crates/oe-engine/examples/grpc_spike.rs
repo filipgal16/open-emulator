@@ -2,7 +2,7 @@
 //! `-qt-hide-window -grpc <port> -grpc-use-token`: input round trips, then frames per second while
 //! the pointer drags the screen up and down.
 //!
-//! `cargo run --release -p oe-engine --example grpc_spike -- <port> [seconds] [width] [height]`
+//! `cargo run --release -p oe-engine --example grpc_spike -- <port> [seconds] [width] [height] [AVD folder]`
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
@@ -17,7 +17,9 @@ async fn main() {
     let seconds: u64 = args.get(1).and_then(|a| a.parse().ok()).unwrap_or(12);
     let width: u32 = args.get(2).and_then(|a| a.parse().ok()).unwrap_or(0);
     let height: u32 = args.get(3).and_then(|a| a.parse().ok()).unwrap_or(0);
-    let (port, token) = oe_engine::grpc::discover("OpenEmulator_API30_openemu", None).unwrap_or((port, console_token()));
+    // A fifth argument, the running AVD's `<name>.avd` folder, finds its port and token itself.
+    let found = args.get(4).and_then(|avd_dir| oe_engine::grpc::discover(std::path::Path::new(avd_dir), None));
+    let (port, token) = found.unwrap_or((port, console_token()));
     println!("gRPC port {port}, token {}", if token.is_some() { "found" } else { "none" });
     let grpc = EmulatorGrpc::connect(port, token).await.expect("connect");
 
