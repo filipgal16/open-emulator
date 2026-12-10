@@ -87,6 +87,8 @@ pub enum Message {
     ToggleAccount,
     ToggleProfileMenu,
     SetProfile(ProfileId),
+    /// The version asked for, and the device state the switch left.
+    ProfileSet(ProfileId, DeviceState),
     DeviceStart,
     DeviceStop,
     DevicePrepare,
@@ -183,6 +185,9 @@ pub struct SetupUi {
     pub show_details: bool,
     pub log: Vec<String>,
     pub progress: Option<(u64, u64)>,
+    /// Set when setup runs for a version switched to from inside the app: if it fails, the user
+    /// can go back to the app and switch back, rather than being held on this screen.
+    pub can_leave: bool,
 }
 
 #[derive(Default)]
@@ -630,7 +635,24 @@ impl App {
             }
             Message::SetProfile(profile) => {
                 self.profile_menu = false;
-                perform(&self.core, move |core| async move { core.device_set_profile(profile).await }, Message::Device)
+                perform(&self.core, move |core| async move { core.device_set_profile(profile).await }, move |device| {
+                    Message::ProfileSet(profile, device)
+                })
+            }
+            Message::ProfileSet(profile, device) => {
+                let switched = device.error.is_none() && device.profile == profile && self.device.profile != profile;
+                let shown = self.set_device(device);
+                if !switched {
+                    return shown;
+                }
+                // A version used for the first time has its system image to download and its device
+                // to prepare. Setup does both, the same as on the first run, and its screen shows the
+                // download; for a version already set up, its checks pass in a moment.
+                self.ready = false;
+                self.setup.running = true;
+                self.setup.finished = false;
+                self.setup.can_leave = true;
+                Task::batch([shown, perform(&self.core, |core| async move { core.run_setup_auto().await }, Message::SetupDone)])
             }
             Message::DeviceStart => perform(&self.core, |core| async move { core.device_start().await }, Message::Device),
             Message::DeviceStop => perform(&self.core, |core| async move { core.device_stop().await }, Message::Device),

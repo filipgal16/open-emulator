@@ -547,6 +547,9 @@ impl Core {
         self.device_runtime().error = None;
         self.engine.set_profile(Some(profile.id().to_owned()));
         self.device_prefs.set(profile);
+        // Another device, with its own one-time first boot: the setup run that follows a switch
+        // starts it in the background, as the first run did for the first device.
+        self.provisioning_started.store(false, Ordering::SeqCst);
         self.device_runtime().last = StatusReport::default();
         self.device_state().await
     }
