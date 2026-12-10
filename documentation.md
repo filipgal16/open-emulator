@@ -150,7 +150,7 @@ mirror shows the guest frame by frame instead, and clicks are sent as taps.
 
 **Display.** `oe-core/src/display.rs`. The panel (`hw.lcd.*`) is fixed while the guest runs, so what
 follows the window is the logical display: `wm size` and `wm density`, set to the pane's shape in
-device pixels once it has kept its size for 350 ms, at the density that keeps the device's smallest
+device pixels once it has kept its size for 250 ms, at the density that keeps the device's smallest
 width in dp, between 360 and 2560 px a side and no wider than 2.4:1. SurfaceFlinger draws a display
 of another shape as a band centred on the panel, so the panel is square (`square_panel` in
 `oe-engine/src/sdk/avd_config.rs`: the device's long edge, capped at 1920, with the density raised to
@@ -158,6 +158,14 @@ match) and every shape spans its full width or height. Each gRPC frame is the wh
 cuts it down to the band as the UI takes it, and adds the band's offset to every touch on its way to
 the emulator, which takes touches on the panel. A display left in a snapshot is read back as where
 Android is. The emulator's own window gets the whole panel back.
+
+Android shows each change itself, and badly for us: the window manager freezes the screen on a
+snapshot of the old picture scaled to the new shape, so stretched, until the status bar, navigation
+bar, wallpaper and apps have drawn again (up to its 2 s freeze timeout), then cross-fades. On API 30
+that is 0.6 to 2.6 s. So the change command waits in the guest until SurfaceFlinger's `RotationLayer`
+and `BackColorSurface` layers are gone (`SETTLED`), and `GuestDisplay::holding` is true from before
+the command until then: the core hands the UI no frames meanwhile, and the last picture stays at its
+own shape. The screen widget fades a frame of a new size in over the last one, in 200 ms.
 
 **Input.** Everything the app sends the guest goes through one queue in `oe-core` (`input.rs`), in
 order, over a gRPC connection of its own, so input outlives the screen stream when the Device tab is
