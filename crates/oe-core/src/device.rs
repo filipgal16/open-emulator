@@ -128,25 +128,37 @@ impl DeviceState {
 pub struct DevicePrefsStore {
     file: PathBuf,
     profile: std::sync::Mutex<ProfileId>,
+    /// Whether `device.json` names a version: one was picked, on this launch or an earlier one.
+    /// Until then the profile is only the fallback, and first-run setup asks before downloading.
+    chosen: std::sync::atomic::AtomicBool,
 }
 
 impl DevicePrefsStore {
     pub fn new(file: impl Into<PathBuf>, fallback: ProfileId) -> DevicePrefsStore {
         let file = file.into();
-        let profile = std::fs::read(&file)
+        let stored = std::fs::read(&file)
             .ok()
             .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
-            .and_then(|raw| raw.get("profile").and_then(|p| p.as_str()).and_then(ProfileId::parse))
-            .unwrap_or(fallback);
-        DevicePrefsStore { file, profile: std::sync::Mutex::new(profile) }
+            .and_then(|raw| raw.get("profile").and_then(|p| p.as_str()).and_then(ProfileId::parse));
+        DevicePrefsStore {
+            file,
+            profile: std::sync::Mutex::new(stored.unwrap_or(fallback)),
+            chosen: std::sync::atomic::AtomicBool::new(stored.is_some()),
+        }
     }
 
     pub fn get(&self) -> ProfileId {
         *self.profile.lock().unwrap_or_else(|p| p.into_inner())
     }
 
+    /// Whether a version has been picked and saved, rather than this being the fallback.
+    pub fn chosen(&self) -> bool {
+        self.chosen.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
     pub fn set(&self, profile: ProfileId) -> ProfileId {
         *self.profile.lock().unwrap_or_else(|p| p.into_inner()) = profile;
+        self.chosen.store(true, std::sync::atomic::Ordering::Relaxed);
         if let Some(dir) = self.file.parent() {
             let _ = std::fs::create_dir_all(dir);
         }
@@ -204,5 +216,19 @@ mod tests {
         DevicePrefsStore::new(&file, ProfileId::Openemu).set(ProfileId::OpenemuCompat);
         assert_eq!(DevicePrefsStore::new(&file, ProfileId::Openemu).get(), ProfileId::OpenemuCompat);
         assert_eq!(std::fs::read_to_string(&file).unwrap(), r#"{"profile":"openemu-compat"}"#);
+    }
+
+    #[test]
+    fn a_version_counts_as_chosen_only_once_one_is_saved() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("device.json");
+        let first = DevicePrefsStore::new(&file, ProfileId::Openemu);
+        assert!(!first.chosen(), "the fallback is not a choice");
+        first.set(ProfileId::Play);
+        assert!(first.chosen());
+        assert!(DevicePrefsStore::new(&file, ProfileId::Openemu).chosen(), "and it is remembered");
+
+        std::fs::write(&file, r#"{"profile":"gone"}"#).unwrap();
+        assert!(!DevicePrefsStore::new(&file, ProfileId::Openemu).chosen(), "a version this app no longer has is asked again");
     }
 }
