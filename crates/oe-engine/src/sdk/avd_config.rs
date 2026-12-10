@@ -81,11 +81,13 @@ pub fn avd_config_overrides(input: &AvdConfigInput) -> Vec<(String, String)> {
     ];
 
     // Panel geometry has to live in config.ini rather than a `-prop`: the framebuffer size is
-    // hardware, fixed when the AVD boots.
+    // hardware, fixed when the AVD boots. Square, so the display can take the window's shape: see
+    // [`square_panel`].
     if let (Some(width), Some(height), Some(density)) = (device.lcd_width, device.lcd_height, device.lcd_density) {
-        overrides.push(("hw.lcd.width".into(), width.to_string()));
-        overrides.push(("hw.lcd.height".into(), height.to_string()));
-        overrides.push(("hw.lcd.density".into(), density.to_string()));
+        let panel = square_panel(width, height, density);
+        overrides.push(("hw.lcd.width".into(), panel.edge.to_string()));
+        overrides.push(("hw.lcd.height".into(), panel.edge.to_string()));
+        overrides.push(("hw.lcd.density".into(), panel.density.to_string()));
     }
 
     // Until `provision` has saved a snapshot there is nothing to fast-boot from, and pointing the
@@ -101,6 +103,35 @@ pub fn avd_config_overrides(input: &AvdConfigInput) -> Vec<(String, String)> {
         overrides.push(("fastboot.forceChosenSnapshotBoot".into(), "no".into()));
     }
     overrides
+}
+
+/// The longest panel edge the guest is given: 1920, so a 1920x1080 display at most.
+pub const MAX_PANEL_EDGE: u32 = 1920;
+
+/// A panel as `config.ini` states it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SquarePanel {
+    pub edge: u32,
+    pub density: u32,
+}
+
+/// The square panel that stands in for a device's own.
+///
+/// The panel is fixed when the AVD boots, and changing it costs the quick-boot snapshot. What
+/// follows the window while the guest runs is the logical display (`wm size`, see
+/// `oe_core::display`), which Android draws centred on the panel and does not stretch. On a
+/// portrait 720x1280 panel, a landscape display could therefore only be a 720x405 strip. On a
+/// square panel every shape fits at full size: a landscape display spans the whole width, a
+/// portrait one the whole height, and the app draws only that band.
+///
+/// The edge is the device's long edge, capped at [`MAX_PANEL_EDGE`]. The density rises with it so
+/// the square keeps the device's smallest width in dp, so the guest is the same size of phone it
+/// was. A generic 720x1280 at 240 dpi (480 dp) becomes 1280x1280 at 427 dpi (480 dp). The emulator
+/// takes a density outside Android's buckets as it is.
+pub fn square_panel(width: u32, height: u32, density: u32) -> SquarePanel {
+    let (long, short) = (width.max(height), width.min(height).max(1));
+    let edge = long.min(MAX_PANEL_EDGE) & !1;
+    SquarePanel { edge, density: ((u64::from(density) * u64::from(edge) + u64::from(short) / 2) / u64::from(short)) as u32 }
 }
 
 fn display_name_for_tag(image_tag: &str) -> String {
@@ -317,8 +348,22 @@ mod tests {
         assert_eq!(get(&overrides(&profile(), &device(), &tuning(), false), "hw.lcd.width"), None);
         let pixel = DeviceIdentity { lcd_width: Some(1080), lcd_height: Some(2340), lcd_density: Some(440), ..device() };
         let o = overrides(&profile(), &pixel, &tuning(), false);
-        assert_eq!(get(&o, "hw.lcd.width"), Some("1080"));
-        assert_eq!(get(&o, "hw.lcd.density"), Some("440"));
+        // Square, on the long edge (capped), at the density that keeps its 393 dp.
+        assert_eq!(get(&o, "hw.lcd.width"), Some("1920"));
+        assert_eq!(get(&o, "hw.lcd.height"), Some("1920"));
+        assert_eq!(get(&o, "hw.lcd.density"), Some("782"));
+    }
+
+    #[test]
+    fn the_panel_is_square_on_the_long_edge_and_keeps_the_smallest_width() {
+        let generic = square_panel(720, 1280, 240);
+        assert_eq!(generic, SquarePanel { edge: 1280, density: 427 });
+        let dp = |short: u32, density: u32| f64::from(short) * 160.0 / f64::from(density);
+        assert!((dp(generic.edge, generic.density) - dp(720, 240)).abs() < 1.0, "the same 480 dp phone");
+        assert_eq!(square_panel(1280, 720, 240), generic, "a landscape device is the same square");
+        assert_eq!(square_panel(1080, 2400, 440), SquarePanel { edge: 1920, density: 782 }, "capped");
+        assert_eq!(square_panel(1080, 1080, 320), SquarePanel { edge: 1080, density: 320 }, "already square");
+        assert_eq!(square_panel(721, 1281, 240).edge, 1280, "even, as the emulator wants");
     }
 
     #[test]
