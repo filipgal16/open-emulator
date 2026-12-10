@@ -148,6 +148,17 @@ window by its parent's origin. The window is handed back to the emulator when th
 than being destroyed with the app's window. Where there is no window to embed, the engine's screen
 mirror shows the guest frame by frame instead, and clicks are sent as taps.
 
+**Display.** `oe-core/src/display.rs`. The panel (`hw.lcd.*`) is fixed while the guest runs, so what
+follows the window is the logical display: `wm size` and `wm density`, set to the pane's shape in
+device pixels once it has kept its size for 350 ms, at the density that keeps the device's smallest
+width in dp, between 360 and 2560 px a side and no wider than 2.4:1. SurfaceFlinger draws a display
+of another shape as a band centred on the panel, so the panel is square (`square_panel` in
+`oe-engine/src/sdk/avd_config.rs`: the device's long edge, capped at 1920, with the density raised to
+match) and every shape spans its full width or height. Each gRPC frame is the whole panel; the core
+cuts it down to the band as the UI takes it, and adds the band's offset to every touch on its way to
+the emulator, which takes touches on the panel. A display left in a snapshot is read back as where
+Android is. The emulator's own window gets the whole panel back.
+
 **Input.** Everything the app sends the guest goes through one queue in `oe-core` (`input.rs`), in
 order, over a gRPC connection of its own, so input outlives the screen stream when the Device tab is
 left. Touches are `sendTouch` events with an identifier per finger: the mouse is finger 0, mapped
@@ -300,8 +311,8 @@ Google's real UI, with every challenge left to you.
 
 - **Appearance**: light, dark, or follow Windows.
 - **Device identity**: which handset the guest reports as (see [Device identities](#device-identities)).
-- **Display**: Android keeps its own screen size, scaled to fit the window; a slider sets how large
-  Android draws things.
+- **Display**: Android takes the device pane's shape, at the density that keeps the phone's width in
+  dp; a slider sets how large Android draws things.
 - **Performance**: cores and memory, each Automatic or set by slider or typed number. Applied at the
   next start, which boots fresh once.
 - **Storage**: the folder holding the SDK, AVDs, state and ROMs. Changing it moves what is there.
