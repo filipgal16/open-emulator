@@ -154,7 +154,8 @@ pub struct Core {
     account: Account,
     updates: Arc<UpdateService>,
     device_prefs: DevicePrefsStore,
-    /// Keeps Android at its whole panel, which is what the pane draws: see [`GuestDisplay`].
+    /// Keeps Android's display the pane's shape, and says where on the panel it is: see
+    /// [`GuestDisplay`].
     display: GuestDisplay,
     /// Every input sent to the guest, in order, over a connection of its own: see [`InputPump`].
     input: InputPump,
@@ -168,7 +169,12 @@ pub struct Core {
     mirror: Mutex<Option<EngineMirror>>,
     /// The emulator's screen over gRPC, drawn by the app itself: see [`Core::start_mirror`].
     native: Arc<Mutex<Option<NativeDisplay>>>,
+    /// The frame waiting to be drawn, as the emulator sent it: the whole panel. It is cut down to
+    /// Android as it is taken, so it is cut where Android is by then.
     latest_frame: Arc<Mutex<Option<Frame>>>,
+    /// The newest frame, kept to be drawn again when Android moves on the panel. A view of the same
+    /// bytes as the frame itself.
+    last_frame: Arc<Mutex<Option<Frame>>>,
     frame_pending: Arc<AtomicBool>,
     /// Frames drawn since `drawn_since`, for a frame rate in the log every ten seconds.
     drawn: Mutex<(u64, std::time::Instant)>,
@@ -280,15 +286,29 @@ impl Core {
             }
         }));
 
+        let (latest_frame, last_frame, frame_pending) = (Arc::<Mutex<Option<Frame>>>::default(), Arc::<Mutex<Option<Frame>>>::default(), Arc::<AtomicBool>::default());
+        // When Android moves on the panel, the screen may stay still and send nothing new: the
+        // newest frame is drawn again, cut where Android is now.
+        let redraw = {
+            let (latest, last, pending, events) = (latest_frame.clone(), last_frame.clone(), frame_pending.clone(), events.clone());
+            Arc::new(move || {
+                let Some(frame) = last.lock().unwrap_or_else(|p| p.into_inner()).clone() else { return };
+                latest.lock().unwrap_or_else(|p| p.into_inner()).get_or_insert(frame);
+                if !pending.swap(true, Ordering::AcqRel) {
+                    let _ = events.send(CoreEvent::FrameReady);
+                }
+            })
+        };
+        let display = GuestDisplay::new(client.clone()).with_log(log.clone()).with_on_change(redraw);
         // Input reaches the guest over a gRPC connection of its own, found the way the screen's is.
         let input = {
-            let (home, adb) = (layout.root.join("home").join(".android"), client.clone());
+            let (home, adb, display) = (layout.root.join("home").join(".android"), client.clone(), display.clone());
             let connect: Connect = Arc::new(move || {
-                let (home, adb) = (home.clone(), adb.clone());
+                let (home, adb, display) = (home.clone(), adb.clone(), display.clone());
                 Box::pin(async move {
                     let (port, token) = grpc::discover("OpenEmulator_", Some(&home))?;
                     let grpc = EmulatorGrpc::connect(port, token).await.ok()?;
-                    Some(Arc::new(GuestInput { grpc, adb }) as Arc<dyn Injector>)
+                    Some(Arc::new(GuestInput { grpc, adb, display }) as Arc<dyn Injector>)
                 })
             });
             InputPump::start(connect)
@@ -297,7 +317,7 @@ impl Core {
         let macros = JsonStore::new(paths.user_data.join("macros.json"));
 
         let core = Arc::new(Core {
-            display: GuestDisplay::new(client.clone()).with_log(log.clone()),
+            display,
             input,
             keymaps,
             mapper: Mutex::default(),
@@ -320,8 +340,9 @@ impl Core {
             device_prefs,
             mirror: Mutex::new(None),
             native: Arc::default(),
-            latest_frame: Arc::default(),
-            frame_pending: Arc::default(),
+            latest_frame,
+            last_frame,
+            frame_pending,
             drawn: Mutex::new((0, std::time::Instant::now())),
             device: Mutex::default(),
             accelerated,
@@ -450,10 +471,11 @@ impl Core {
             }
         }
         let state = self.current_device_state();
-        // Whatever shows a booted guest, the pane or the emulator's own window, it shows its whole
-        // panel; this also catches a guest that was already running when the app opened.
+        // Whatever shows a booted guest, the pane or the emulator's own window, its display is the
+        // shape that one wants; this also catches a guest that was already running when the app
+        // opened, and one whose window manager was not up yet when the pane was last reported.
         if state.phase == EmuPhase::Running && state.boot_completed && !state.busy {
-            self.display.restore_panel();
+            self.display.ensure();
         }
         state
     }
@@ -598,7 +620,8 @@ impl Core {
         if let Some(window) = self.wait_for_guest_window().await {
             let attached = self.guest.lock().unwrap_or_else(|p| p.into_inner()).attach(window, parent, rect);
             if attached {
-                self.display.restore_panel();
+                // The emulator's window shows the whole panel, with nothing to cut it down to Android.
+                self.display.follow(None);
                 let core = self.clone();
                 tokio::spawn(async move {
                     core.client.key("KEYCODE_WAKEUP").await;
@@ -607,8 +630,8 @@ impl Core {
                 return true;
             }
         }
-        // Mirrored instead: the mirror shows the panel, scaled to the pane, like the native path.
-        self.display.restore_panel();
+        // Mirrored instead, which draws Android cut out of the panel, like the native path.
+        self.display.ensure();
         false
     }
 
@@ -653,6 +676,13 @@ impl Core {
         self.detach_guest();
     }
 
+    /// The device pane is `width` by `height` device pixels, and Android's display takes its shape:
+    /// see [`GuestDisplay`]. `None` when the emulator's own window shows the guest, which gets its
+    /// whole panel back. Cheap to call on every layout.
+    pub fn follow_pane(&self, pane: Option<(u32, u32)>) {
+        self.display.follow(pane.map(|(width, height)| crate::display::Size { width, height }));
+    }
+
     /// Shows the guest in the device pane.
     ///
     /// Natively when it can: the emulator runs with no window of its own and serves its screen
@@ -660,9 +690,9 @@ impl Core {
     /// gRPC service turns up (the user chose the emulator's own window, or an emulator from before
     /// this app adopted) does it fall back to PNG screenshots over adb, a few frames a second.
     pub fn start_mirror(self: &Arc<Self>) {
-        // Each frame is the whole panel, so Android must fill it: no display size left over from
-        // an earlier version, which would shrink it to a strip in the middle of the frame.
-        self.display.restore_panel();
+        // Each frame is the whole panel, and is cut down to where Android is on it, which the
+        // display finds out once the guest answers.
+        self.display.ensure();
         if self.native.lock().unwrap_or_else(|p| p.into_inner()).is_some() {
             return;
         }
@@ -697,14 +727,10 @@ impl Core {
             core.log("[display] drawing Android natively from the emulator's gRPC screen stream");
             // Input has a connection of its own; opened now, the first tap does not wait for it.
             core.input.replay(Action::Connect);
-            let (latest, pending, events, input) = (core.latest_frame.clone(), core.frame_pending.clone(), core.events.clone(), core.input.clone());
-            let mut size = (0, 0);
+            let (latest, last, pending, events) = (core.latest_frame.clone(), core.last_frame.clone(), core.frame_pending.clone(), core.events.clone());
             let result = client
                 .stream_screenshots(0, 0, move |frame| {
-                    if (frame.width, frame.height) != size {
-                        size = (frame.width, frame.height);
-                        input.set_size(size);
-                    }
+                    *last.lock().unwrap_or_else(|p| p.into_inner()) = Some(frame.clone());
                     *latest.lock().unwrap_or_else(|p| p.into_inner()) = Some(frame);
                     if !pending.swap(true, Ordering::AcqRel) {
                         let _ = events.send(CoreEvent::FrameReady);
@@ -740,17 +766,23 @@ impl Core {
             native.task.abort();
         }
         self.latest_frame.lock().unwrap_or_else(|p| p.into_inner()).take();
+        self.last_frame.lock().unwrap_or_else(|p| p.into_inner()).take();
         self.frame_pending.store(false, Ordering::Release);
         if let Some(mirror) = self.mirror.lock().unwrap_or_else(|p| p.into_inner()).take() {
             mirror.stop();
         }
     }
 
-    /// The newest natively drawn frame, once per [`CoreEvent::FrameReady`].
+    /// The newest natively drawn frame, once per [`CoreEvent::FrameReady`]: Android, cut out of
+    /// the panel where it is now.
     pub fn take_frame(&self) -> Option<Frame> {
-        let frame = self.latest_frame.lock().unwrap_or_else(|p| p.into_inner()).take();
+        let frame = self.latest_frame.lock().unwrap_or_else(|p| p.into_inner()).take().map(|frame| self.display.crop(frame));
         self.frame_pending.store(false, Ordering::Release);
-        if frame.is_some() {
+        if let Some(frame) = &frame {
+            // What the app draws is what touches are given on, and what recorded ones are fractions of.
+            if self.input.size() != Some((frame.width, frame.height)) {
+                self.input.set_size((frame.width, frame.height));
+            }
             let mut drawn = self.drawn.lock().unwrap_or_else(|p| p.into_inner());
             drawn.0 += 1;
             let elapsed = drawn.1.elapsed().as_secs_f64();
@@ -1207,10 +1239,20 @@ const MOUSE_FINGER: i32 = 0;
 struct GuestInput {
     grpc: EmulatorGrpc,
     adb: OpenEmuClient,
+    /// Touches come in pixels of the picture the app draws, which is only where Android is on the
+    /// panel; the emulator takes them on the panel.
+    display: GuestDisplay,
 }
 
 impl Injector for GuestInput {
     fn touch(&self, touches: Vec<TouchPoint>) -> BoxFuture<'_, bool> {
+        let touches: Vec<TouchPoint> = touches
+            .into_iter()
+            .map(|touch| {
+                let (x, y) = self.display.to_panel(touch.x, touch.y);
+                TouchPoint { x, y, ..touch }
+            })
+            .collect();
         Box::pin(async move { self.grpc.send_touch(&touches).await.is_ok() })
     }
 

@@ -94,6 +94,16 @@ mod tests {
     }
 
     #[test]
+    fn a_frame_a_hair_off_the_panes_shape_covers_it_with_no_line_of_black() {
+        // Measured: a 1300x834 pane at 125 % gets Android at 1280x820, the nearest even display.
+        let pane = Rectangle::new(Point::new(0.0, 56.0), Size::new(1040.0, 667.2));
+        let drawn = placed(pane, 1280, 820);
+        assert!(drawn.x <= pane.x && drawn.y <= pane.y, "{drawn:?}");
+        assert!(drawn.x + drawn.width >= pane.x + pane.width && drawn.y + drawn.height >= pane.y + pane.height, "{drawn:?}");
+        assert!(drawn.height - pane.height < 2.0, "only the rounding is lost off the edge: {drawn:?}");
+    }
+
+    #[test]
     fn a_landscape_frame_fills_the_width_of_a_tall_pane() {
         let pane = Rectangle::new(Point::new(0.0, 50.0), Size::new(640.0, 1000.0));
         assert_eq!(placed(pane, 1280, 720), Rectangle::new(Point::new(0.0, 370.0), Size::new(640.0, 360.0)));
