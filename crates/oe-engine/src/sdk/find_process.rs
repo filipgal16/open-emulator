@@ -24,12 +24,33 @@ pub fn is_emulator_image(name: &str) -> bool {
     name == "emulator.exe" || name.starts_with("qemu-system-")
 }
 
-/// Picks the pid whose command line names this AVD. Pure, so the matching can be tested.
-pub fn match_qemu_pid(processes: &[(u32, String)], avd_name: &str) -> Option<u32> {
+/// True when `pid` is a running emulator, the launcher or its QEMU, rather than a process that
+/// has since been given a dead emulator's pid.
+pub fn is_emulator_process(pid: u32) -> bool {
+    #[cfg(windows)]
+    {
+        oe_win::process::running_image_name(pid).is_some_and(|name| is_emulator_image(&name))
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = pid;
+        false
+    }
+}
+
+/// The pids whose command line names this AVD. Pure, so the matching can be tested. More than one
+/// when the same AVD name runs from two data folders: [`super::running::own_pid`] tells them apart.
+pub fn match_qemu_pids(processes: &[(u32, String)], avd_name: &str) -> Vec<u32> {
     processes
         .iter()
-        .find(|(pid, command_line)| *pid > 0 && names_avd(command_line, avd_name))
+        .filter(|(pid, command_line)| *pid > 0 && names_avd(command_line, avd_name))
         .map(|(pid, _)| *pid)
+        .collect()
+}
+
+#[cfg(test)]
+fn match_qemu_pid(processes: &[(u32, String)], avd_name: &str) -> Option<u32> {
+    match_qemu_pids(processes, avd_name).into_iter().next()
 }
 
 /// `(?:^|\s)-avd\s+"?NAME"?(?:\s|$)`: the AVD as a whole argument, so a name that is a prefix of
@@ -52,24 +73,24 @@ fn names_avd(command_line: &str, avd_name: &str) -> bool {
     })
 }
 
-/// The running QEMU for this AVD, if there is one. Never the reason a status poll fails: every
-/// error, and a query that hangs, reads as "not found".
-pub async fn find_qemu_pid(avd_name: &str) -> Option<u32> {
+/// The running QEMUs for an AVD by this name. Never the reason a status poll fails: every error,
+/// and a query that hangs, reads as "none".
+pub async fn find_qemu_pids(avd_name: &str) -> Vec<u32> {
     let avd = avd_name.to_owned();
-    let query = tokio::task::spawn_blocking(move || find_qemu_pid_blocking(&avd));
-    tokio::time::timeout(Duration::from_secs(15), query).await.ok()?.ok()?
+    let query = tokio::task::spawn_blocking(move || find_qemu_pids_blocking(&avd));
+    tokio::time::timeout(Duration::from_secs(15), query).await.ok().and_then(Result::ok).unwrap_or_default()
 }
 
-/// [`find_qemu_pid`] for a caller already on a worker thread.
-pub fn find_qemu_pid_blocking(avd_name: &str) -> Option<u32> {
+/// [`find_qemu_pids`] for a caller already on a worker thread.
+pub fn find_qemu_pids_blocking(avd_name: &str) -> Vec<u32> {
     #[cfg(windows)]
     {
-        match_qemu_pid(&oe_win::wmi_probe::processes_named(QEMU_IMAGE), avd_name)
+        match_qemu_pids(&oe_win::wmi_probe::processes_named(QEMU_IMAGE), avd_name)
     }
     #[cfg(not(windows))]
     {
         let _ = avd_name;
-        None
+        Vec::new()
     }
 }
 

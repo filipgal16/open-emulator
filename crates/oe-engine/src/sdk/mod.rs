@@ -9,4 +9,5 @@ pub mod find_process;
 pub mod licenses;
 pub mod provision;
 pub mod repository;
+pub mod running;
 pub mod sdk_engine;

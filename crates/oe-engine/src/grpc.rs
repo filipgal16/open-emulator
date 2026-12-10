@@ -197,37 +197,14 @@ pub fn console_token() -> Option<String> {
     (!token.is_empty()).then(|| token.to_owned())
 }
 
-/// Where a running emulator says it can be reached: the discovery file every instance writes, in
-/// `%LOCALAPPDATA%\Temp\avd\running\pid_<pid>.ini`, with `grpc.port` and `grpc.token` among its
-/// keys. The authoritative source: the console token file can be replaced under a running emulator.
-/// `avd_name` matches as a prefix, so `OpenEmulator_` finds whichever of the app's AVDs is running.
-pub fn discover(avd_name: &str, emulator_home: Option<&std::path::Path>) -> Option<(u16, Option<String>)> {
-    let local = std::env::var_os("LOCALAPPDATA").map(std::path::PathBuf::from).or_else(|| Some(std::env::temp_dir().parent()?.to_path_buf()))?;
-    // With ANDROID_EMULATOR_HOME set, the emulator writes it under that folder instead.
-    let mut dirs = vec![local.join("Temp").join("avd").join("running"), std::env::temp_dir().join("avd").join("running")];
-    if let Some(home) = emulator_home {
-        dirs.insert(0, home.join("avd").join("running"));
-        dirs.insert(1, home.join("running"));
-    }
-    for dir in dirs {
-        let Ok(entries) = std::fs::read_dir(&dir) else { continue };
-        for entry in entries.flatten() {
-            let Ok(text) = std::fs::read_to_string(entry.path()) else { continue };
-            if let Some(found) = parse_discovery(&text, avd_name) {
-                return Some(found);
-            }
-        }
-    }
-    None
-}
-
-fn parse_discovery(text: &str, avd_name: &str) -> Option<(u16, Option<String>)> {
-    let value = |key: &str| text.lines().find_map(|line| line.trim().strip_prefix(key)?.strip_prefix('=').map(str::trim));
-    if !value("avd.name")?.starts_with(avd_name) {
-        return None;
-    }
-    let port = value("grpc.port")?.parse().ok()?;
-    Some((port, value("grpc.token").filter(|token| !token.is_empty()).map(str::to_owned)))
+/// Where the emulator running the AVD in `avd_dir` serves its screen and input: the gRPC port and
+/// token from the discovery file it writes (see [`crate::sdk::running`]). The authoritative
+/// source: the console token file can be replaced under a running emulator. Found by the AVD's
+/// folder, never by a name prefix: every emulator on the machine writes such a file, and the screen
+/// and every tap would otherwise go to whichever was found first, a stale file's included.
+pub fn discover(avd_dir: &std::path::Path, emulator_home: Option<&std::path::Path>) -> Option<(u16, Option<String>)> {
+    let emulator = crate::sdk::running::find(avd_dir, emulator_home)?;
+    Some((emulator.grpc_port?, emulator.grpc_token))
 }
 
 /// A local TCP port nothing is listening on right now, for the emulator's gRPC service.
@@ -524,14 +501,6 @@ mod tests {
         let frame = parse_image(&message).expect("a frame");
         assert_eq!((frame.width, frame.height, frame.seq), (2, 1, 42));
         assert_eq!(&frame.rgba[..], &[1, 2, 3, 255, 4, 5, 6, 255]);
-    }
-
-    #[test]
-    fn the_discovery_file_names_the_port_and_token_for_its_own_avd_only() {
-        let text = "port.serial=5554\nport.adb=5555\navd.name=OpenEmulator_API30_openemu\ngrpc.port=8554\ngrpc.token=abc123\n";
-        assert_eq!(parse_discovery(text, "OpenEmulator_API30_openemu"), Some((8554, Some("abc123".into()))));
-        assert_eq!(parse_discovery(text, "Pixel_7"), None, "another emulator's file");
-        assert_eq!(parse_discovery("avd.name=A\ngrpc.port=9000\n", "A"), Some((9000, None)), "no token: none sent");
     }
 
     #[test]

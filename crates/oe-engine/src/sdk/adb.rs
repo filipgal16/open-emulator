@@ -176,17 +176,12 @@ impl Adb {
         Ok(output.stdout)
     }
 
-    /// Waits for a serial to reach the `device` state. `None` on timeout, never an error.
-    pub async fn wait_for_device(&self, timeout: Duration, poll: Duration) -> Option<String> {
-        let deadline = Instant::now() + timeout;
-        self.start_server(no_log()).await;
-        while Instant::now() < deadline {
-            if let Some(serial) = self.devices().await.ok().and_then(|serials| serials.into_iter().next()) {
-                return Some(serial);
-            }
-            tokio::time::sleep(poll).await;
-        }
-        None
+    /// True when adb lists `serial` in the `device` state, ready for commands.
+    ///
+    /// There is deliberately no "first device listed": other emulators may be running, and a guest
+    /// is found by its own serial (see [`super::running`]), never by being listed first.
+    pub async fn is_device(&self, serial: &str) -> bool {
+        self.devices().await.is_ok_and(|serials| serials.iter().any(|listed| listed == serial))
     }
 
     /// Waits for `sys.boot_completed=1` *and* a package manager that answers.
