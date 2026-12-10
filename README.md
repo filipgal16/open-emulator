@@ -100,10 +100,11 @@ The title bar holds:
 Android appears inside the app's own window, and that is the only window there is. The emulator
 runs with no window of its own. It renders Android on the graphics card, then hands each new frame
 to the app over its local gRPC service, inside your PC. The app draws the frames itself: at full
-resolution, without compression, and up to 60 frames a second. The display keeps its own aspect
-ratio and is centred in the pane, the way a phone sits on a desk, and it grows and shrinks with the
-window. If an older version left a display size set inside the device, which would shrink Android to
-a strip in the middle of its screen, the app clears it the first time the device shows.
+resolution, without compression, and up to 60 frames a second. Android takes the shape of the window:
+a wide window gets a landscape Android that fills it, a tall one a portrait Android, and when you
+resize the window Android lays itself out again once you stop dragging. Apps stay the size they are
+on the phone. While the key mapping or macro panel is open, Android keeps its shape, so a game's
+buttons stay where you are putting keys.
 
 Mouse and keyboard go back over the same gRPC service, so a tap reaches Android in about a fifth of
 a millisecond. Press, drag and let go as on a touch screen. The mouse wheel scrolls, and typing goes

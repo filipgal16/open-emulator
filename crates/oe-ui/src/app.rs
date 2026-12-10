@@ -394,11 +394,29 @@ impl App {
         self.ready && self.workspace == Workspace::Device && !self.show_account
     }
 
-    /// The device pane changed: the app draws Android there itself, so all that follows is
-    /// whether the screen stream should run.
+    /// The device pane changed: the app draws Android there itself, so what follows is whether the
+    /// screen stream should run, and Android's display taking the pane's shape.
     fn report_viewport(&mut self) -> Task<Message> {
         self.embedded = false;
+        self.follow_pane();
         self.sync_mirror()
+    }
+
+    /// Android's display takes the pane's shape, in device pixels; with the emulator's own window
+    /// it has its whole panel. Not while the key or macro panel is open beside the pane: that
+    /// narrows the pane only while it is open, and a game laid out again under it would move its
+    /// buttons away from the keys being put on them.
+    fn follow_pane(&self) {
+        if self.own_window() {
+            self.core.follow_pane(None);
+            return;
+        }
+        if self.mapping.panel.is_some() {
+            return;
+        }
+        if let Some(pane) = self.pane.filter(|pane| pane.width >= 1.0 && pane.height >= 1.0) {
+            self.core.follow_pane(Some(((pane.width * self.scale).round() as u32, (pane.height * self.scale).round() as u32)));
+        }
     }
 
     /// Whether the user asked for the emulator's own window instead of Android inside the pane.
@@ -1251,8 +1269,15 @@ impl App {
 }
 
 /// The largest rectangle of the image's shape inside the pane, centred: where the mirror draws.
+///
+/// Android's display is the pane's shape, but in whole even pixels, so it is a hair off: fitted,
+/// it would leave a line of the pane's black along one edge. When the line would be that thin it
+/// covers the pane instead, losing as little of Android off the other edge, where nobody can see
+/// it. Anything thicker is a different shape, and is fitted.
 pub fn fitted(pane_width: f32, pane_height: f32, width: f32, height: f32) -> Rectangle {
-    let scale = (pane_width / width).min(pane_height / height);
+    const SLIVER: f32 = 2.0;
+    let (fit, cover) = ((pane_width / width).min(pane_height / height), (pane_width / width).max(pane_height / height));
+    let scale = if pane_width - width * fit <= SLIVER && pane_height - height * fit <= SLIVER { cover } else { fit };
     let (w, h) = (width * scale, height * scale);
     Rectangle { x: (pane_width - w) / 2.0, y: (pane_height - h) / 2.0, width: w, height: h }
 }
