@@ -9,8 +9,9 @@ image, without the phone apps an emulator has no use for. See [Our own Android](
 
 No terminal. Double-click, choose which Android you want, wait once, use Android.
 
-> **Status: 0.4.0 is the current release.** New in it: [key mapping](#key-mapping) to play games
-> from the keyboard, [macros](#macros), and an Android screen that no longer flashes black. Get it
+> **Status: 0.5.0 is the current release.** New in it: the first launch [asks which Android you
+> want](#first-run), Android [takes the shape of the window](#device) and is never stretched, every
+> start after the first takes seconds, and the app leaves any other emulator on the PC alone. Get it
 > from the [latest release](https://github.com/filipgal16/open-emulator/releases/latest).
 >
 > Since 0.3.0 the app is a Rust rewrite, which replaced the Electron app (0.2.0 and older). CI runs
@@ -104,15 +105,16 @@ The title bar holds:
 
 ### Device
 
-Android appears inside the app's own window, and that is the only window there is. The emulator
-runs with no window of its own. It renders Android on the graphics card, then hands each new frame
-to the app over its local gRPC service, inside your PC. The app draws the frames itself: at full
-resolution, without compression, and up to 60 frames a second. Android takes the shape of the window:
-a wide window gets a landscape Android that fills it, a tall one a portrait Android, and when you
-resize the window Android lays itself out again once you stop dragging. The picture is never
-stretched: while you drag, and while Android redraws for the new shape, the last picture stays at its
-own shape, then the new one fades in. Apps stay the size they are on the phone. While the key mapping or macro panel is open, Android keeps its shape, so a game's
-buttons stay where you are putting keys.
+Android appears inside the app's own window, and that is the only window there is. The emulator runs
+with no window of its own. It renders Android on the graphics card, then hands each new frame to the
+app over its local gRPC service, inside your PC. The app draws the frames itself: at full
+resolution, without compression, and up to 60 frames a second. Android takes the shape of the
+window: a wide window gets a landscape Android that fills it, a tall one a portrait Android, and
+when you resize the window Android lays itself out again once you stop dragging. The picture is
+never stretched: while you drag, and while Android redraws for the new shape, the last picture stays
+at its own shape, then the new one fades in. Apps stay the size they are on the phone. While the key
+mapping or macro panel is open, Android keeps its shape, so a game's buttons stay where you are
+putting keys.
 
 Mouse and keyboard go back over the same gRPC service, so a tap reaches Android in about a fifth of
 a millisecond. Press, drag and let go as on a touch screen. The mouse wheel scrolls, and typing goes
@@ -338,7 +340,7 @@ Environment variables the app and `cargo xtask` read:
 |---|---|
 | `OPEN_EMULATOR_USER_DATA` | Use this folder instead of `%APPDATA%\open-emulator` |
 | `OPEN_EMULATOR_SETUP` | `check`: setup only checks what is there. `skip`: go straight to the app, without the multi-gigabyte download |
-| `OPEN_EMULATOR_VIEW` | Open on a screen: `apps`, `store`, `settings`, `account`, `setup`, `android` (the first-launch choice of Android) or `menu` |
+| `OPEN_EMULATOR_VIEW` | Open on a screen: `apps`, `store`, `settings`, `account`, `setup`, `android` (the first-launch choice of Android), `switch` (the question before another version is downloaded) or `menu` |
 | `OPEN_EMULATOR_THEME` | `light` or `dark` overrides Settings → Appearance, without changing the setting |
 | `OPEN_EMULATOR_ANDROID_ROOT` | Where `android/` (profiles, devices, AVD config) is, when running from a checkout |
 | `OPEN_EMULATOR_DOWNLOAD_ROOT` | For `cargo xtask rom-build`, `rom-check` and `bench`: the folder that holds the downloads, if not the app's own |

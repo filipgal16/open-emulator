@@ -3115,7 +3115,7 @@ dependencies = [
 
 [[package]]
 name = "oe-core"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "aes-gcm",
  "oe-engine",
@@ -3131,7 +3131,7 @@ dependencies = [
 
 [[package]]
 name = "oe-engine"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "bytes",
  "h2",
@@ -3149,7 +3149,7 @@ dependencies = [
 
 [[package]]
 name = "oe-formats"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "crc32fast",
  "flate2",
@@ -3164,7 +3164,7 @@ dependencies = [
 
 [[package]]
 name = "oe-store"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "futures-util",
  "oe-engine",
@@ -3179,7 +3179,7 @@ dependencies = [
 
 [[package]]
 name = "oe-ui"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "iced",
  "oe-core",
@@ -3195,7 +3195,7 @@ dependencies = [
 
 [[package]]
 name = "oe-vmm"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "kvm-bindings",
  "kvm-ioctls",
@@ -3203,7 +3203,7 @@ dependencies = [
 
 [[package]]
 name = "oe-win"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "serde",
  "windows-sys 0.61.2",
@@ -5761,7 +5761,7 @@ checksum = "ec7a2a501ed189703dba8b08142f057e887dfc4b2cc4db2d343ac6376ba3e0b9"
 
 [[package]]
 name = "xtask"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "crc32fast",
  "flate2",
