@@ -1155,6 +1155,9 @@ impl Core {
     async fn settings_state_with(&self, last_message: Option<String>) -> SettingsState {
         let current = self.settings.get();
         let acceleration = detect_acceleration().await;
+        // The engine's own figures below go by the same answer, which the check made at launch may
+        // not have given yet: the first screen then said two cores on any PC.
+        self.accelerated.send_replace(Some(acceleration.available));
         let host_cpus = std::thread::available_parallelism().map_or(1, |n| n.get() as u32);
         let host_ram_mb = total_ram_mb();
         let facts = HostFacts { cpus: host_cpus, total_ram_mb: host_ram_mb, accelerated: acceleration.available, has_window: true };
