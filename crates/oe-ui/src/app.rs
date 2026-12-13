@@ -83,6 +83,8 @@ pub enum Message {
     PickAndroid(ProfileId),
     /// The picked version is the one to download: save it, then run setup.
     ConfirmAndroid,
+    /// Leave setup for the version in use before another was asked for.
+    SetupBack,
     AndroidChosen(DeviceState),
     SetupDone(Vec<SetupStepStatus>),
     SetupRetry,
@@ -193,6 +195,10 @@ pub struct SetupUi {
     /// The first-launch question, which Android to download, is on screen with this version
     /// picked. Setup waits for the answer.
     pub picking: Option<ProfileId>,
+    /// The version in use when another was asked for that has to be downloaded first. The question
+    /// above is asked again then, and this is what "Back to the app" goes back to. `None` on a
+    /// first launch, which has nothing to go back to.
+    pub back_to: Option<ProfileId>,
 }
 
 #[derive(Default)]
@@ -346,6 +352,13 @@ impl App {
                 app.ready = false;
                 app.setup.running = false;
                 app.setup.picking = Some(ProfileId::Openemu);
+                Task::none()
+            }
+            "switch" => {
+                app.ready = false;
+                app.setup.running = false;
+                app.setup.picking = Some(ProfileId::Play);
+                app.setup.back_to = Some(app.device.profile);
                 Task::none()
             }
             "menu" => {
@@ -640,9 +653,25 @@ impl App {
                 let Some(profile) = self.setup.picking.take() else {
                     return Task::none();
                 };
+                // From the top: an earlier run's results are about another version.
+                self.setup.steps = self.core.setup_steps();
+                self.setup.progress = None;
                 self.setup.running = true;
                 self.setup.finished = false;
                 perform(&self.core, move |core| async move { core.device_set_profile(profile).await }, Message::AndroidChosen)
+            }
+            Message::SetupBack => {
+                let Some(previous) = self.setup.back_to.take() else {
+                    return Task::none();
+                };
+                self.setup.picking = None;
+                self.ready = true;
+                let shown = self.report_viewport();
+                if previous == self.device.profile {
+                    return shown;
+                }
+                // The switch was made and the download failed: the version before it is still here.
+                Task::batch([shown, perform(&self.core, move |core| async move { core.device_set_profile(previous).await }, Message::Device)])
             }
             Message::AndroidChosen(device) => {
                 let shown = self.set_device(device);
@@ -660,6 +689,7 @@ impl App {
                 // and the checks it runs beside it: setup has not started, so nothing to hand over.
                 if self.setup_passed() && self.setup.picking.is_none() {
                     self.ready = true;
+                    self.setup.back_to = None;
                 }
                 self.report_viewport()
             }
@@ -694,6 +724,16 @@ impl App {
             }
             Message::SetProfile(profile) => {
                 self.profile_menu = false;
+                // A version that is not on this PC is a download of a gigabyte or more, so it is
+                // asked about first, on the screen the first launch asks on. While Android runs the
+                // switch is refused anyway, and the device screen says why.
+                let stopped = !self.device.busy && self.device.phase != EmuPhase::Running;
+                if stopped && self.core.download_needed(profile) {
+                    self.setup.picking = Some(profile);
+                    self.setup.back_to = Some(self.device.profile);
+                    self.ready = false;
+                    return self.report_viewport();
+                }
                 perform(&self.core, move |core| async move { core.device_set_profile(profile).await }, Message::Device)
             }
             Message::DeviceStart => perform(&self.core, |core| async move { core.device_start().await }, Message::Device),

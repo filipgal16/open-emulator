@@ -80,6 +80,9 @@ pub fn view(app: &App) -> Element<'_, Message> {
     if setup.finished && !failed {
         buttons = buttons.push(go(t, "Continue", Some(Message::SetupContinue)));
     }
+    if failed && setup.back_to.is_some() {
+        buttons = buttons.push(back(app));
+    }
     buttons = buttons.push(action(t, if setup.show_details { "Hide details" } else { "Details" }, Kind::Ghost, Some(Message::SetupDetails)));
     card = card.push(buttons);
 
@@ -93,8 +96,14 @@ pub fn view(app: &App) -> Element<'_, Message> {
     hero(app, card)
 }
 
+/// Returns to the version in use before another was asked for.
+fn back(app: &App) -> Element<'_, Message> {
+    action(app.tokens, "Back to the app", Kind::Secondary, (!app.setup.running).then_some(Message::SetupBack))
+}
+
 /// The first launch's question: which Android setup should download. Every version the Android
-/// menu offers, with what it is and what it costs, and the default picked to begin with.
+/// menu offers, with what it is and what it costs, and the default picked to begin with. Asked
+/// again, with a way back, for a version chosen from that menu that is not on this PC yet.
 fn choose_android(app: &App, picked: ProfileId) -> Column<'_, Message> {
     let t = app.tokens;
     let mut options = Column::new().spacing(4);
@@ -120,16 +129,25 @@ fn choose_android(app: &App, picked: ProfileId) -> Column<'_, Message> {
         );
     }
 
+    let switching = app.setup.back_to.is_some();
+    let mut buttons = row![go(t, "Download and set up", Some(Message::ConfirmAndroid))].spacing(8).align_y(Alignment::Center);
+    if switching {
+        buttons = buttons.push(back(app));
+    }
     column![
         row![icon(Icon::Brand, 20.0, t.text), text("open-emulator").size(theme::TEXT_LG).font(theme::SEMIBOLD).color(t.text)]
             .spacing(8)
             .align_y(Alignment::Center),
-        text("Choose your Android").size(theme::DISPLAY).font(theme::HEADLINE).color(t.text),
-        text("Setup downloads it once and keeps it on this PC. You can switch to another version later from the Android menu.")
-            .size(theme::TEXT_LG)
-            .color(t.muted),
+        text(if switching { "Download this Android?" } else { "Choose your Android" }).size(theme::DISPLAY).font(theme::HEADLINE).color(t.text),
+        text(if switching {
+            "It is not on this PC yet. Setup downloads it once, and the device you use now keeps its apps and data."
+        } else {
+            "Setup downloads it once and keeps it on this PC. You can switch to another version later from the Android menu."
+        })
+        .size(theme::TEXT_LG)
+        .color(t.muted),
         container(options).padding(6).width(Length::Fill).style(theme::panel(t)),
-        row![go(t, "Download and set up", Some(Message::ConfirmAndroid))].align_y(Alignment::Center),
+        buttons,
     ]
     .spacing(14)
     .max_width(520)
