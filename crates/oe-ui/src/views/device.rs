@@ -141,7 +141,8 @@ fn facts<'a>(t: Tokens, app: &'a App) -> Element<'a, Message> {
     for item in items {
         line = line.push(text(item).size(theme::TEXT_SM).font(theme::SEMIBOLD).color(t.faint));
     }
-    line.into()
+    // A long version name leaves no room for the memory, which moves down whole.
+    line.wrap().vertical_spacing(6).into()
 }
 
 /// Graphite's hero: a text stack holding about half the width, and the neon mark floating in the
