@@ -247,12 +247,9 @@ fn provisioned_step(context: Arc<NativeSetupContext>) -> Step {
         }),
         fix: Some(Arc::new(move |on_log| {
             let context = context.clone();
+            // Run only when asked for, so also on a PC that cannot accelerate Android: in software
+            // it is many times slower, but it starts. In the background that is never done.
             Box::pin(async move {
-                // Skipped rather than failed: the download succeeded, and a red step for something
-                // waiting on a restart misrepresents what happened.
-                if !detect_acceleration().await.available {
-                    return Ok(());
-                }
                 let result = context.client.provision(on_log).await;
                 if !result.success() {
                     let reason = result.stderr.join(" ");
@@ -298,7 +295,10 @@ mod tests {
     }
 
     fn steps(dir: &Path, profile: GuestProfile, status: &[&str]) -> Vec<Step> {
-        let engine = Arc::new(FakeEngine::new().with_status(status));
+        steps_with(dir, profile, Arc::new(FakeEngine::new().with_status(status)))
+    }
+
+    fn steps_with(dir: &Path, profile: GuestProfile, engine: Arc<FakeEngine>) -> Vec<Step> {
         build_native_steps(NativeSetupContext {
             layout: SdkLayout::new(dir),
             client: OpenEmuClient::new(engine),
@@ -393,5 +393,15 @@ mod tests {
         assert!(!(step(&unprovisioned, "provisioned").check)().await.unwrap().pass);
         let ready = steps(dir.path(), fast(), &["avd=x", "provisioned_at=2026-08-24T00:00:00Z"]);
         assert!((step(&ready, "provisioned").check)().await.unwrap().pass);
+    }
+
+    /// On a PC without acceleration "Prepare device" once did nothing at all, and did not say so.
+    #[tokio::test]
+    async fn asking_for_the_device_to_be_prepared_starts_it_whatever_this_pc_can_do() {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = Arc::new(FakeEngine::new());
+        let all = steps_with(dir.path(), fast(), engine.clone());
+        step(&all, "provisioned").fix.as_ref().unwrap()(oe_engine::no_log()).await.unwrap();
+        assert_eq!(*engine.provisions.lock().unwrap(), 1);
     }
 }
