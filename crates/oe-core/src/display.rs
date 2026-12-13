@@ -220,9 +220,11 @@ struct State {
     guest: u64,
     /// Work is under way for `guest`.
     running: bool,
-    /// The pane in device pixels, or `None` for the whole panel. Outlives the guest: the pane is
-    /// still where it was when the next one starts.
-    viewport: Option<Size>,
+    /// The pane in device pixels, or `Some(None)` for the whole panel. `None` in an app that has only
+    /// just opened and does not know its pane yet: an Android already running is left as it is until
+    /// then, as every change lays its apps out again and can cost its home screen icons. Outlives
+    /// the guest: the pane is still where it was when the next one starts.
+    viewport: Option<Option<Size>>,
     /// Bumped whenever `viewport` changes, so work under way sees that it is out of date.
     wanted: u64,
     /// `wanted` as last carried out for `guest`.
@@ -313,8 +315,8 @@ impl GuestDisplay {
         }
         {
             let mut state = self.state();
-            if state.viewport != viewport {
-                state.viewport = viewport;
+            if state.viewport != Some(viewport) {
+                state.viewport = Some(viewport);
                 state.wanted += 1;
             }
         }
@@ -412,7 +414,8 @@ impl GuestDisplay {
             // Size and density in one command, so a guest never keeps one without the other: a
             // failure leaves both to the next call.
             let due = match viewport {
-                Some(viewport) => {
+                None => None,
+                Some(Some(viewport)) => {
                     let next = resolve_display(viewport, panel, density);
                     worth_applying(shown, next).then(|| {
                         let (Geometry { width, height, density }, Size { width: across, height: down }) = (next, viewport);
@@ -420,7 +423,7 @@ impl GuestDisplay {
                         (command, Size { width, height }, format!("Android at {width}x{height}, {density} dpi, for a {across}x{down} pane"))
                     })
                 }
-                None => (shown != panel).then(|| {
+                Some(None) => (shown != panel).then(|| {
                     let said = format!("Android back at its whole {}x{} panel", panel.width, panel.height);
                     ("wm size reset && wm density reset".to_owned(), panel, said)
                 }),
@@ -812,6 +815,17 @@ mod tests {
         display.follow(Some(size(1300, 834))).unwrap().await.unwrap();
         assert_eq!(shells(&engine), [ASK], "already the pane's shape");
         assert_eq!(display.band().map(|band| band.y), Some(230));
+    }
+
+    /// It once got its whole panel back first, and the pane's shape a moment later.
+    #[tokio::test(start_paused = true)]
+    async fn an_app_that_has_just_opened_leaves_a_running_android_as_it_is() {
+        let (engine, _) = guest(Some("1280x820"));
+        let display = display(&engine);
+        display.ensure().expect("it asks where Android is").await.unwrap();
+        assert_eq!(display.band().map(|band| band.height), Some(820));
+        display.follow(Some(size(1300, 834))).unwrap().await.unwrap();
+        assert_eq!(shells(&engine), [ASK], "the pane has the shape Android was left in: nothing to change");
     }
 
     #[tokio::test(start_paused = true)]
