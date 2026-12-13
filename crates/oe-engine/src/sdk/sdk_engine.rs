@@ -2,9 +2,8 @@
 //!
 //! This is the port of `android/bin/open-emu` and `android/lib/common.sh`, by way of the Electron
 //! app's `sdk-engine.ts`. What it inherits is the set of behaviours that were arrived at by
-//! failing: the warm path that does not reboot a running guest, the cold-boot fallback that keeps
-//! the snapshot rather than deleting it, per-AVD state, and the refusal to let the emulator write a
-//! snapshot while quitting.
+//! failing: the warm path that does not reboot a running guest, the one cold boot that follows a
+//! restore that hung, per-AVD state, and a stop that waits while the emulator saves its snapshot.
 
 use std::collections::HashMap;
 use std::future::Future;
@@ -19,6 +18,7 @@ use oe_formats::recipe::RomRecipe;
 use oe_formats::time::now_iso8601;
 use tokio::process::Child;
 
+use crate::engine::BoxFuture;
 use crate::env_file::{load_device, load_profile, DeviceIdentity, GuestProfile};
 use crate::host::{tune_for_host, GuestTuning, HostFacts, TuningOverrides};
 use crate::layout::{avd_dir, avd_state, snapshot_dir, system_image_path, SdkLayout};
@@ -44,6 +44,8 @@ const SNAPSHOT: &str = QUICK_BOOT_SNAPSHOT;
 
 /// How long a guest asked to quit is given before it is ended.
 const EXIT_GRACE: Duration = Duration::from_secs(30);
+/// The same for one that hung while it was being restored, and so has nothing to lose.
+const HUNG_EXIT_GRACE: Duration = Duration::from_secs(8);
 
 /// How long "no QEMU is running" is believed. With no emulator running at all, a status poll every
 /// few seconds would otherwise query the process list every few seconds.
@@ -53,7 +55,16 @@ const DEVICE_POLL: Duration = Duration::from_millis(1000);
 /// How long a guest found running is given to answer adb before it is adopted: one restored from
 /// its snapshot a moment ago may not be listed yet.
 const ADOPT_WAIT: Duration = Duration::from_secs(60);
+/// How long a restore is given to show its device in adb. One that works takes about four seconds.
+/// One that hangs, as a few do although the emulator says the snapshot loaded, never shows it.
+const RESTORE_WAIT: Duration = Duration::from_secs(60);
+/// The same for a boot from scratch. Generous, because a first boot from a slow disk is slow: from
+/// a USB stick it took eight minutes to boot fully, and giving up at five left a guest that was
+/// about to finish.
+const COLD_WAIT: Duration = Duration::from_secs(600);
 const BOOT_POLL: Duration = Duration::from_millis(500);
+/// Past this, a start meant to restore the snapshot was a boot from scratch, whatever it says.
+const RESTORE_EXPECTED: Duration = Duration::from_secs(20);
 
 /// A setting read at the moment it is needed, so changing it in Settings does not need a restart.
 pub type Live<T> = Arc<dyn Fn() -> T + Send + Sync>;
@@ -78,6 +89,11 @@ pub struct SdkEngineOptions {
     pub density: Option<Live<Option<u32>>>,
     /// Whether a hypervisor the emulator can use is available. Decides accel and renderer.
     pub accelerated: Live<bool>,
+    /// Resolves once `accelerated` can be believed. A start waits for it: until the machine has
+    /// been asked, `accelerated` can only say no, and a start that believed it ran Android without
+    /// acceleration and threw its snapshot away as belonging to other hardware. `None` means it
+    /// can always be believed.
+    pub acceleration_known: Option<Live<BoxFuture<'static, ()>>>,
     /// False forces `-no-window`; true lets the emulator paint a window we can embed.
     pub windowed: bool,
     /// True shows the emulator's own window, toolbar and all. False, the default, runs it with no
@@ -116,8 +132,17 @@ struct State {
 /// What one attempt at a start came to.
 enum Attempt {
     Done(CommandResult),
-    /// The snapshot was refused: boot again, cold, keeping the snapshot.
+    /// The restore came to nothing and its snapshot is gone: boot again, from scratch.
     RetryCold,
+}
+
+/// What the emulator has said that a start acts on, or explains itself with.
+#[derive(Default)]
+struct Said {
+    /// It would not load the snapshot.
+    refused_snapshot: bool,
+    /// The last thing it logged as an error.
+    error: Option<String>,
 }
 
 impl SdkEngine {
@@ -340,7 +365,9 @@ impl SdkEngine {
     fn recorded_pid(&self, avd_name: &str) -> Option<u32> {
         let file = self.pid_file(avd_name);
         let pid: u32 = std::fs::read_to_string(&file).ok()?.trim().parse().ok()?;
-        if pid > 0 && is_emulator_process(pid) {
+        // Being an emulator is not enough: the pid can have passed to somebody else's, which a stop
+        // would then end. One whose discovery file places it in another folder is not this AVD's.
+        if pid > 0 && is_emulator_process(pid) && self.own_qemu(avd_name, &[pid]).is_some() {
             return Some(pid);
         }
         // The process has exited, or the pid now belongs to something else. Clear the stale file
@@ -519,12 +546,17 @@ impl SdkEngine {
     /// re-provision that fails is retried by the next launch's background provisioning instead of
     /// the guest cold-booting forever under a marker that says it is ready.
     fn forget_snapshot(&self, avd_name: &str) -> Result<()> {
-        let snapshots = avd_dir(self.layout(), avd_name).join("snapshots");
-        match std::fs::remove_dir_all(&snapshots) {
-            Err(error) if error.kind() != std::io::ErrorKind::NotFound => return Err(error.into()),
-            _ => {}
-        }
+        self.drop_snapshot(avd_name)?;
         remove_file_if_present(&self.state_dir(avd_name)?.join("provisioned_at"))
+    }
+
+    /// Deletes the snapshot and nothing else. The guest keeps its setup, which lives in its
+    /// userdata, and saves another snapshot the next time it closes.
+    fn drop_snapshot(&self, avd_name: &str) -> Result<()> {
+        match std::fs::remove_dir_all(avd_dir(self.layout(), avd_name).join("snapshots")) {
+            Err(error) if error.kind() != std::io::ErrorKind::NotFound => Err(error.into()),
+            _ => Ok(()),
+        }
     }
 
     fn current_rom_id(&self, recipe: &RomRecipe) -> Option<String> {
@@ -583,12 +615,13 @@ impl SdkEngine {
     /// Starts the guest, or adopts the one already running. `cold` boots from scratch instead of
     /// restoring the snapshot.
     pub async fn start(&self, on_log: LogHandler, cold: bool) -> CommandResult {
+        if let Some(known) = &self.shared.options.acceleration_known {
+            known().await;
+        }
         let mut cold = cold;
         loop {
             match self.start_once(on_log.clone(), cold).await {
                 Ok(Attempt::Done(result)) => return result,
-                // A failed restore is recoverable, so it retries cold, but it must NOT delete the
-                // snapshot. Deleting it turns one bad restore into a mandatory re-provision.
                 Ok(Attempt::RetryCold) if !cold => cold = true,
                 Ok(Attempt::RetryCold) => return failed("the emulator refused to boot"),
                 Err(error) => return failed(error.0),
@@ -648,13 +681,16 @@ impl SdkEngine {
 
         self.sync_avd_config(&profile, &tuning)?;
 
-        let use_snapshot = !cold && self.has_snapshot(&avd_name) && tuning.accel;
+        let has_snapshot = self.has_snapshot(&avd_name);
+        let use_snapshot = !cold && has_snapshot && tuning.accel;
         let device = self.device()?;
         let args = emulator_args(&EmulatorArgsInput {
             avd_name: &avd_name,
             tuning: &tuning,
             device: &device,
             use_snapshot: use_snapshot.then_some(SNAPSHOT),
+            // Provisioning is here to replace the snapshot.
+            keep_snapshot: has_snapshot && !self.state().provisioning,
             headless: !self.shared.options.windowed,
             writable_system: false,
             native_display: (!self.shared.options.own_window.as_ref().is_some_and(|own| own()))
@@ -673,15 +709,27 @@ impl SdkEngine {
         // 5037, it logs "Unable to connect to adb daemon" and the serial stays `offline` forever.
         self.adb().start_server(on_log.clone()).await;
 
-        let refusals = Arc::new(Mutex::new(Vec::<String>::new()));
-        let seen = refusals.clone();
-        let forward = on_log.clone();
+        let said = Arc::new(Mutex::new(Said::default()));
+        let (heard, forward, engine) = (said.clone(), on_log.clone(), self.clone());
         let watch: LogHandler = Arc::new(move |stream, line| {
-            if is_snapshot_refusal(line) {
-                seen.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).push(line.to_owned());
+            let mut heard = heard.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            // Only said, not acted on. The emulator boots from scratch by itself and saves a new
+            // snapshot as it closes; ending it to do the same from here would be two boots, and
+            // would leave the snapshot it refused to be refused again by the next start.
+            if is_snapshot_refusal(line) && !std::mem::replace(&mut heard.refused_snapshot, true) {
+                engine.log("the emulator would not load the snapshot: it is booting from scratch, and saves a new one as it closes");
             }
+            if let Some(error) = emulator_error(line) {
+                heard.error = Some(error.to_owned());
+            }
+            drop(heard);
             forward(stream, line);
         });
+        // Why the emulator closed, in its own words where it gave any.
+        let closed = |before: &str| {
+            let why = said.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).error.clone();
+            done_failing(format!("the emulator closed before {before}{}", why.map(|why| format!(": {why}")).unwrap_or_default()))
+        };
         let layout = self.layout();
         let options = RunOptions::args(&args)
             .env("ANDROID_SDK_ROOT", &layout.sdk_root)
@@ -700,6 +748,7 @@ impl SdkEngine {
         if let Some(profile) = std::env::var_os("USERPROFILE") {
             let _ = std::fs::copy(PathBuf::from(profile).join(".android").join("adbkey.pub"), emulator_home.join("adbkey.pub"));
         }
+        let began = Instant::now();
         let launched = spawn_detached(&emulator, options)?;
         let pid = launched.pid;
         {
@@ -711,13 +760,40 @@ impl SdkEngine {
             self.record_pid(&avd_name, pid);
         }
 
-        // Generous, because a first boot from a slow disk is slow: from a USB stick it took eight
-        // minutes to boot fully, and giving up at five left a guest that was about to finish.
-        let timeout = Duration::from_secs(if use_snapshot { 120 } else { 600 });
         // Its own serial, named in the discovery file it writes as it starts: other emulators may
         // already be listed by adb, and one of them answering is no sign this one has started.
-        let Some(serial) = self.wait_for_own_serial(&avd_name, timeout).await else {
-            return done_failing("the emulator started but no adb device appeared");
+        let mut restoring = use_snapshot;
+        let serial = loop {
+            let wait = if restoring { RESTORE_WAIT } else { COLD_WAIT };
+            let (found, ended) = tokio::select! {
+                found = self.wait_for_own_serial(&avd_name, wait) => (found, false),
+                () = self.launch_ended(&avd_name) => (None, true),
+            };
+            let refused = said.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).refused_snapshot;
+            match found {
+                Some(serial) => break serial,
+                // It is booting from scratch instead, which takes as long as it takes.
+                None if restoring && refused && !ended => restoring = false,
+                // Whatever is wrong with this snapshot would be wrong at every later start too.
+                None if restoring => {
+                    let what = if ended { "closed the emulator".to_owned() } else { format!("hung: no device after {}s", wait.as_secs()) };
+                    self.log(&format!("restoring the snapshot {what}; dropping it and booting from scratch"));
+                    self.stop_within(on_log, HUNG_EXIT_GRACE).await;
+                    // Windows can hold on to the files of a process for a moment after ending it.
+                    let deadline = Instant::now() + Duration::from_secs(10);
+                    while let Err(error) = self.drop_snapshot(&avd_name) {
+                        if Instant::now() >= deadline {
+                            // Not worth failing the start over: the next one is from scratch either way.
+                            self.log(&format!("could not delete the snapshot: {error}"));
+                            break;
+                        }
+                        tokio::time::sleep(Duration::from_millis(250)).await;
+                    }
+                    return Ok(Attempt::RetryCold);
+                }
+                None if ended => return closed("Android started"),
+                None => return done_failing("the emulator started but no adb device appeared"),
+            }
         };
         self.state().serial = Some(serial.clone());
 
@@ -727,19 +803,26 @@ impl SdkEngine {
             self.record_pid(&avd_name, qemu);
         }
 
-        let refused = !refusals.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).is_empty();
-        if use_snapshot && refused {
-            self.log("snapshot restore failed: cold booting, snapshot kept for the next attempt");
-            self.stop(on_log).await;
-            return Ok(Attempt::RetryCold);
-        }
-
-        let boot_timeout = Duration::from_secs(if tuning.accel { 900 } else { 1800 });
-        if !self.adb().wait_for_boot(&serial, boot_timeout, BOOT_POLL).await {
+        let booted = tokio::select! {
+            booted = self.adb().wait_for_boot(&serial, boot_wait(tuning.accel), BOOT_POLL) => booted,
+            () = self.launch_ended(&avd_name) => return closed("Android finished booting"),
+        };
+        if !booted {
             return done_failing("Android did not finish booting");
         }
 
-        self.log(&format!("booted on {serial}"));
+        // Timed, because the quick start is the point of the snapshot, and the emulator does not
+        // always say when it has quietly done without.
+        let took = began.elapsed();
+        self.log(&format!(
+            "booted on {serial} after {}s ({})",
+            took.as_secs(),
+            match use_snapshot {
+                true if took > RESTORE_EXPECTED => "meant to restore the snapshot, but this slow it was probably a boot from scratch",
+                true => "from the snapshot",
+                false => "from scratch",
+            }
+        ));
         if reprovision {
             self.log(if rom_changed {
                 "provisioning again, against the new ROM"
@@ -760,6 +843,10 @@ impl SdkEngine {
 
     /// Stops the guest: asked first, ended only if it will not go.
     pub async fn stop(&self, on_log: LogHandler) -> CommandResult {
+        self.stop_within(on_log, EXIT_GRACE).await
+    }
+
+    async fn stop_within(&self, on_log: LogHandler, grace: Duration) -> CommandResult {
         let profile = match self.profile() {
             Ok(profile) => profile,
             Err(error) => return failed(error.0),
@@ -771,12 +858,14 @@ impl SdkEngine {
         // looked up afresh: `emu kill` sent to another serial shuts down someone else's emulator.
         let serial = self.own_serial(&avd_name);
         if let Some(serial) = &serial {
-            self.adb().emu_kill(serial, on_log).await;
+            self.adb().emu_kill(serial, on_log, grace).await;
         }
 
         let had_child = self.state().emulator.is_some();
-        if had_child && !self.wait_for_child_exit(EXIT_GRACE).await {
-            self.log("emulator still alive after 30s; terminating");
+        // With no serial there was no way to ask, and waiting would only put off the end.
+        let grace = if serial.is_some() { grace } else { Duration::ZERO };
+        if had_child && !self.wait_for_child_exit(grace).await {
+            self.log(&format!("emulator still alive after {}s; terminating", grace.as_secs()));
             self.kill_child();
             self.wait_for_child_exit(Duration::from_secs(5)).await;
         }
@@ -786,8 +875,8 @@ impl SdkEngine {
         // interrupt the very writes asking was meant to protect. One this process did start can
         // outlast its launcher too: QEMU is the launcher's child, not this app's.
         if let Some(pid) = self.running_pid(&avd_name).await {
-            let gone = serial.is_some() && !had_child && wait_for_pid_exit(pid, EXIT_GRACE).await;
-            if !gone && !end_process(pid) {
+            let gone = serial.is_some() && !had_child && wait_for_pid_exit(pid, grace).await;
+            if !gone && !(end_process(pid) && wait_for_pid_exit(pid, Duration::from_secs(5)).await) {
                 self.log(&format!("could not end the emulator process {pid}"));
             }
         }
@@ -801,6 +890,18 @@ impl SdkEngine {
         *self.shared.input.lock().await = None;
         let _ = std::fs::remove_file(self.pid_file(&avd_name));
         ok(vec!["emulator=stopped".into()])
+    }
+
+    /// Resolves when the emulator just launched has closed: its launcher has exited and there is no
+    /// QEMU of this AVD's left behind. A start waits beside this, or an emulator that gives up at
+    /// once, over a full disk say, is waited for as long as the slowest boot.
+    async fn launch_ended(&self, avd_name: &str) {
+        loop {
+            tokio::time::sleep(DEVICE_POLL).await;
+            if self.child_has_exited() && self.own_qemu(avd_name, &find_qemu_pids(avd_name).await).is_none() {
+                return;
+            }
+        }
     }
 
     async fn wait_for_child_exit(&self, timeout: Duration) -> bool {
@@ -921,13 +1022,19 @@ impl SdkEngine {
         }
         let serial = self.state().serial.clone();
         let Some(serial) = serial else { return failed("no guest to provision") };
+        // One found running rather than started here may still be booting. Settings written to it
+        // would be lost, and the snapshot would be of a half-started Android.
+        let accelerated = (self.shared.options.accelerated)();
+        if !self.adb().wait_for_boot(&serial, boot_wait(accelerated), BOOT_POLL).await {
+            return failed("Android did not finish booting");
+        }
 
         let log = |message: &str| self.log(message);
         let result = provision_guest(ProvisionInput {
             adb: self.adb(),
             serial: &serial,
             profile: &profile,
-            accelerated: (self.shared.options.accelerated)(),
+            accelerated,
             on_log,
             log: &log,
         })
@@ -1074,6 +1181,17 @@ fn settle(result: Result<CommandResult>) -> CommandResult {
     result.unwrap_or_else(|error| failed(error.0))
 }
 
+/// How long Android is given to finish booting. Without a hypervisor it is many times slower.
+fn boot_wait(accelerated: bool) -> Duration {
+    Duration::from_secs(if accelerated { 900 } else { 1800 })
+}
+
+/// What a line the emulator logged as an error says: `FATAL        | Not enough disk space`.
+fn emulator_error(line: &str) -> Option<&str> {
+    let (level, message) = line.split_once('|')?;
+    matches!(level.trim(), "ERROR" | "FATAL").then(|| message.trim())
+}
+
 fn is_snapshot_refusal(line: &str) -> bool {
     let line = line.to_lowercase();
     line.contains("cannot load snapshot") || line.contains("failed to load snapshot")
@@ -1158,6 +1276,7 @@ mod tests {
             performance: Some(Arc::new(move || Performance { cores: settings.cores, ram_mb: settings.ram_mb })),
             density: Some(Arc::new(move || settings.density)),
             accelerated: Arc::new(|| true),
+            acceleration_known: None,
             windowed: true,
             own_window: None,
             on_log: None,
@@ -1348,6 +1467,97 @@ mod tests {
         assert!(!engine.forget_other_hardware(&profile, &engine.guest_tuning(&profile)).unwrap());
     }
 
+    // ── Starting ─────────────────────────────────────────────────────────────────────────────
+
+    /// Everything a start of `fast` looks for on disk, around an emulator that closes at once.
+    fn installed(dir: &Path) -> (SdkLayout, GuestProfile) {
+        let layout = SdkLayout::new(dir);
+        let fast = load_profile(&android_root(), "fast").unwrap();
+        let image = system_image_path(&layout, &fast.image_tag, fast.api_level);
+        for file in [&layout.emulator, &image] {
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        }
+        std::fs::write(&image, "").unwrap();
+        let name = if cfg!(windows) { "test_child.exe" } else { "test_child" };
+        let exe = std::env::current_exe().unwrap();
+        let child = exe.ancestors().map(|dir| dir.join("examples").join(name)).find(|path| path.exists());
+        std::fs::copy(child.expect("cargo test builds examples/test_child"), &layout.emulator).unwrap();
+        (layout, fast)
+    }
+
+    /// What happened to a start clicked in the app's first second: the machine had not been asked
+    /// yet, so Android ran without acceleration and its snapshot was thrown away.
+    #[tokio::test]
+    async fn a_start_waits_to_know_about_acceleration_before_it_judges_the_snapshot() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let dir = tempfile::tempdir().unwrap();
+        let (_, fast) = installed(dir.path());
+        let (_, state) = booted_avd(dir.path(), &engine_in(dir.path(), Settings::default()), &fast);
+
+        let answer = Arc::new(AtomicBool::new(false));
+        let (read, ask) = (answer.clone(), answer.clone());
+        let log = Arc::new(Mutex::new(Vec::<String>::new()));
+        let lines = log.clone();
+        let engine = SdkEngine::new(SdkEngineOptions {
+            profile: Some("fast".into()),
+            accelerated: Arc::new(move || read.load(Ordering::SeqCst)),
+            acceleration_known: Some(Arc::new(move || {
+                let ask = ask.clone();
+                Box::pin(async move {
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                    ask.store(true, Ordering::SeqCst);
+                })
+            })),
+            on_log: Some(Arc::new(move |line| lines.lock().unwrap().push(line.to_owned()))),
+            ..options_in(dir.path(), Settings::default())
+        });
+        assert!(!engine.start(crate::no_log(), false).await.success(), "this emulator closes at once");
+        let log = log.lock().unwrap().join("\n");
+        assert!(log.contains("starting emulator (snapshot, gpu=host, accel=on)"), "{log}");
+        assert!(!log.contains("hardware changed"), "{log}");
+        assert!(state.join("provisioned_at").exists());
+    }
+
+    /// With a snapshot, the first suspect is the snapshot: one damaged enough to crash the emulator
+    /// would crash every start. It is dropped, and the boot from scratch that follows is judged.
+    #[tokio::test]
+    async fn an_emulator_that_closes_at_once_ends_the_start_instead_of_being_waited_for() {
+        for with_snapshot in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let (_, fast) = installed(dir.path());
+            let engine = SdkEngine::new(SdkEngineOptions { profile: Some("fast".into()), ..options_in(dir.path(), Settings::default()) });
+            if with_snapshot {
+                booted_avd(dir.path(), &engine, &fast);
+            }
+            let began = Instant::now();
+            let started = engine.start(crate::no_log(), false).await;
+            assert!(!started.success());
+            assert!(started.stderr.join(" ").contains("closed before Android started"), "{:?}", started.stderr);
+            assert!(began.elapsed() < Duration::from_secs(60), "took {:?}", began.elapsed());
+            assert!(!engine.has_snapshot(&fast.avd_name), "with_snapshot={with_snapshot}");
+        }
+    }
+
+    #[test]
+    fn the_emulators_own_errors_explain_why_it_closed() {
+        assert_eq!(emulator_error("FATAL        | Not enough space | on C:"), Some("Not enough space | on C:"));
+        assert_eq!(emulator_error("ERROR        | The emulator hardware cannot load snapshot: default_boot"), Some("The emulator hardware cannot load snapshot: default_boot"));
+        assert_eq!(emulator_error("WARNING      | Please update the emulator"), None);
+        assert_eq!(emulator_error("WHPX on Windows 10.0.26300 detected."), None);
+    }
+
+    #[test]
+    fn dropping_a_snapshot_that_hung_keeps_the_setup_that_is_not_in_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = engine_in(dir.path(), Settings::default());
+        let (avd, state) = booted_avd(dir.path(), &engine, &openemu());
+        engine.drop_snapshot(&openemu().avd_name).unwrap();
+        assert!(!avd.join("snapshots").exists());
+        assert!(state.join("provisioned_at").exists(), "or every hung restore would mean setting Android up again");
+        assert!(avd.join("userdata-qemu.img").exists());
+        engine.drop_snapshot(&openemu().avd_name).expect("nothing to drop is not an error");
+    }
+
     // ── Markers ──────────────────────────────────────────────────────────────────────────────
 
     #[test]
@@ -1363,6 +1573,33 @@ mod tests {
         std::fs::create_dir_all(file.parent().unwrap()).unwrap();
         std::fs::write(&file, "not a pid").unwrap();
         assert_eq!(engine.recorded_pid("Some_AVD"), None);
+    }
+
+    /// Windows hands a closed emulator's pid to whatever starts next, another emulator included.
+    /// Going by the recorded pid alone, Stop would have ended that one.
+    #[cfg(windows)]
+    #[test]
+    fn a_recorded_pid_that_now_runs_an_avd_of_another_folder_is_not_believed() {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = engine_in(dir.path(), Settings::default());
+        let (layout, _) = installed(dir.path());
+        let mut other = std::process::Command::new(&layout.emulator).args(["sleep", "20000"]).spawn().unwrap();
+        let file = engine.pid_file("Some_AVD");
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(&file, other.id().to_string()).unwrap();
+        let unplaced = engine.recorded_pid("Some_AVD");
+
+        let running = engine.emulator_home().join("avd").join("running");
+        std::fs::create_dir_all(&running).unwrap();
+        let discovery = "avd.name=Some_AVD\navd.dir=C:\\Elsewhere\\avd\\Some_AVD.avd\nport.serial=5556\n";
+        std::fs::write(running.join(format!("pid_{}.ini", other.id())), discovery).unwrap();
+        let elsewhere = engine.recorded_pid("Some_AVD");
+        let _ = other.kill();
+        let _ = other.wait();
+
+        assert_eq!(unplaced, Some(other.id()), "an emulator that has not said where it runs yet is taken at the file's word");
+        assert_eq!(elsewhere, None);
+        assert!(!file.exists());
     }
 
     #[test]
