@@ -113,6 +113,22 @@ pub fn native_root(override_root: Option<&Path>) -> PathBuf {
     base.join("open-emulator")
 }
 
+/// [`native_root`] the way the emulator has to be given it.
+///
+/// Google's emulator cannot open its own files under a folder whose name goes beyond ASCII, and
+/// Android then never comes up. The default root is under the Windows user's folder, so a user
+/// called Łukasz has exactly that. The short name Windows keeps for the folder is the same folder.
+pub fn emulator_root(root: &Path) -> PathBuf {
+    #[cfg(windows)]
+    {
+        oe_win::system::ascii_path(root)
+    }
+    #[cfg(not(windows))]
+    {
+        root.to_owned()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
