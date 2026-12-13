@@ -374,6 +374,10 @@ its way. `sendTouch`, `sendKey` and `injectWheel` carry input back. Every input 
 queue, over a connection of its own, so a finger's release never overtakes its press; the mouse, the
 mapped keys and a playing macro are each fingers of their own, so they can be down together.
 
+The emulator saves a snapshot as it closes, and the next start restores it in a few seconds
+instead of booting Android. Now and then a restore hangs. After a minute without an answer the app
+drops that snapshot and boots Android from scratch once, which keeps its apps and data.
+
 For everything else the app talks to the guest through its own adb client, which speaks adb's
 socket protocol directly. It starts `adb.exe` only to start the adb server, to install apps and to
 copy files to the device.

@@ -179,7 +179,8 @@ pub struct Core {
     /// Frames drawn since `drawn_since`, for a frame rate in the log every ten seconds.
     drawn: Mutex<(u64, std::time::Instant)>,
     device: Mutex<DeviceRuntime>,
-    accelerated: Arc<AtomicBool>,
+    /// Whether this machine can accelerate Android; `None` until it has been asked.
+    accelerated: tokio::sync::watch::Sender<Option<bool>>,
     provisioning_started: AtomicBool,
     events: UnboundedSender<CoreEvent>,
     #[cfg(windows)]
@@ -201,7 +202,7 @@ impl Core {
         let settings = Arc::new(SettingsStore::new(paths.user_data.join("settings.json")));
         let layout = SdkLayout::new(native_root(settings.get().download_root.as_deref()));
         let device_prefs = DevicePrefsStore::new(paths.user_data.join("device.json"), ProfileId::Openemu);
-        let accelerated = Arc::new(AtomicBool::new(false));
+        let (accelerated, _) = tokio::sync::watch::channel(None);
 
         let engine = Arc::new(SdkEngine::new(SdkEngineOptions {
             layout: layout.clone(),
@@ -223,9 +224,18 @@ impl Core {
                 Arc::new(move || settings.get().density)
             }),
             accelerated: {
-                let accelerated = accelerated.clone();
-                Arc::new(move || accelerated.load(Ordering::Relaxed))
+                let accelerated = accelerated.subscribe();
+                Arc::new(move || *accelerated.borrow() == Some(true))
             },
+            acceleration_known: Some({
+                let accelerated = accelerated.subscribe();
+                Arc::new(move || {
+                    let mut accelerated = accelerated.clone();
+                    Box::pin(async move {
+                        let _ = accelerated.wait_for(Option::is_some).await;
+                    })
+                })
+            }),
             windowed: true,
             own_window: Some({
                 let settings = settings.clone();
@@ -359,7 +369,7 @@ impl Core {
         let probe = core.clone();
         tokio::spawn(async move {
             let state = detect_acceleration().await;
-            probe.accelerated.store(state.available, Ordering::Relaxed);
+            probe.accelerated.send_replace(Some(state.available));
             probe.log(&format!("[engine] acceleration: {}", state.detail));
         });
         core.store.start();

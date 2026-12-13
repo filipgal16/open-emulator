@@ -203,8 +203,8 @@ impl Adb {
     }
 
     /// Asks the emulator to shut itself down cleanly, so pending qcow2 writes are flushed.
-    pub async fn emu_kill(&self, serial: &str, on_log: LogHandler) {
-        let _ = self.exec(serial, &["emu".to_owned(), "kill".to_owned()], on_log, Duration::from_secs(30)).await;
+    pub async fn emu_kill(&self, serial: &str, on_log: LogHandler, timeout: Duration) {
+        let _ = self.exec(serial, &["emu".to_owned(), "kill".to_owned()], on_log, timeout).await;
     }
 }
 

@@ -90,15 +90,20 @@ pub fn avd_config_overrides(input: &AvdConfigInput) -> Vec<(String, String)> {
         overrides.push(("hw.lcd.density".into(), panel.density.to_string()));
     }
 
-    // Until `provision` has saved a snapshot there is nothing to fast-boot from, and pointing the
-    // AVD at one that does not exist produces a failed restore on the very first start.
+    // Always "no". Alone among these keys it is copied into the hardware description a snapshot is
+    // saved with, and the emulator refuses a snapshot whose copy says otherwise ("different AVD
+    // configuration"). Saying "yes" until there was a snapshot meant the one saved by the first
+    // boot was refused by the very next start. A cold boot is asked for on the command line, which
+    // leaves no such mark: see [`emulator_args`].
+    overrides.push(("fastboot.forceColdBoot".into(), "no".into()));
+
+    // Until there is a snapshot there is nothing to fast-boot from, and pointing the AVD at one
+    // that does not exist produces a failed restore on the very first start.
     if *has_snapshot {
-        overrides.push(("fastboot.forceColdBoot".into(), "no".into()));
         overrides.push(("fastboot.forceFastBoot".into(), "yes".into()));
         overrides.push(("fastboot.forceChosenSnapshotBoot".into(), "yes".into()));
         overrides.push(("fastboot.chosenSnapshotFile".into(), (*snapshot_name).to_owned()));
     } else {
-        overrides.push(("fastboot.forceColdBoot".into(), "yes".into()));
         overrides.push(("fastboot.forceFastBoot".into(), "no".into()));
         overrides.push(("fastboot.forceChosenSnapshotBoot".into(), "no".into()));
     }
@@ -152,6 +157,9 @@ pub struct EmulatorArgsInput<'a> {
     pub device: &'a DeviceIdentity,
     /// Restore the named snapshot instead of booting from scratch.
     pub use_snapshot: Option<&'a str>,
+    /// Leave the snapshot on disk as it is. For a cold boot over a good one, which is meant to
+    /// start clean and not to cost the next start its snapshot.
+    pub keep_snapshot: bool,
     pub headless: bool,
     pub writable_system: bool,
     /// Draw nothing of its own: no window (`-qt-hide-window`), and the screen and input served
@@ -162,7 +170,7 @@ pub struct EmulatorArgsInput<'a> {
 
 /// The emulator's command line.
 ///
-/// Two flags are here for reasons that cost real debugging, and neither is cosmetic:
+/// Three things are here for reasons that cost real debugging, and none is cosmetic:
 ///
 /// **`-gpu <mode>` is never `auto`.** The emulator resolves `auto` to a concrete renderer that
 /// varies by system image (swiftshader on `google_apis`, lavapipe on AOSP) and writes the
@@ -170,9 +178,16 @@ pub struct EmulatorArgsInput<'a> {
 /// else, and the next warm start refuses the snapshot. `tuning.gpu_mode` is the single source for
 /// both.
 ///
-/// **`-no-snapshot-save` on a cold boot** is as important as `-no-snapshot-load`. Without it the
-/// emulator writes a `default_boot` snapshot while quitting, and a kill arriving shortly after
-/// lands mid-write and corrupts the snapshot store.
+/// **What a start may do to the snapshot.** One that restores it passes no snapshot flag at all. A
+/// cold boot with none on disk passes `-no-snapshot-load` alone, so the emulator saves one as it
+/// closes, the Quick Boot way: the snapshot `provision` saves over the console in mid-run does not
+/// reliably load, and one written on the way out does, in under a second. Only a cold boot over a
+/// snapshot worth keeping adds `-no-snapshot-save`. A kill landing in the middle of a save would
+/// corrupt it, which is why `stop` asks the emulator to quit and waits.
+///
+/// **`-crash-report-mode never`.** While a crash report is pending, the emulator opens with a
+/// question, "Do you want to send a crash report?", and boots nothing until it is answered. Where
+/// its own window is hidden that is every start stuck, with no sign of what it is waiting for.
 pub fn emulator_args(input: &EmulatorArgsInput) -> Vec<String> {
     let mut args: Vec<String> = [
         "-avd",
@@ -183,6 +198,8 @@ pub fn emulator_args(input: &EmulatorArgsInput) -> Vec<String> {
         if input.tuning.accel { "on" } else { "off" },
         "-no-boot-anim",
         "-no-metrics",
+        "-crash-report-mode",
+        "never",
         "-netdelay",
         "none",
         "-netspeed",
@@ -213,9 +230,10 @@ pub fn emulator_args(input: &EmulatorArgsInput) -> Vec<String> {
     }
 
     if input.use_snapshot.is_none() {
-        // A deliberate cold boot starts clean *and* leaves the saved snapshot untouched, so asking
-        // for one cannot cost the user their fast start.
-        args.extend(["-no-snapshot-load".to_owned(), "-no-snapshot-save".to_owned()]);
+        args.push("-no-snapshot-load".into());
+        if input.keep_snapshot {
+            args.push("-no-snapshot-save".into());
+        }
     }
     // A warm start passes nothing at all, and that is deliberate: `-snapshot <name>` is silently
     // ignored by this emulator, which then cold-boots (~32s), while Quick Boot left to itself
@@ -261,7 +279,7 @@ mod tests {
     }
 
     fn args(device: &DeviceIdentity, use_snapshot: Option<&str>, headless: bool, writable_system: bool) -> Vec<String> {
-        emulator_args(&EmulatorArgsInput { avd_name: "A", tuning: &tuning(), device, use_snapshot, headless, writable_system, native_display: None })
+        emulator_args(&EmulatorArgsInput { avd_name: "A", tuning: &tuning(), device, use_snapshot, keep_snapshot: false, headless, writable_system, native_display: None })
     }
 
     fn pair(key: &str, value: &str) -> (String, String) {
@@ -324,16 +342,27 @@ mod tests {
             headless: true,
             writable_system: false,
             native_display: None,
+            keep_snapshot: false,
         });
         assert_eq!(get(&config, "hw.gpu.mode"), Some("swiftshader_indirect"));
         assert_eq!(args[args.iter().position(|a| a == "-gpu").unwrap() + 1], "swiftshader_indirect");
     }
 
     #[test]
-    fn the_first_start_is_forced_cold_because_there_is_no_snapshot_to_restore_yet() {
+    fn the_first_start_is_pointed_at_no_snapshot_because_there_is_none_yet() {
         let fresh = overrides(&profile(), &device(), &tuning(), false);
-        assert_eq!(get(&fresh, "fastboot.forceColdBoot"), Some("yes"));
+        assert_eq!(get(&fresh, "fastboot.forceFastBoot"), Some("no"));
         assert_eq!(get(&fresh, "fastboot.forceChosenSnapshotBoot"), Some("no"));
+    }
+
+    /// The emulator copies this one key into a snapshot's hardware description, and refuses the
+    /// snapshot if the next start's differs.
+    #[test]
+    fn the_key_a_snapshot_is_checked_against_never_changes() {
+        for has_snapshot in [false, true] {
+            let config = overrides(&profile(), &device(), &tuning(), has_snapshot);
+            assert_eq!(get(&config, "fastboot.forceColdBoot"), Some("no"), "has_snapshot={has_snapshot}");
+        }
     }
 
     #[test]
@@ -367,10 +396,22 @@ mod tests {
     }
 
     #[test]
-    fn a_cold_boot_neither_loads_nor_saves_a_snapshot() {
-        let cold = args(&device(), None, true, false);
-        assert!(cold.contains(&"-no-snapshot-load".into()) && cold.contains(&"-no-snapshot-save".into()));
-        assert_ne!(cold[cold.iter().position(|a| a == "-gpu").unwrap() + 1], "auto");
+    fn a_cold_boot_loads_no_snapshot_and_spares_only_one_worth_keeping() {
+        let first = args(&device(), None, true, false);
+        assert!(first.contains(&"-no-snapshot-load".into()));
+        assert!(!first.contains(&"-no-snapshot-save".into()), "the snapshot saved on closing is what the next start restores");
+        assert_ne!(first[first.iter().position(|a| a == "-gpu").unwrap() + 1], "auto");
+        let (tuning, device) = (tuning(), device());
+        let over_a_good_one = emulator_args(&EmulatorArgsInput {
+            avd_name: "A", tuning: &tuning, device: &device, use_snapshot: None, keep_snapshot: true, headless: true, writable_system: false, native_display: None,
+        });
+        assert!(over_a_good_one.contains(&"-no-snapshot-load".into()) && over_a_good_one.contains(&"-no-snapshot-save".into()));
+    }
+
+    #[test]
+    fn a_pending_crash_report_is_never_asked_about() {
+        let line = args(&device(), Some("default_boot"), false, false).join(" ");
+        assert!(line.contains("-crash-report-mode never"), "{line}");
     }
 
     #[test]
@@ -385,7 +426,7 @@ mod tests {
     fn a_native_display_hides_the_window_and_serves_grpc() {
         let (tuning, device) = (tuning(), device());
         let input = |headless| EmulatorArgsInput {
-            avd_name: "A", tuning: &tuning, device: &device, use_snapshot: None, headless, writable_system: false, native_display: Some(8600),
+            avd_name: "A", tuning: &tuning, device: &device, use_snapshot: None, keep_snapshot: false, headless, writable_system: false, native_display: Some(8600),
         };
         let line = emulator_args(&input(false)).join(" ");
         assert!(line.contains("-qt-hide-window -grpc 8600 -grpc-use-token"), "{line}");
