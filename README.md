@@ -209,7 +209,7 @@ banner at the top says what is left to do.
 - **Performance**: sliders for **Processor** cores and **Memory**. Next to them are this PC's
   processors and memory, the graphics mode, and whether acceleration is working.
 - **Storage**: where Android is stored.
-  - **Change folder** moves what is already there.
+  - **Change folder** moves what is already there. Stop Android first.
   - **Free** deletes downloaded archives and temporary files. It never touches the installed SDK
     or a device.
 - **Antivirus**: an optional Windows Defender exclusion for the emulator's folder. Defender scans

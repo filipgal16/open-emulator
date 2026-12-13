@@ -1203,7 +1203,12 @@ impl Core {
     }
 
     /// Moves any existing download into `<chosen>\open-emulator`. Takes effect at the next launch.
+    /// Not while Android runs: it is writing to these files.
     pub async fn settings_move_download_folder(&self, chosen: &Path) -> SettingsState {
+        let device = self.device_state().await;
+        if device.busy || !matches!(device.phase, EmuPhase::Stopped | EmuPhase::Unknown) {
+            return self.settings_state_with(Some("Stop the device before moving its files.".into())).await;
+        }
         let target = chosen.join("open-emulator");
         let (from, to) = (self.root.clone(), target.clone());
         let moved = tokio::task::spawn_blocking(move || move_download_root(&from, &to)).await;
