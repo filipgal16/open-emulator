@@ -29,7 +29,8 @@ use crate::sdk::adb::Adb;
 use crate::sdk::adb_wire::ShellSession;
 use crate::sdk::avd::{avd_exists, create_avd, sync_advanced_features, CreateAvdInput};
 use crate::sdk::avd_config::{apply_avd_config, avd_config_overrides, emulator_args, AvdConfigInput, EmulatorArgsInput};
-use crate::sdk::find_process::{find_qemu_pid, find_qemu_pid_blocking, is_emulator_image};
+use crate::sdk::find_process::{find_qemu_pids, find_qemu_pids_blocking, is_emulator_process};
+use crate::sdk::running;
 use crate::sdk::provision::{provision_guest, ProvisionInput, QUICK_BOOT_SNAPSHOT};
 use crate::{err, fail, CommandResult, LogHandler, LogStream, Result};
 
@@ -49,6 +50,9 @@ const EXIT_GRACE: Duration = Duration::from_secs(30);
 const NOT_FOUND_FOR: Duration = Duration::from_secs(5);
 
 const DEVICE_POLL: Duration = Duration::from_millis(1000);
+/// How long a guest found running is given to answer adb before it is adopted: one restored from
+/// its snapshot a moment ago may not be listed yet.
+const ADOPT_WAIT: Duration = Duration::from_secs(60);
 const BOOT_POLL: Duration = Duration::from_millis(500);
 
 /// A setting read at the moment it is needed, so changing it in Settings does not need a restart.
@@ -119,6 +123,10 @@ enum Attempt {
 impl SdkEngine {
     pub fn new(options: SdkEngineOptions) -> SdkEngine {
         let adb = Adb::new(options.layout.adb.clone(), Arc::new(ProcessRunner::new()));
+        SdkEngine::with_adb(options, adb)
+    }
+
+    fn with_adb(options: SdkEngineOptions, adb: Adb) -> SdkEngine {
         let state = State { profile_name: options.profile.clone(), ..State::default() };
         let input = tokio::sync::Mutex::new(None);
         SdkEngine { shared: Arc::new(Shared { options, adb, state: Mutex::new(state), input }) }
@@ -252,7 +260,7 @@ impl SdkEngine {
         if self.recently_not_found() {
             return None;
         }
-        let found = find_qemu_pid(avd_name).await;
+        let found = self.own_qemu(avd_name, &find_qemu_pids(avd_name).await);
         self.remember_search(avd_name, found)
     }
 
@@ -264,8 +272,41 @@ impl SdkEngine {
         if self.recently_not_found() {
             return None;
         }
-        let found = find_qemu_pid_blocking(avd_name);
+        let found = self.own_qemu(avd_name, &find_qemu_pids_blocking(avd_name));
         self.remember_search(avd_name, found)
+    }
+
+    /// Of the QEMU processes running an AVD by this name, the one running this data folder's.
+    fn own_qemu(&self, avd_name: &str, candidates: &[u32]) -> Option<u32> {
+        running::own_pid(candidates, &avd_dir(self.layout(), avd_name), Some(&self.emulator_home()))
+    }
+
+    /// adb's serial for the emulator running this AVD, from that emulator's own discovery file.
+    /// Never the first device adb lists: that can be any emulator on the machine. See [`running`].
+    fn own_serial(&self, avd_name: &str) -> Option<String> {
+        running::find(&avd_dir(self.layout(), avd_name), Some(&self.emulator_home()))?.serial()
+    }
+
+    /// Waits until the emulator running this AVD is listed by adb, ready for commands.
+    async fn wait_for_own_serial(&self, avd_name: &str, timeout: Duration) -> Option<String> {
+        let deadline = Instant::now() + timeout;
+        self.adb().start_server(crate::no_log()).await;
+        loop {
+            if let Some(serial) = self.own_serial(avd_name) {
+                if self.adb().is_device(&serial).await {
+                    return Some(serial);
+                }
+            }
+            if Instant::now() >= deadline {
+                return None;
+            }
+            tokio::time::sleep(DEVICE_POLL).await;
+        }
+    }
+
+    /// The emulator's own settings folder: beside the AVDs, not in the user's profile.
+    fn emulator_home(&self) -> PathBuf {
+        self.layout().root.join("home").join(".android")
     }
 
     fn known_pid(&self, avd_name: &str) -> Option<u32> {
@@ -567,17 +608,18 @@ impl SdkEngine {
         }
 
         // Warm path: a guest that is already up is not rebooted. Reconnecting to it is the whole
-        // reason `start` is safe to call from a button. Adopted on adb's word plus a live pid, not
-        // on holding the child handle: after an app restart the handle is gone but the emulator
-        // is not, and starting a second one against the same AVD corrupts the userdata both write.
-        let existing = self.adb().wait_for_device(Duration::from_secs(2), DEVICE_POLL).await;
-        if let Some(existing) = existing {
-            if self.running_pid(&avd_name).await.is_some() {
-                self.log(&format!("already running on {existing}: warm path, no reboot"));
-                let result = ok(vec![format!("adb_device={existing}")]);
-                self.state().serial = Some(existing);
-                return Ok(Attempt::Done(result));
-            }
+        // reason `start` is safe to call from a button. Adopted on a live pid, not on holding the
+        // child handle: after an app restart the handle is gone but the emulator is not, and
+        // starting a second one against the same AVD corrupts the userdata both write. Reached by
+        // its own serial: whichever device adb lists first may be another emulator entirely.
+        if self.running_pid(&avd_name).await.is_some() {
+            let Some(existing) = self.wait_for_own_serial(&avd_name, ADOPT_WAIT).await else {
+                return done_failing(format!("{} is already running but does not answer adb: stop it and start again", profile.name));
+            };
+            self.log(&format!("already running on {existing}: warm path, no reboot"));
+            let result = ok(vec![format!("adb_device={existing}")]);
+            self.state().serial = Some(existing);
+            return Ok(Attempt::Done(result));
         }
 
         // Our own ROM is built here as well as by setup: this is the one moment the guest is known
@@ -646,11 +688,11 @@ impl SdkEngine {
             .env("ANDROID_HOME", &layout.sdk_root)
             .env("ANDROID_AVD_HOME", &layout.avd_home)
             // Its settings and crash reports: beside the AVDs, not in the user's profile.
-            .env("ANDROID_EMULATOR_HOME", layout.root.join("home").join(".android"))
+            .env("ANDROID_EMULATOR_HOME", self.emulator_home())
             .on_log(watch);
         // The emulator does not create its home: without it, it cannot write the discovery
         // file the app reads the gRPC address from, and quietly falls back to the profile.
-        let emulator_home = layout.root.join("home").join(".android");
+        let emulator_home = self.emulator_home();
         let _ = std::fs::create_dir_all(&emulator_home);
         // adb on Windows always keeps its key pair in the user's profile (it ignores every
         // variable), and the emulator hands the guest the public half from its own home. Without
@@ -672,14 +714,16 @@ impl SdkEngine {
         // Generous, because a first boot from a slow disk is slow: from a USB stick it took eight
         // minutes to boot fully, and giving up at five left a guest that was about to finish.
         let timeout = Duration::from_secs(if use_snapshot { 120 } else { 600 });
-        let Some(serial) = self.adb().wait_for_device(timeout, DEVICE_POLL).await else {
+        // Its own serial, named in the discovery file it writes as it starts: other emulators may
+        // already be listed by adb, and one of them answering is no sign this one has started.
+        let Some(serial) = self.wait_for_own_serial(&avd_name, timeout).await else {
             return done_failing("the emulator started but no adb device appeared");
         };
         self.state().serial = Some(serial.clone());
 
         // Swap the launcher's pid for QEMU's. The launcher does not survive this app; QEMU does,
         // and it is QEMU that the next app instance has to find, adopt, and embed.
-        if let Some(qemu) = find_qemu_pid(&avd_name).await {
+        if let Some(qemu) = self.own_qemu(&avd_name, &find_qemu_pids(&avd_name).await) {
             self.record_pid(&avd_name, qemu);
         }
 
@@ -723,8 +767,9 @@ impl SdkEngine {
         let avd_name = profile.avd_name;
 
         // Ask first. A hard kill can interrupt qcow2 or snapshot writes still in flight, which is
-        // exactly how the warm-boot path used to destroy its own snapshot.
-        let serial = self.state().serial.clone();
+        // exactly how the warm-boot path used to destroy its own snapshot. Asked by its own serial,
+        // looked up afresh: `emu kill` sent to another serial shuts down someone else's emulator.
+        let serial = self.own_serial(&avd_name);
         if let Some(serial) = &serial {
             self.adb().emu_kill(serial, on_log).await;
         }
@@ -805,15 +850,13 @@ impl SdkEngine {
             lines.push(format!("pid={pid}"));
         }
 
-        let known = self.state().serial.clone();
-        let serial = match known {
-            Some(serial) => Some(serial),
-            None => self.adb().devices().await.ok().and_then(|serials| serials.into_iter().next()),
-        };
+        // Only this AVD's own emulator, and only while it runs: any other device adb lists is not
+        // this guest, and reporting it as this one is what sends provisioning to the wrong place.
+        let serial = if pid.is_some() { self.own_serial(avd_name) } else { None };
+        self.state().serial = serial.clone();
         lines.push(format!("adb_device={}", serial.as_deref().unwrap_or("none")));
 
         if let Some(serial) = serial {
-            self.state().serial = Some(serial.clone());
             let adb = self.adb();
             let (boot, release, sdk) = tokio::join!(
                 adb.getprop(&serial, "sys.boot_completed"),
@@ -866,8 +909,11 @@ impl SdkEngine {
         // it provision a second time on its own.
         let _provisioning = Provisioning::begin(self);
 
+        // Provisioning rewrites settings and saves a snapshot, so it only ever goes to this AVD's
+        // own emulator, checked afresh: started here if it is not running, adopted if it is.
         let known = self.state().serial.clone();
-        if known.is_none() {
+        let own = self.own_serial(&profile.avd_name);
+        if known.is_none() || known != own {
             let started = self.start(on_log.clone(), true).await;
             if !started.success() {
                 return started;
@@ -907,7 +953,8 @@ impl SdkEngine {
         if known.is_some() {
             return known;
         }
-        let found = self.adb().devices().await.ok().and_then(|serials| serials.into_iter().next());
+        let avd_name = self.profile().ok()?.avd_name;
+        let found = self.own_serial(&avd_name);
         self.state().serial = found.clone();
         found
     }
@@ -1054,18 +1101,6 @@ fn total_ram_mb() -> u64 {
     (bytes + (1 << 19)) >> 20
 }
 
-fn is_emulator_process(pid: u32) -> bool {
-    #[cfg(windows)]
-    {
-        oe_win::process::running_image_name(pid).is_some_and(|name| is_emulator_image(&name))
-    }
-    #[cfg(not(windows))]
-    {
-        let _ = (pid, is_emulator_image);
-        false
-    }
-}
-
 async fn wait_for_pid_exit(pid: u32, timeout: Duration) -> bool {
     let deadline = Instant::now() + timeout;
     loop {
@@ -1110,8 +1145,12 @@ mod tests {
     }
 
     fn engine_in(dir: &Path, settings: Settings) -> SdkEngine {
+        SdkEngine::new(options_in(dir, settings))
+    }
+
+    fn options_in(dir: &Path, settings: Settings) -> SdkEngineOptions {
         let device = settings.device.unwrap_or("generic");
-        SdkEngine::new(SdkEngineOptions {
+        SdkEngineOptions {
             layout: SdkLayout::new(dir),
             android_root: android_root(),
             profile: Some("openemu".into()),
@@ -1122,7 +1161,29 @@ mod tests {
             windowed: true,
             own_window: None,
             on_log: None,
-        })
+        }
+    }
+
+    /// What happened once: another emulator was running, adb listed only it, and a new device's
+    /// first-boot setup ran on it, then shut it down. None of this engine's calls may reach it.
+    #[tokio::test]
+    async fn another_running_emulator_is_never_taken_for_this_one() {
+        use crate::sdk::adb_wire::fake::{self, Reply};
+        let server = fake::serve("emulator-5554\tdevice\n", |_| Reply::Shell(vec![fake::stdout("1\n"), fake::exit(0)])).await;
+        let dir = tempfile::tempdir().unwrap();
+        let adb = Adb::new(SdkLayout::new(dir.path()).adb, Arc::new(ProcessRunner::new())).with_server_port(server.port);
+        let engine = SdkEngine::with_adb(options_in(dir.path(), Settings::default()), adb);
+
+        let status = engine.status(crate::no_log()).await;
+        assert!(status.stdout.iter().any(|line| line == "adb_device=none"), "{:?}", status.stdout);
+        assert!(!engine.shell("echo hi", crate::no_log(), Duration::from_secs(5)).await.success());
+        assert!(!engine.send_input("input tap 1 1").await);
+        assert!(engine.screencap().await.is_err());
+        // Its own emulator is not installed here, so there is nothing it may provision.
+        assert!(!engine.provision(crate::no_log()).await.success());
+
+        let requests = server.requests.lock().unwrap().clone();
+        assert!(!requests.iter().any(|request| request.contains("emulator-5554")), "the other emulator was used: {requests:?}");
     }
 
     fn openemu() -> GuestProfile {

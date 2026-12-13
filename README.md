@@ -361,16 +361,18 @@ Environment variables the app and `cargo xtask` read:
 
 The app starts `emulator.exe` from the Android SDK as an ordinary Windows process, with
 `-qt-hide-window -grpc <port> -grpc-use-token`. The emulator then has no window at all, and serves
-its screen and input over the gRPC service described by `emulator_controller.proto` in the SDK.
-That is the protocol Android Studio's built-in emulator uses. `oe-engine/src/grpc.rs` speaks it over
+its screen and input over the gRPC service described by `emulator_controller.proto` in the SDK. That
+is the protocol Android Studio's built-in emulator uses. `oe-engine/src/grpc.rs` speaks it over
 HTTP/2 directly, with no code generator. The port and the access token come from the discovery file
-each emulator writes for itself. `streamScreenshot` delivers a frame each time the display changes,
-and only the newest one is kept, so a busy moment drops frames instead of building a backlog. The
-app copies each new frame to the graphics card itself, just before drawing it, rather than leaving
-that to a background upload, so the picture never blinks to black while a frame is on its way.
-`sendTouch`, `sendKey` and `injectWheel` carry input back. Every input goes through one queue, over
-a connection of its own, so a finger's release never overtakes its press; the mouse, the mapped
-keys and a playing macro are each fingers of their own, so they can be down together.
+each emulator writes for itself. The app reads only the file of the emulator running its own device
+folder, and reaches the device by the adb serial in it, never by taking the first device adb lists,
+so any other emulator on the PC is left alone. `streamScreenshot` delivers a frame each time the
+display changes, and only the newest one is kept, so a busy moment drops frames instead of building
+a backlog. The app copies each new frame to the graphics card itself, just before drawing it, rather
+than leaving that to a background upload, so the picture never blinks to black while a frame is on
+its way. `sendTouch`, `sendKey` and `injectWheel` carry input back. Every input goes through one
+queue, over a connection of its own, so a finger's release never overtakes its press; the mouse, the
+mapped keys and a playing macro are each fingers of their own, so they can be down together.
 
 For everything else the app talks to the guest through its own adb client, which speaks adb's
 socket protocol directly. It starts `adb.exe` only to start the adb server, to install apps and to

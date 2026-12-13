@@ -13,7 +13,7 @@ use std::time::Instant;
 use oe_engine::env_file::load_profile;
 use oe_engine::host::{HostFacts, TuningOverrides, tune_for_host};
 use oe_engine::layout::{SdkLayout, native_root};
-use oe_engine::sdk::find_process::find_qemu_pid_blocking;
+use oe_engine::sdk::find_process::find_qemu_pids_blocking;
 use oe_formats::ReadAt;
 use oe_formats::avb::{parse_avb_footer, parse_vbmeta_header, vbmeta_digest};
 use oe_formats::builder::{BuildOptions, build_rom, read_manifest, rom_key_dir, rom_paths};
@@ -121,7 +121,8 @@ pub fn build(args: &[String]) -> Result<(), String> {
     // The profile of the same name carries the AVD whose emulator must not be running.
     let profile = load_profile(&repo_root().join("android"), &recipe.id).map_err(|e| e.to_string())?;
     let avd = profile.avd_name.clone();
-    let is_running = move || find_qemu_pid_blocking(&avd).is_some();
+    // Any emulator by that name, from whichever data folder: refusing too often is the safe side.
+    let is_running = move || !find_qemu_pids_blocking(&avd).is_empty();
     let on_log = |line: &str| println!("{line}");
 
     let started = Instant::now();
