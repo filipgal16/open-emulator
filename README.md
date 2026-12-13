@@ -55,9 +55,9 @@ Double-click, pick an Android, and wait. There is no terminal involved.
 **The first launch asks which Android to download.** The list is the same as the
 [Android menu](#android-versions): what each version is, roughly what it downloads, and which ones
 include Google software. **open-emulator**, our own Android 11, is picked to begin with. Setup then
-downloads only that version. You can switch to another one later from the Android menu, and each
-is downloaded the first time you switch to it. Someone updating from a release that did not ask
-already has Android, and is not asked.
+downloads only that version. You can switch to another one later from the Android menu. The first
+time you switch to a version that is not on the PC yet, the app asks before it downloads it. Someone
+updating from a release that did not ask already has Android, and is not asked.
 
 Setup then checks three things and fixes what it can:
 
@@ -248,7 +248,9 @@ until you close the app, which installs it then.
 The **Android** menu in the title bar switches between Android versions; the device must be stopped
 first. Hover over it to see which version the device runs; in the menu, that version is
 highlighted. Each version keeps its own device, apps and snapshot, so switching never disturbs the
-others. The versions are defined in `android/profiles/*.env`.
+others. Picking one that is not on the PC yet asks first, then downloads and prepares it the way the
+first run does. If that fails, **Back to the app** returns to the version you had. The versions are
+defined in `android/profiles/*.env`.
 
 | Version | Profile | Android | What it is | Ships? |
 |---|---|---|---|---|

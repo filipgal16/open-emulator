@@ -37,7 +37,7 @@ use crate::keymap::{foreground_package, KeyMapper, KeyMaps};
 use crate::macros::{Held, Injector, Macro, Macros, PLAYBACK_FINGERS};
 use crate::settings::{move_download_root, storage_usage, Settings, SettingsStore, StorageUsage};
 use crate::setup::{SetupRunner, SetupStepStatus};
-use crate::setup_steps::{build_native_steps, NativeSetupContext};
+use crate::setup_steps::{build_native_steps, needs_download, NativeSetupContext};
 use crate::update::{is_installed_copy, schedule_checks, UpdateFeed, UpdateService, UpdateState};
 use crate::{err, Result};
 
@@ -597,6 +597,11 @@ impl Core {
         self.device_prepare().await;
     }
 
+    /// Whether switching to `profile` means downloading it first, which only setup does.
+    pub fn download_needed(&self, profile: ProfileId) -> bool {
+        load_profile(&self.paths.android_root, profile.id()).is_ok_and(|profile| needs_download(&self.layout, &profile))
+    }
+
     /// Refused while the emulator is running; the returned state carries the reason.
     pub async fn device_set_profile(&self, profile: ProfileId) -> DeviceState {
         let running = self.current_device_state();
@@ -607,6 +612,9 @@ impl Core {
         self.device_runtime().error = None;
         self.engine.set_profile(Some(profile.id().to_owned()));
         self.device_prefs.set(profile);
+        // Another device, with a one-time first boot of its own: setup starts it in the background
+        // once the version is downloaded, as it did for the first one.
+        self.provisioning_started.store(false, Ordering::SeqCst);
         self.device_runtime().last = StatusReport::default();
         self.device_state().await
     }

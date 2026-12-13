@@ -130,6 +130,13 @@ fn sdk_step(context: Arc<NativeSetupContext>) -> Step {
     }
 }
 
+/// Whether using `profile` means a download: neither its system image nor the one it is built from
+/// is on this PC. A version that only has to be built is not one; the next start builds it.
+pub fn needs_download(layout: &SdkLayout, profile: &GuestProfile) -> bool {
+    let images = [Some(&profile.image_tag), profile.base_image_tag.as_ref()];
+    !images.into_iter().flatten().any(|tag| system_image_path(layout, tag, profile.api_level).exists())
+}
+
 /// The emulator binary *and* the image the selected profile needs. Checking only the emulator was
 /// wrong the moment there was more than one profile: switching to another guest sailed past it and
 /// failed much later, long after "download Android" was the obvious remedy.
@@ -365,6 +372,18 @@ mod tests {
 
         touch(&system_image_path(&layout, "openemu", 30));
         assert!((sdk.check)().await.unwrap().pass);
+    }
+
+    #[test]
+    fn a_version_needs_a_download_until_its_image_or_the_one_it_is_built_from_is_here() {
+        let dir = tempfile::tempdir().unwrap();
+        let layout = SdkLayout::new(dir.path());
+        assert!(needs_download(&layout, &fast()) && needs_download(&layout, &derived()));
+        touch(&system_image_path(&layout, "default", 30));
+        assert!(!needs_download(&layout, &fast()));
+        assert!(!needs_download(&layout, &derived()), "built from that image, by the next start");
+        let newer = GuestProfile { api_level: 34, ..fast() };
+        assert!(needs_download(&layout, &newer), "the same kind of image, for another Android");
     }
 
     #[tokio::test]
