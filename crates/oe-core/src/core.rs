@@ -17,7 +17,7 @@ use oe_engine::env_file::{load_device, load_profile};
 use oe_engine::engine::BoxFuture;
 use oe_engine::grpc::{self, EmulatorGrpc, Frame, KeyAction, TouchPoint};
 use oe_engine::host::{tune_for_host, HostFacts, TuningOverrides};
-use oe_engine::layout::{native_root, SdkLayout};
+use oe_engine::layout::{avd_dir, native_root, SdkLayout};
 use oe_engine::mirror::{EngineMirror, DEFAULT_INTERVAL};
 use oe_engine::profiles::ProfileId;
 use oe_engine::sdk::dependencies::cleanup;
@@ -304,10 +304,13 @@ impl Core {
         // Input reaches the guest over a gRPC connection of its own, found the way the screen's is.
         let input = {
             let (home, adb, display) = (layout.root.join("home").join(".android"), client.clone(), display.clone());
+            let (engine, layout) = (engine.clone(), layout.clone());
             let connect: Connect = Arc::new(move || {
                 let (home, adb, display) = (home.clone(), adb.clone(), display.clone());
+                // The AVD Android runs from now: the profile can change while the app is open.
+                let own = engine.profile().ok().map(|profile| avd_dir(&layout, &profile.avd_name));
                 Box::pin(async move {
-                    let (port, token) = grpc::discover("OpenEmulator_", Some(&home))?;
+                    let (port, token) = grpc::discover(&own?, Some(&home))?;
                     let grpc = EmulatorGrpc::connect(port, token).await.ok()?;
                     Some(Arc::new(GuestInput { grpc, adb, display }) as Arc<dyn Injector>)
                 })
@@ -706,7 +709,9 @@ impl Core {
             let mut found = None;
             for _ in 0..40 {
                 let home = core.layout.root.join("home").join(".android");
-                if let Some(endpoint) = grpc::discover("OpenEmulator_", Some(&home)) {
+                // This app's own emulator, by its AVD's folder: any other running one is not Android here.
+                let own = core.engine.profile().ok().map(|profile| avd_dir(&core.layout, &profile.avd_name));
+                if let Some(endpoint) = own.and_then(|own| grpc::discover(&own, Some(&home))) {
                     found = Some(endpoint);
                     break;
                 }
