@@ -576,6 +576,27 @@ impl SdkEngine {
         (self.recorded_rom_id(&profile.avd_name) == self.current_rom_id(recipe)).then_some(at)
     }
 
+    /// Whether this start has to provision the guest once it is up, and what to say of it.
+    ///
+    /// Whatever drops a snapshot as out of date drops the marker with it, so the marker is all there
+    /// is to ask about. It is also missing on a device nobody has prepared yet: any start button can
+    /// be the first one pressed on it, and without its settings Android locks, and turns its own
+    /// screen off after a while, which in the app is a black rectangle.
+    fn provisioning_due(&self, avd_name: &str, rom_changed: bool, features_changed: bool, hardware_changed: bool) -> Option<&'static str> {
+        if self.state().provisioning || self.provisioned_at(avd_name).is_some() {
+            return None;
+        }
+        Some(if rom_changed {
+            "provisioning again, against the new ROM"
+        } else if features_changed {
+            "provisioning again, with the new emulator features"
+        } else if hardware_changed {
+            "provisioning again, on the new hardware"
+        } else {
+            "provisioning: this device has not been prepared yet"
+        })
+    }
+
     /// Brings `config.ini` in line with the profile, the device, and this host's tuning.
     ///
     /// Run before every start, not only at creation: cores, RAM, and the renderer are
@@ -670,14 +691,14 @@ impl SdkEngine {
         // A start that just threw away a stale snapshot provisions again once booted, so the update
         // costs one slow start rather than turning every later one into a cold boot. All of these
         // run before `sync_avd_config`, which decides from the snapshot's presence whether to point
-        // the AVD at it.
+        // the AVD at it, and before the marker they clear is looked at.
         let rom_changed = match &recipe {
             Some(recipe) => self.forget_stale_rom(&avd_name, recipe)?,
             None => false,
         };
         let features_changed = self.sync_features(&avd_name)?;
         let hardware_changed = self.forget_other_hardware(&profile, &tuning)?;
-        let reprovision = (rom_changed || features_changed || hardware_changed) && !self.state().provisioning;
+        let provisioning_due = self.provisioning_due(&avd_name, rom_changed, features_changed, hardware_changed);
 
         self.sync_avd_config(&profile, &tuning)?;
 
@@ -823,19 +844,12 @@ impl SdkEngine {
                 false => "from scratch",
             }
         ));
-        if reprovision {
-            self.log(if rom_changed {
-                "provisioning again, against the new ROM"
-            } else if features_changed {
-                "provisioning again, with the new emulator features"
-            } else {
-                "provisioning again, on the new hardware"
-            });
+        if let Some(why) = provisioning_due {
+            self.log(why);
             let provisioned = self.provision_boxed(on_log).await;
-            // The guest is up either way; a failed re-provision only costs the fast start, and the
-            // next launch's background provisioning tries again because the ROM id was not recorded.
+            // The guest is up either way, and the next start tries again: nothing was recorded.
             if !provisioned.success() {
-                self.log(&format!("re-provisioning failed: {}", provisioned.stderr.join(" ")));
+                self.log(&format!("provisioning failed: {}", provisioned.stderr.join(" ")));
             }
         }
         Ok(Attempt::Done(ok(vec![format!("adb_device={serial}"), "boot_completed=1".into()])))
@@ -1424,6 +1438,23 @@ mod tests {
             assert!(!state.join("provisioned_at").exists(), "{what}: so the start provisions again and saves a new one");
             assert!(avd.join("userdata-qemu.img").exists(), "{what}: apps and files are not hardware");
         }
+    }
+
+    #[test]
+    fn a_start_provisions_a_device_that_was_never_prepared() {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = engine_in(dir.path(), Settings::default());
+        let fast = load_profile(&android_root(), "fast").unwrap();
+        let due = || engine.provisioning_due(&fast.avd_name, false, false, false);
+        assert!(due().is_some(), "a device that does not exist yet is created by the start");
+        {
+            let _provisioning = Provisioning::begin(&engine);
+            assert_eq!(due(), None, "the start belongs to a provision already");
+        }
+        let (_, state) = booted_avd(dir.path(), &engine, &fast);
+        assert_eq!(due(), None);
+        std::fs::remove_file(state.join("provisioned_at")).unwrap();
+        assert!(due().is_some());
     }
 
     #[test]
