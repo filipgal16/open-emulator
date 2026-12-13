@@ -201,6 +201,18 @@ pub fn crop(frame: Frame, band: Band) -> Frame {
     Frame { width: band.width, height: band.height, rgba, seq: frame.seq }
 }
 
+/// `frame` as a PNG file, without its alpha: a screen is not see-through.
+pub fn to_png(frame: &Frame) -> Option<Vec<u8>> {
+    let rgb: Vec<u8> = frame.rgba.chunks_exact(4).flat_map(|pixel| [pixel[0], pixel[1], pixel[2]]).collect();
+    let mut file = Vec::new();
+    let mut encoder = png::Encoder::new(&mut file, frame.width, frame.height);
+    encoder.set_color(png::ColorType::Rgb);
+    let mut writer = encoder.write_header().ok()?;
+    writer.write_image_data(&rgb).ok()?;
+    writer.finish().ok()?;
+    Some(file)
+}
+
 #[derive(Default)]
 struct State {
     /// Which guest this is. Bumped by [`GuestDisplay::forget`], so work still running for the last
@@ -693,6 +705,16 @@ mod tests {
         let band = Band { panel: size(8, 8), x: 0, y: 2, width: 8, height: 4 };
         assert_eq!(crop(frame(6, 6), band).height, 6, "a screenshot of the display, not of the panel");
         assert_eq!(crop(frame(8, 8), band_of(size(8, 8), size(8, 8))).height, 8);
+    }
+
+    #[test]
+    fn a_screenshot_is_the_picture_that_is_drawn() {
+        let saved = to_png(&crop(frame(8, 8), Band { panel: size(8, 8), x: 0, y: 2, width: 8, height: 4 })).unwrap();
+        let mut reader = png::Decoder::new(std::io::Cursor::new(saved)).read_info().unwrap();
+        let mut pixels = vec![0; reader.output_buffer_size().unwrap()];
+        let info = reader.next_frame(&mut pixels).unwrap();
+        assert_eq!((info.width, info.height, info.color_type), (8, 4, png::ColorType::Rgb));
+        assert_eq!(pixels[..6], [0, 2, 0, 1, 2, 0], "from the band's first row on");
     }
 
     #[tokio::test(start_paused = true)]

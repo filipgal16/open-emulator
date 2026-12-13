@@ -30,7 +30,7 @@ use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver, UnboundedSender};
 
 use crate::account::{Account, AccountState, FillField, FillResult};
 use crate::device::{parse_status, DevicePrefsStore, DeviceState, EmuPhase, StatusReport};
-use crate::display::GuestDisplay;
+use crate::display::{to_png, GuestDisplay};
 use crate::input::{Action, Connect, InputPump};
 use crate::json_store::JsonStore;
 use crate::keymap::{foreground_package, KeyMapper, KeyMaps};
@@ -862,8 +862,19 @@ impl Core {
         true
     }
 
-    /// One PNG of the guest, captured now, at its real resolution.
+    /// One PNG of Android as the app draws it. Where the app draws nothing, as with the emulator's
+    /// own window, it is Android's own `screencap`, whose first picture after a start from the
+    /// snapshot is empty on Android 11.
     pub async fn screenshot(&self) -> Option<Vec<u8>> {
+        // Not in the middle of a change of display: see [`GuestDisplay::holding`].
+        while self.display.holding() {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        let frame = self.last_frame.lock().unwrap_or_else(|p| p.into_inner()).clone();
+        if let Some(frame) = frame {
+            let frame = self.display.crop(frame);
+            return tokio::task::spawn_blocking(move || to_png(&frame)).await.ok().flatten();
+        }
         self.engine.screencap().await.ok().filter(|png| !png.is_empty())
     }
 
