@@ -21,6 +21,11 @@
 //! Android has finished showing it, and the picture from before the change stands meanwhile, at its
 //! own shape.
 //!
+//! Android 11 also puts the display back to its whole panel by itself, at the end of every boot from
+//! scratch. Cut where the app had put it, the picture would be missing its status bar and its
+//! buttons, so nothing is asked of a guest that is still booting, and after a change the guest is
+//! asked where it really is.
+//!
 //! The display follows the pane for as long as the app draws it. Where the emulator's own window
 //! shows the guest, there is nothing to crop, and the display goes back to the whole panel.
 
@@ -62,13 +67,22 @@ impl Band {
     }
 }
 
-/// How often a guest whose window manager is not up yet is asked again.
-const POLL: Duration = Duration::from_secs(2);
+/// What the guest is asked about its display: nothing before Android has booted. The window manager
+/// answers long before that, but what it is told then does not last, see [`KEPT`].
+const ASK: &str = "booted=$(getprop sys.boot_completed); echo booted: $booted; [ x$booted = x1 ] && wm size && wm density";
+/// How often a guest that is still booting is asked again.
+const POLL: Duration = Duration::from_secs(1);
 /// How long a booting guest is waited for. Past this, the next call starts over.
 const PATIENCE: Duration = Duration::from_secs(180);
 /// How long the pane has to keep its size before the display follows it. Each change re-lays out
 /// every app on the screen, so a window being dragged is followed once it stops.
 const SETTLE: Duration = Duration::from_millis(250);
+/// How long after a change the guest is asked whether it kept it. Android 11 ends every boot from
+/// scratch by putting the display back to its whole panel, a tenth of a second after it says it has
+/// booted (measured), so a change made just then is undone.
+const KEPT: Duration = Duration::from_secs(1);
+/// How many times one shape of the pane is asked for. A guest that undoes them all is drawn as it is.
+const TRIES: u32 = 3;
 
 /// Run in the guest after a change of display, returns once Android has finished showing it. A new
 /// size or density freezes the screen on a snapshot of the old picture, scaled to the new shape,
@@ -113,6 +127,11 @@ pub fn parse_physical_size(stdout: &str) -> Option<Size> {
 /// anything.
 pub fn parse_override_size(stdout: &str) -> Option<Size> {
     size_after(stdout, "Override size:")
+}
+
+/// Whether the guest that gave this answer to [`ASK`] has finished booting.
+fn has_booted(answer: &str) -> bool {
+    number_after(answer, "booted:").is_some_and(|(booted, _)| booted == 1)
 }
 
 /// The panel's density, from `wm density`'s `Physical density: 427` line.
@@ -200,6 +219,8 @@ struct State {
     panel: Option<(Size, u32)>,
     /// The display the guest shows now: an override, or the panel itself.
     shown: Option<Size>,
+    /// Android has been booting since `shown` was read: it is asked again before anything else.
+    stale: bool,
     /// A change of display is under way, and its frames are not to be drawn.
     holding: bool,
 }
@@ -252,7 +273,23 @@ impl GuestDisplay {
         state.done = None;
         state.panel = None;
         state.shown = None;
+        state.stale = false;
         state.holding = false;
+    }
+
+    /// Android was seen booting inside a running emulator: restarted from its own power menu, say.
+    /// Its display is asked about again once that is over, as the boot can have changed it. Until
+    /// then the picture is cut where it was.
+    pub fn booting(&self) -> Option<tokio::task::JoinHandle<()>> {
+        {
+            let mut state = self.state();
+            if state.running {
+                return None;
+            }
+            state.stale = true;
+            state.done = None;
+        }
+        self.ensure()
     }
 
     /// The pane is `viewport` device pixels now, or `None` when the guest is shown in the emulator's
@@ -334,13 +371,21 @@ impl GuestDisplay {
     /// or `None` when the guest went away, never answered, or refused, which leaves it to the next
     /// call.
     async fn run(&self, guest: u64) -> Option<u64> {
-        let known = self.state().panel;
+        let known = {
+            let state = self.state();
+            state.panel.filter(|_| !state.stale)
+        };
         let (panel, density) = match known {
             Some(known) => known,
             None => self.read_panel(guest).await?,
         };
+        // How often the pane's present shape has been asked for, and which that is.
+        let (mut tries, mut tried_for) = (0, None);
         loop {
             let wanted = self.state().wanted;
+            if tried_for != Some(wanted) {
+                (tries, tried_for) = (0, Some(wanted));
+            }
             tokio::time::sleep(SETTLE).await;
             let (viewport, shown) = {
                 let state = self.state();
@@ -354,21 +399,28 @@ impl GuestDisplay {
             };
             // Size and density in one command, so a guest never keeps one without the other: a
             // failure leaves both to the next call.
-            match viewport {
+            let due = match viewport {
                 Some(viewport) => {
                     let next = resolve_display(viewport, panel, density);
-                    if worth_applying(shown, next) {
-                        let command = format!("wm size {}x{} && wm density {}", next.width, next.height, next.density);
-                        self.change(guest, &command, Size { width: next.width, height: next.height }).await?;
-                        self.log(&format!(
-                            "[display] Android at {}x{}, {} dpi, for a {}x{} pane",
-                            next.width, next.height, next.density, viewport.width, viewport.height
-                        ));
-                    }
+                    worth_applying(shown, next).then(|| {
+                        let (Geometry { width, height, density }, Size { width: across, height: down }) = (next, viewport);
+                        let command = format!("wm size {width}x{height} && wm density {density}");
+                        (command, Size { width, height }, format!("Android at {width}x{height}, {density} dpi, for a {across}x{down} pane"))
+                    })
                 }
-                None if shown != panel => {
-                    self.change(guest, "wm size reset && wm density reset", panel).await?;
-                    self.log(&format!("[display] Android back at its whole {}x{} panel", panel.width, panel.height));
+                None => (shown != panel).then(|| {
+                    let said = format!("Android back at its whole {}x{} panel", panel.width, panel.height);
+                    ("wm size reset && wm density reset".to_owned(), panel, said)
+                }),
+            };
+            match due {
+                Some(_) if tries == TRIES => self.log("[display] Android does not keep the pane's shape: drawn as it is"),
+                Some((command, display, said)) => {
+                    self.change(guest, &command, display).await?;
+                    self.log(&format!("[display] {said}"));
+                    tries += 1;
+                    self.look_again(guest, wanted).await?;
+                    continue;
                 }
                 None => {}
             }
@@ -414,6 +466,30 @@ impl GuestDisplay {
         Some(())
     }
 
+    /// Asks `guest`, a moment after a change, where Android is: see [`KEPT`]. Not once the pane has
+    /// another shape, which is followed at once and looked at again in its turn.
+    async fn look_again(&self, guest: u64, wanted: u64) -> Option<()> {
+        for _ in 0..10 {
+            tokio::time::sleep(KEPT / 10).await;
+            let state = self.state();
+            if state.guest != guest {
+                return None;
+            }
+            if state.wanted != wanted {
+                return Some(());
+            }
+        }
+        let answer = self.client.shell(ASK, no_log(), None).await.stdout.join("\n");
+        // Not answered, or booting again, which is noticed by itself: nothing new is known.
+        let Some(panel) = parse_physical_size(&answer) else { return Some(()) };
+        let display = parse_override_size(&answer).unwrap_or(panel);
+        if self.state().shown == Some(display) {
+            return Some(());
+        }
+        self.log(&format!("[display] Android went back to {}x{} by itself", display.width, display.height));
+        self.show(guest, display)
+    }
+
     /// Notes that `guest` shows a `display`, and says that Android moved.
     fn show(&self, guest: u64, display: Size) -> Option<()> {
         {
@@ -433,18 +509,17 @@ impl GuestDisplay {
         }
     }
 
-    /// Waits for the guest's window manager, which answers only a while after the emulator process
-    /// appears on a cold boot, then notes the panel, its density and the display shown on it: an
-    /// override left by the last session's pane, in a snapshot, is where Android is until it is
-    /// changed.
+    /// Waits for Android to finish booting, then notes the panel, its density and the display shown
+    /// on it: an override left by the last session's pane, in a snapshot, is where Android is until
+    /// it is changed.
     async fn read_panel(&self, guest: u64) -> Option<(Size, u32)> {
         let deadline = tokio::time::Instant::now() + PATIENCE;
-        let size = loop {
+        let answer = loop {
             if !self.is_current(guest) {
                 return None;
             }
-            let answer = self.client.shell("wm size", no_log(), None).await.stdout.join("\n");
-            if parse_physical_size(&answer).is_some() {
+            let answer = self.client.shell(ASK, no_log(), None).await.stdout.join("\n");
+            if has_booted(&answer) && parse_physical_size(&answer).is_some() {
                 break answer;
             }
             if tokio::time::Instant::now() >= deadline {
@@ -452,9 +527,8 @@ impl GuestDisplay {
             }
             tokio::time::sleep(POLL).await;
         };
-        let density = self.client.shell("wm density", no_log(), None).await.stdout.join("\n");
-        let panel = parse_physical_size(&size)?;
-        let Some(density) = parse_physical_density(&density) else {
+        let panel = parse_physical_size(&answer)?;
+        let Some(density) = parse_physical_density(&answer) else {
             self.log("[display] wm density gave no physical density; trying again next time the screen shows");
             return None;
         };
@@ -464,8 +538,9 @@ impl GuestDisplay {
                 return None;
             }
             state.panel = Some((panel, density));
+            state.stale = false;
         }
-        self.show(guest, parse_override_size(&size).unwrap_or(panel))?;
+        self.show(guest, parse_override_size(&answer).unwrap_or(panel))?;
         Some((panel, density))
     }
 }
@@ -484,15 +559,41 @@ mod tests {
         Size { width, height }
     }
 
-    fn square_guest(left_over: Option<&'static str>) -> Arc<FakeEngine> {
-        Arc::new(FakeEngine::new().answering(move |command| match command {
-            "wm size" => match left_over {
-                Some(line) => ok(&["Physical size: 1280x1280", line]),
-                None => ok(&["Physical size: 1280x1280"]),
-            },
-            "wm density" => ok(&["Physical density: 427"]),
-            _ => ok(&[]),
-        }))
+    /// A booted Android on the square panel, that shows what it is told to.
+    struct Android {
+        /// Asked this many more times before it has booted.
+        booting: usize,
+        /// The display set over the panel, as `wm size` words it.
+        set: Option<String>,
+        /// Puts the display back to its panel after this many more changes, as Android 11 does when
+        /// it finishes booting.
+        undoes: usize,
+    }
+
+    type Guest = Arc<Mutex<Android>>;
+
+    fn answer(android: &Guest, command: &str) -> oe_engine::CommandResult {
+        let mut android = android.lock().unwrap();
+        if command == ASK {
+            if android.booting > 0 {
+                android.booting -= 1;
+                return failed("cmd: Can't find service: window");
+            }
+            let set = android.set.as_ref().map(|size| format!("Override size: {size}"));
+            let lines = ["booted: 1", "Physical size: 1280x1280"].into_iter().chain(set.as_deref()).chain(["Physical density: 427"]);
+            return ok(&lines.collect::<Vec<_>>());
+        }
+        if let Some(size) = command.strip_prefix("wm size ").and_then(|rest| rest.split(' ').next()) {
+            android.set = (size != "reset" && android.undoes == 0).then(|| size.to_owned());
+            android.undoes = android.undoes.saturating_sub(1);
+        }
+        ok(&[])
+    }
+
+    fn guest(set: Option<&str>) -> (Arc<FakeEngine>, Guest) {
+        let android = Arc::new(Mutex::new(Android { booting: 0, set: set.map(str::to_owned), undoes: 0 }));
+        let asked = android.clone();
+        (Arc::new(FakeEngine::new().answering(move |command| answer(&asked, command))), android)
     }
 
     fn display(engine: &Arc<FakeEngine>) -> GuestDisplay {
@@ -508,8 +609,9 @@ mod tests {
         format!("{command} && {{ {SETTLED}; }}")
     }
 
-    fn strings<const N: usize>(commands: [&str; N]) -> Vec<String> {
-        commands.iter().map(|command| command.to_string()).collect()
+    /// The changes of display the guest was asked for, without the questions in between.
+    fn changes(engine: &FakeEngine) -> Vec<String> {
+        shells(engine).into_iter().filter(|command| command != ASK).collect()
     }
 
     #[test]
@@ -521,6 +623,9 @@ mod tests {
         assert_eq!(parse_physical_density("Physical density: 427\nOverride density: 240"), Some(427));
         assert_eq!(parse_physical_density("cmd: Can't find service: window"), None);
         assert_eq!(parse_physical_size("cmd: Can't find service: window"), None);
+        assert!(has_booted("booted: 1\nPhysical size: 1080x2340"));
+        assert!(!has_booted("booted:"));
+        assert!(!has_booted("booted:\nPhysical size: 1080x2340"), "the next line's number is not an answer");
     }
 
     #[test]
@@ -592,25 +697,25 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn the_display_follows_the_pane_and_says_where_it_is() {
-        let engine = square_guest(None);
+        let (engine, _) = guest(None);
         let display = display(&engine);
         display.follow(Some(size(1300, 834))).expect("a first look").await.unwrap();
-        assert_eq!(shells(&engine), [strings(["wm size", "wm density"]), vec![changed("wm size 1280x820 && wm density 274")]].concat());
+        assert_eq!(shells(&engine), [ASK, &changed("wm size 1280x820 && wm density 274"), ASK], "asked, changed, and looked at again");
         assert_eq!(display.band(), Some(Band { panel: PANEL, x: 0, y: 230, width: 1280, height: 820 }));
         assert_eq!(display.to_panel(10, 20), (10, 250), "a touch on the band lands where the band is");
 
         assert!(display.follow(Some(size(1300, 834))).is_none(), "the same pane again costs nothing");
         display.follow(Some(size(1290, 830))).unwrap().await.unwrap();
-        assert_eq!(shells(&engine).len(), 3, "a few pixels are not worth a relayout");
+        assert_eq!(changes(&engine).len(), 1, "a few pixels are not worth a relayout");
 
         display.follow(Some(size(723, 1009))).unwrap().await.unwrap();
-        assert_eq!(shells(&engine)[3..], [changed("wm size 722x1008 && wm density 241")], "the panel is not asked again");
+        assert_eq!(shells(&engine)[3..], [&changed("wm size 722x1008 && wm density 241"), ASK], "the panel is not asked again first");
         assert_eq!(display.band().map(|band| (band.x, band.width)), Some((182, 916)), "scaled up to the panel's height");
     }
 
     #[tokio::test(start_paused = true)]
     async fn a_window_being_dragged_is_followed_once_it_stops() {
-        let engine = square_guest(None);
+        let (engine, _) = guest(None);
         let display = display(&engine);
         let first = display.follow(Some(size(900, 700))).unwrap();
         for width in [1000, 1100, 1200] {
@@ -618,13 +723,28 @@ mod tests {
             assert!(display.follow(Some(size(width, 700))).is_none(), "work under way picks the change up");
         }
         first.await.unwrap();
-        let sized: Vec<String> = shells(&engine).into_iter().filter(|c| c.starts_with("wm size ")).collect();
-        assert_eq!(sized, [changed("wm size 1200x700 && wm density 234")], "one relayout, for where the drag ended");
+        assert_eq!(changes(&engine), [changed("wm size 1200x700 && wm density 234")], "one relayout, for where the drag ended");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_window_resized_again_right_after_a_change_is_followed_at_once() {
+        let (engine, _) = guest(None);
+        let display = display(&engine);
+        let began = tokio::time::Instant::now();
+        let first = display.follow(Some(size(900, 700))).unwrap();
+        tokio::time::sleep(SETTLE + Duration::from_millis(50)).await;
+        assert!(display.follow(Some(size(1200, 700))).is_none());
+        while changes(&engine).len() < 2 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(began.elapsed() < SETTLE * 2 + KEPT / 2, "not held up by the look at the last one: {:?}", began.elapsed());
+        first.await.unwrap();
+        assert_eq!(display.band().map(|band| band.height), Some(746));
     }
 
     #[tokio::test(start_paused = true)]
     async fn each_move_of_the_band_is_told_so_a_still_screen_is_cut_again() {
-        let engine = square_guest(Some("Override size: 1280x820"));
+        let (engine, _) = guest(Some("1280x820"));
         let moves = Arc::new(AtomicUsize::new(0));
         let count = moves.clone();
         let display = display(&engine).with_on_change(Arc::new(move || {
@@ -641,16 +761,12 @@ mod tests {
         let slot: Arc<Mutex<Option<GuestDisplay>>> = Arc::default();
         let held = Arc::new(Mutex::new(Vec::new()));
         let engine = {
-            let (slot, held) = (slot.clone(), held.clone());
+            let (slot, held, (_, android)) = (slot.clone(), held.clone(), guest(None));
             Arc::new(FakeEngine::new().answering(move |command| {
                 if command.starts_with("wm size ") {
                     held.lock().unwrap().push(slot.lock().unwrap().as_ref().is_some_and(GuestDisplay::holding));
                 }
-                match command {
-                    "wm size" => ok(&["Physical size: 1280x1280"]),
-                    "wm density" => ok(&["Physical density: 427"]),
-                    _ => ok(&[]),
-                }
+                answer(&android, command)
             }))
         };
         let told = Arc::new(AtomicUsize::new(0));
@@ -669,19 +785,19 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn a_display_left_in_a_snapshot_is_where_android_is_until_it_changes() {
-        let engine = square_guest(Some("Override size: 1280x820"));
+        let (engine, _) = guest(Some("1280x820"));
         let display = display(&engine);
         display.follow(Some(size(1300, 834))).unwrap().await.unwrap();
-        assert_eq!(shells(&engine), ["wm size", "wm density"], "already the pane's shape");
+        assert_eq!(shells(&engine), [ASK], "already the pane's shape");
         assert_eq!(display.band().map(|band| band.y), Some(230));
     }
 
     #[tokio::test(start_paused = true)]
     async fn the_emulators_own_window_gets_the_whole_panel_back() {
-        let engine = square_guest(Some("Override size: 1280x820"));
+        let (engine, _) = guest(Some("1280x820"));
         let display = display(&engine);
         display.follow(None).unwrap().await.unwrap();
-        assert_eq!(shells(&engine), [strings(["wm size", "wm density"]), vec![changed("wm size reset && wm density reset")]].concat());
+        assert_eq!(shells(&engine), [ASK, &changed("wm size reset && wm density reset"), ASK]);
         assert_eq!(display.band().map(|band| band.is_whole_panel()), Some(true));
     }
 
@@ -694,29 +810,64 @@ mod tests {
         assert_eq!(display.crop(frame(8, 8)).height, 8);
         display.follow(Some(size(1300, 834))).unwrap().await.unwrap();
         let asked = shells(&engine).len();
-        assert!((90..=92).contains(&asked), "asked every 2 s for 3 minutes, then stopped: {asked}");
+        assert!((180..=182).contains(&asked), "asked every second for 3 minutes, then stopped: {asked}");
         assert!(display.ensure().is_some(), "not done, so the next call tries again");
     }
 
     #[tokio::test(start_paused = true)]
     async fn a_booting_guest_is_waited_for() {
-        let asked = Arc::new(AtomicUsize::new(0));
-        let count = asked.clone();
-        let engine = Arc::new(FakeEngine::new().answering(move |command| match command {
-            "wm size" if count.fetch_add(1, Ordering::SeqCst) < 2 => failed("cmd: Can't find service: window"),
-            "wm size" => ok(&["Physical size: 1280x1280"]),
-            "wm density" => ok(&["Physical density: 427"]),
-            _ => ok(&[]),
-        }));
+        let (engine, android) = guest(None);
+        android.lock().unwrap().booting = 2;
         display(&engine).follow(Some(size(1300, 834))).unwrap().await.unwrap();
-        assert_eq!(shells(&engine), [strings(["wm size", "wm size", "wm size", "wm density"]), vec![changed("wm size 1280x820 && wm density 274")]].concat());
+        assert_eq!(shells(&engine), [ASK, ASK, ASK, &changed("wm size 1280x820 && wm density 274"), ASK]);
+    }
+
+    /// Measured on Android 11, at the end of every boot from scratch. The app went on cutting the
+    /// picture where it had put Android, so the status bar, the icons and the buttons were missing.
+    #[tokio::test(start_paused = true)]
+    async fn a_display_android_put_back_as_it_finished_booting_is_set_again() {
+        let (engine, android) = guest(None);
+        android.lock().unwrap().undoes = 1;
+        let display = display(&engine);
+        display.follow(Some(size(1300, 834))).unwrap().await.unwrap();
+        let change = changed("wm size 1280x820 && wm density 274");
+        assert_eq!(shells(&engine), [ASK, &change, ASK, &change, ASK]);
+        assert_eq!(display.band().map(|band| band.height), Some(820));
+        assert!(display.ensure().is_none(), "and then it is done");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_guest_that_never_keeps_a_display_is_drawn_whole() {
+        let (engine, android) = guest(None);
+        android.lock().unwrap().undoes = usize::MAX;
+        let display = display(&engine);
+        display.follow(Some(size(1300, 834))).unwrap().await.unwrap();
+        assert_eq!(changes(&engine).len(), TRIES as usize);
+        assert_eq!(display.band().map(|band| band.is_whole_panel()), Some(true), "cut where Android is, not where it was told to be");
+        assert!(display.ensure().is_none(), "not asked for over and over");
+        display.follow(Some(size(723, 1009))).unwrap().await.unwrap();
+        assert_eq!(changes(&engine).len(), 2 * TRIES as usize, "another shape gets its own tries");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn android_restarted_inside_the_emulator_gets_its_shape_again() {
+        let (engine, android) = guest(None);
+        let display = display(&engine);
+        display.follow(Some(size(1300, 834))).unwrap().await.unwrap();
+        *android.lock().unwrap() = Android { booting: 5, set: None, undoes: 0 };
+        let again = display.booting().expect("it is waited for");
+        assert!(display.booting().is_none(), "once, however often it is seen booting");
+        assert_eq!(display.band().map(|band| band.height), Some(820), "cut as before meanwhile");
+        again.await.unwrap();
+        assert_eq!(android.lock().unwrap().set.as_deref(), Some("1280x820"));
+        assert!(display.ensure().is_none());
     }
 
     #[tokio::test(start_paused = true)]
     async fn a_refused_size_is_tried_again() {
-        let engine = Arc::new(FakeEngine::new().answering(|command| match command {
-            "wm size" => ok(&["Physical size: 1280x1280"]),
-            "wm density" => ok(&["Physical density: 427"]),
+        let (_, android) = guest(None);
+        let engine = Arc::new(FakeEngine::new().answering(move |command| match command {
+            ASK => answer(&android, command),
             _ => failed("java.lang.SecurityException"),
         }));
         let display = display(&engine);

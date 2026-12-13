@@ -167,6 +167,13 @@ and `BackColorSurface` layers are gone (`SETTLED`), and `GuestDisplay::holding` 
 the command until then: the core hands the UI no frames meanwhile, and the last picture stays at its
 own shape. The screen widget fades a frame of a new size in over the last one, in 200 ms.
 
+Android 11 also undoes the change by itself at the end of every boot from scratch: a tenth of a
+second after `sys.boot_completed` it puts the display back to its whole panel, and keeps only the
+density. Cut to the band it should have had, the picture then lost its status bar and its buttons.
+So the guest is asked nothing before it has booted, a second after each change it is asked where it
+is, and a change it undid is made again, three times at most. An Android seen booting inside a
+running emulator, restarted from its own power menu, is asked again after that boot.
+
 **Input.** Everything the app sends the guest goes through one queue in `oe-core` (`input.rs`), in
 order, over a gRPC connection of its own, so input outlives the screen stream when the Device tab is
 left. Touches are `sendTouch` events with an identifier per finger: the mouse is finger 0, mapped
