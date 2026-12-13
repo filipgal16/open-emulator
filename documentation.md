@@ -330,7 +330,8 @@ Google's real UI, with every challenge left to you.
   dp; a slider sets how large Android draws things.
 - **Performance**: cores and memory, each Automatic or set by slider or typed number. Applied at the
   next start, which boots fresh once.
-- **Storage**: the folder holding the SDK, AVDs, state and ROMs. Changing it moves what is there.
+- **Storage**: the folder holding the SDK, AVDs, state and ROMs. Changing it moves what is there, with
+  the device stopped: a rename, or on another drive a copy, after which the old files are deleted.
 - **Windows Defender**: an opt-in exclusion for the emulator's folder. Real-time scanning of the
   guest's disk writes is a likely cost of the roughly 37 s cold boot against about 24 s with KVM.
   It changes a security setting, so it is applied only on an explicit action, in one elevated

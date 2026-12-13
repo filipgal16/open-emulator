@@ -200,6 +200,31 @@ fn copy_dir_all(from: &Path, to: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
+/// Deletes what it can of `dir`. Windows keeps the files of a program that is running, and the app's
+/// own adb runs from the download folder.
+fn remove_what_goes(dir: &Path) {
+    for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        if entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+            remove_what_goes(&entry.path());
+        } else {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
+    let _ = std::fs::remove_dir(dir);
+}
+
+/// Moves to another drive, which only a copy reaches. The old files go once all of them are in the
+/// new folder: from then on the move is done, whatever Windows keeps of the old one. A copy that
+/// fails leaves the old folder as it was, and the new one free to be chosen again.
+fn move_across_drives(from: &Path, to: &Path) -> std::io::Result<()> {
+    if let Err(error) = copy_dir_all(from, to) {
+        let _ = std::fs::remove_dir_all(to);
+        return Err(error);
+    }
+    remove_what_goes(from);
+    Ok(())
+}
+
 /// Moves the download folder: a rename where it can, a copy across drives where it cannot. Refuses
 /// a destination that already holds files rather than mixing two trees.
 pub fn move_download_root(from: &Path, to: &Path) -> MoveResult {
@@ -227,8 +252,14 @@ pub fn move_download_root(from: &Path, to: &Path) -> MoveResult {
         }
         Err(_) => {}
     }
-    match copy_dir_all(from, to).and_then(|()| std::fs::remove_dir_all(from)) {
-        Ok(()) => done(true, format!("Copied {} to {}.", move_bytes_text(bytes), to.display()), bytes),
+    match move_across_drives(from, to) {
+        Ok(()) => {
+            let left = match from.exists() {
+                true => format!(" A few files in use were left in {}; they are no longer needed.", from.display()),
+                false => String::new(),
+            };
+            done(true, format!("Moved {} to {}.{left}", move_bytes_text(bytes), to.display()), bytes)
+        }
         Err(error) => done(false, format!("Could not copy the files: {error}"), 0),
     }
 }
@@ -318,5 +349,51 @@ mod tests {
         assert_eq!(moved.moved_bytes, 2048);
         assert!(to.join("sdk").join("a.bin").exists() && !from.exists());
         assert!(move_download_root(&dir.path().join("never"), &dir.path().join("x")).message.contains("nothing to move"));
+    }
+
+    #[cfg(windows)]
+    mod to_another_drive {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        use super::*;
+
+        const FILES: [&str; 3] = ["avd/userdata.img", "sdk/platform-tools/adb.exe", "state/provisioned_at"];
+
+        fn a_download(root: &Path) -> bool {
+            FILES.iter().all(|file| {
+                std::fs::create_dir_all(root.join(file).parent().unwrap()).unwrap();
+                std::fs::write(root.join(file), file).is_ok()
+            })
+        }
+
+        fn held(file: PathBuf, share: u32) -> std::fs::File {
+            std::fs::OpenOptions::new().read(true).share_mode(share).open(file).unwrap()
+        }
+
+        /// A move to another drive deleted the device from the old folder until it came to a file it
+        /// could not delete, then said that nothing had been copied, and the app went on without it.
+        #[test]
+        fn a_move_to_another_drive_is_done_once_everything_is_copied() {
+            let dir = tempfile::tempdir().unwrap();
+            let (from, to) = (dir.path().join("old"), dir.path().join("new"));
+            assert!(a_download(&from));
+            const FILE_SHARE_READ: u32 = 1;
+            let _running = held(from.join(FILES[1]), FILE_SHARE_READ);
+            move_across_drives(&from, &to).unwrap();
+            assert!(FILES.iter().all(|file| std::fs::read_to_string(to.join(file)).unwrap() == *file));
+            assert_eq!(FILES.map(|file| from.join(file).exists()), [false, true, false], "only what is in use is left");
+        }
+
+        #[test]
+        fn a_copy_that_fails_leaves_the_old_folder_whole_and_the_new_one_free() {
+            let dir = tempfile::tempdir().unwrap();
+            let (from, to) = (dir.path().join("old"), dir.path().join("new"));
+            assert!(a_download(&from));
+            let unreadable = held(from.join(FILES[2]), 0);
+            assert!(move_across_drives(&from, &to).is_err());
+            drop(unreadable);
+            assert!(FILES.iter().all(|file| from.join(file).exists()) && !to.exists());
+            assert!(move_across_drives(&from, &to).is_ok() && !from.exists(), "and then it can be tried again");
+        }
     }
 }
