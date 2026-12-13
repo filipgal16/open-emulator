@@ -4,11 +4,13 @@
 //! RunAs`, `sc.exe query`, `reg.exe query`) and parsing what it printed. These are the calls those
 //! tools make themselves, without the second or so each process cost.
 
-use std::ffi::OsStr;
-use std::os::windows::ffi::OsStrExt;
+use std::ffi::{OsStr, OsString};
+use std::os::windows::ffi::{OsStrExt, OsStringExt};
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, ERROR_CANCELLED, WAIT_OBJECT_0, WAIT_TIMEOUT};
+use windows_sys::Win32::Storage::FileSystem::GetShortPathNameW;
 use windows_sys::Win32::System::Registry::{RegCloseKey, RegOpenKeyExW, HKEY, HKEY_LOCAL_MACHINE, KEY_READ};
 use windows_sys::Win32::System::Services::{
     CloseServiceHandle, OpenSCManagerW, OpenServiceW, QueryServiceStatus, SC_MANAGER_CONNECT, SERVICE_QUERY_STATUS,
@@ -21,6 +23,34 @@ use windows_sys::Win32::UI::WindowsAndMessaging::SW_HIDE;
 /// A NUL-terminated UTF-16 copy, for the `W` APIs.
 pub fn wide(text: impl AsRef<OsStr>) -> Vec<u16> {
     text.as_ref().encode_wide().chain(std::iter::once(0)).collect()
+}
+
+/// `path` with every folder name that goes beyond ASCII replaced by the short one Windows keeps
+/// beside it: `C:\Users\Łukasz` becomes `C:\Users\UKASZ~1`. The same folder, for a program that
+/// cannot open it by its own name. One without a short name, because it does not exist yet or its
+/// drive keeps none, is left as it is.
+pub fn ascii_path(path: &Path) -> PathBuf {
+    if path.as_os_str().is_ascii() {
+        return path.to_owned();
+    }
+    let mut plain = PathBuf::new();
+    for component in path.components() {
+        plain.push(component);
+        if component.as_os_str().is_ascii() {
+            continue;
+        }
+        if let Some(name) = short_path(&plain).as_deref().and_then(Path::file_name).filter(|name| name.is_ascii()) {
+            plain.set_file_name(name);
+        }
+    }
+    plain
+}
+
+fn short_path(path: &Path) -> Option<PathBuf> {
+    let long = wide(path);
+    let mut short = [0u16; 1024];
+    let length = unsafe { GetShortPathNameW(long.as_ptr(), short.as_mut_ptr(), short.len() as u32) } as usize;
+    (1..short.len()).contains(&length).then(|| PathBuf::from(OsString::from_wide(&short[..length])))
 }
 
 /// One argument quoted the way `CommandLineToArgvW` and the C runtime read it back.
@@ -219,6 +249,28 @@ pub fn is_service_running(name: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_folder_name_beyond_ascii_is_replaced_by_its_short_one() {
+        let plain = Path::new(r"C:\Users\Someone\A folder/not there");
+        assert_eq!(ascii_path(plain).as_os_str(), plain.as_os_str(), "an ASCII path is not touched");
+
+        let dir = std::env::temp_dir().join(format!("oe-ascii-{}", std::process::id()));
+        let named = dir.join("Łódź żółć");
+        std::fs::create_dir_all(&named).unwrap();
+        std::fs::write(named.join("found"), "").unwrap();
+        let root = ascii_path(&named.join("open-emulator"));
+        let same_folder = root.with_file_name("found").exists();
+        let has_short_name = short_path(&named).is_some_and(|short| short.as_os_str().is_ascii());
+        let missing = ascii_path(&dir.join("Nie ma żadnego"));
+        let _ = std::fs::remove_dir_all(&dir);
+
+        assert!(same_folder, "{}", root.display());
+        assert!(root.ends_with("open-emulator"), "only what has to be replaced is: {}", root.display());
+        // A drive can be set up to keep no short names; there is nothing better to offer then.
+        assert_eq!(root.as_os_str().is_ascii(), has_short_name, "{}", root.display());
+        assert!(missing.ends_with("Nie ma żadnego"), "a folder that does not exist has no short name");
+    }
 
     #[test]
     fn arguments_are_quoted_the_way_argv_reads_them_back() {

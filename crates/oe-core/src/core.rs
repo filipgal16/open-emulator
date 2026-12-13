@@ -17,7 +17,7 @@ use oe_engine::env_file::{load_device, load_profile};
 use oe_engine::engine::BoxFuture;
 use oe_engine::grpc::{self, EmulatorGrpc, Frame, KeyAction, TouchPoint};
 use oe_engine::host::{tune_for_host, HostFacts, TuningOverrides};
-use oe_engine::layout::{avd_dir, native_root, SdkLayout};
+use oe_engine::layout::{avd_dir, emulator_root, native_root, SdkLayout};
 use oe_engine::mirror::{EngineMirror, DEFAULT_INTERVAL};
 use oe_engine::profiles::ProfileId;
 use oe_engine::sdk::dependencies::cleanup;
@@ -145,6 +145,9 @@ struct DeviceRuntime {
 
 pub struct Core {
     paths: CorePaths,
+    /// The data folder by its own name, for Settings and Defender. `layout` has it the way the
+    /// emulator needs it, which can be another name for the same folder.
+    root: PathBuf,
     layout: SdkLayout,
     settings: Arc<SettingsStore>,
     engine: Arc<SdkEngine>,
@@ -200,7 +203,8 @@ impl Core {
         };
 
         let settings = Arc::new(SettingsStore::new(paths.user_data.join("settings.json")));
-        let layout = SdkLayout::new(native_root(settings.get().download_root.as_deref()));
+        let root = native_root(settings.get().download_root.as_deref());
+        let layout = SdkLayout::new(emulator_root(&root));
         let device_prefs = DevicePrefsStore::new(paths.user_data.join("device.json"), ProfileId::Openemu);
         let (accelerated, _) = tokio::sync::watch::channel(None);
 
@@ -343,6 +347,7 @@ impl Core {
                 oe_win::guest_window::GuestWindow::new(oe_win::window::Win32Embed).with_log(|line| println!("[guest-window] {line}")),
             )),
             paths,
+            root,
             layout,
             settings,
             engine,
@@ -1166,7 +1171,7 @@ impl Core {
                 host_ram_mb,
             },
             storage: storage_usage(
-                &self.layout.root,
+                &self.root,
                 &[self.layout.root.join("downloads"), self.layout.sdk_root.join(".temp"), self.layout.sdk_root.join(".downloadIntermediates")],
             ),
             settings: current,
@@ -1191,7 +1196,7 @@ impl Core {
     /// Moves any existing download into `<chosen>\open-emulator`. Takes effect at the next launch.
     pub async fn settings_move_download_folder(&self, chosen: &Path) -> SettingsState {
         let target = chosen.join("open-emulator");
-        let (from, to) = (self.layout.root.clone(), target.clone());
+        let (from, to) = (self.root.clone(), target.clone());
         let moved = tokio::task::spawn_blocking(move || move_download_root(&from, &to)).await;
         let moved = match moved {
             Ok(moved) => moved,
@@ -1206,12 +1211,12 @@ impl Core {
     }
 
     pub async fn defender_state(&self) -> ExclusionState {
-        defender::exclusion_state(&self.layout.root).await
+        defender::exclusion_state(&self.root).await
     }
 
     /// Adds or removes the exclusion, via a UAC prompt. Only ever called from an explicit request.
     pub async fn defender_set_excluded(&self, enabled: bool) -> DefenderResult {
-        let changed = if enabled { defender::add_exclusion(&self.layout.root).await } else { defender::remove_exclusion(&self.layout.root).await };
+        let changed = if enabled { defender::add_exclusion(&self.root).await } else { defender::remove_exclusion(&self.root).await };
         DefenderResult { state: self.defender_state().await, error: changed.err().map(|error| error.0) }
     }
 
