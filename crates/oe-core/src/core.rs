@@ -492,9 +492,10 @@ impl Core {
         let state = self.current_device_state();
         // Whatever shows a booted guest, the pane or the emulator's own window, its display is the
         // shape that one wants; this also catches a guest that was already running when the app
-        // opened, and one whose window manager was not up yet when the pane was last reported.
-        if state.phase == EmuPhase::Running && state.boot_completed && !state.busy {
-            self.display.ensure();
+        // opened, and one that had not booted yet when the pane was last reported. One that boots
+        // again by itself, restarted from its power menu, can come up with another display.
+        if state.phase == EmuPhase::Running && !state.busy {
+            if state.boot_completed { self.display.ensure() } else { self.display.booting() };
         }
         state
     }
