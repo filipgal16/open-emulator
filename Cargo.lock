@@ -3122,6 +3122,7 @@ dependencies = [
  "oe-formats",
  "oe-store",
  "oe-win",
+ "png 0.18.1",
  "serde",
  "serde_json",
  "tempfile",
