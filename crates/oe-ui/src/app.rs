@@ -1220,7 +1220,17 @@ impl App {
                 self.update(Message::Account(state))
             }
             Message::BeginSignIn => perform(&self.core, |core| async move { core.account_begin_sign_in().await }, Message::FillDone),
-            Message::Fill(field) => perform(&self.core, move |core| async move { core.account_fill(field).await }, Message::FillDone),
+            Message::Fill(field) => {
+                // The address in the field is the one meant, saved or not yet.
+                let meant = field == FillField::Email && !self.account.email.trim().is_empty();
+                let saved = if meant { self.update(Message::SaveEmail) } else { Task::none() };
+                Task::batch([saved, perform(&self.core, move |core| async move { core.account_fill(field).await }, Message::FillDone)])
+            }
+            // It happened on the device, so that is what is shown; what went wrong is said here.
+            Message::FillDone(result) if result.ok => {
+                self.account.message = None;
+                Task::batch([self.show_device(), self.say(result.message, 15)])
+            }
             Message::FillDone(result) => {
                 self.account.message = Some(result.message);
                 Task::none()

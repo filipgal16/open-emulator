@@ -52,11 +52,24 @@ pub fn is_typeable_text(value: &str) -> bool {
     (1..=1024).contains(&value.chars().count()) && value.bytes().all(|b| (0x20..=0x7e).contains(&b))
 }
 
-/// `input text` for arbitrary user text, quoted rather than `%s`-escaped: the `%s`-for-space
-/// convention corrupts any text that legitimately contains `%s`. The quoting is the caller's,
-/// because how deep to quote is a property of the runtime, not of the text.
+/// `input text` for arbitrary user text. The quoting is the caller's, because how deep to quote is
+/// a property of the runtime, not of the text.
+///
+/// Android's own `input` reads `%s` as a space wherever it stands, quoted or not. A text that
+/// really has one, as a password can, is typed in pieces cut inside it, so no command sees it whole.
 pub fn text_command(value: &str, quote: impl Fn(&str) -> String) -> Option<String> {
-    is_typeable_text(value).then(|| format!("input text {}", quote(value)))
+    if !is_typeable_text(value) {
+        return None;
+    }
+    let mut commands = Vec::new();
+    let mut rest = value;
+    while let Some(at) = rest.find("%s") {
+        let (piece, after) = rest.split_at(at + 1);
+        commands.push(format!("input text {}", quote(piece)));
+        rest = after;
+    }
+    commands.push(format!("input text {}", quote(rest)));
+    Some(commands.join(" && "))
 }
 
 #[cfg(test)]
@@ -98,11 +111,11 @@ mod tests {
     }
 
     #[test]
-    fn text_is_quoted_rather_than_percent_escaped() {
-        let command = text_command("100%s off", guest_shell_arg).unwrap();
-        assert!(command.starts_with("input text "));
-        assert!(command.contains("100%s off"), "the literal text is preserved inside the quoting");
+    fn text_is_quoted_and_what_android_would_read_as_a_space_is_cut_in_two() {
         assert_eq!(text_command("a b", posix_quote).as_deref(), Some("input text 'a b'"));
+        assert_eq!(text_command("100% sure", posix_quote).as_deref(), Some("input text '100% sure'"));
+        assert_eq!(text_command("100%s off", posix_quote).as_deref(), Some("input text '100%' && input text 's off'"));
+        assert_eq!(text_command("%s%s", posix_quote).as_deref(), Some("input text '%' && input text 's%' && input text 's'"));
     }
 
     #[test]

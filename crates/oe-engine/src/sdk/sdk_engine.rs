@@ -22,6 +22,7 @@ use tokio::process::Child;
 use crate::engine::BoxFuture;
 use crate::env_file::{load_device, load_profile, DeviceIdentity, GuestProfile};
 use crate::host::{tune_for_host, GuestTuning, HostFacts, TuningOverrides};
+use crate::input::text_command;
 use crate::layout::{avd_dir, avd_state, snapshot_dir, system_image_path, SdkLayout};
 use crate::process::{spawn_detached, ProcessRunner, RunOptions};
 use crate::quote::posix_quote;
@@ -1137,7 +1138,7 @@ impl SdkEngine {
     /// machine ever has it on its command line, which is the property that matters.
     pub async fn type_secret(&self, value: &str, on_log: LogHandler, timeout: Duration) -> CommandResult {
         let Some(serial) = self.require_serial().await else { return failed("no running guest") };
-        let command = format!("input text {}", posix_quote(value));
+        let Some(command) = text_command(value, posix_quote) else { return failed("this text cannot be typed into Android") };
         settle(self.adb().shell(&serial, &command, on_log, timeout).await)
     }
 

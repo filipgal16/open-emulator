@@ -62,7 +62,7 @@ pub fn view(app: &App) -> Element<'_, Message> {
         body(t, status),
         row![
             action(t, "Sign in on the device", Kind::Primary, Some(Message::BeginSignIn)),
-            action(t, "Type my address", Kind::Secondary, profile.email.is_some().then_some(Message::Fill(FillField::Email))),
+            action(t, "Type my address", Kind::Secondary, (profile.email.is_some() || !app.account.email.trim().is_empty()).then_some(Message::Fill(FillField::Email))),
             action(t, "Type my password", Kind::Secondary, (profile.has_stored_password && profile.auto_fill).then_some(Message::Fill(FillField::Password))),
         ]
         .spacing(8)

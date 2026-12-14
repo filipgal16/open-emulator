@@ -11,6 +11,7 @@ use std::time::Duration;
 
 use oe_engine::client::OpenEmuClient;
 use oe_engine::download::MessageHandler;
+use oe_engine::input::is_typeable_text;
 use oe_engine::no_log;
 use serde::{Deserialize, Serialize};
 
@@ -488,6 +489,9 @@ impl Account {
         match field {
             FillField::Email => {
                 let Some(email) = profile.email else { return fill(false, "No address saved for this account.") };
+                if !is_typeable_text(&email) {
+                    return fill(false, "This address has a character that can’t be typed into Android from here. Type it on the device’s own keyboard.");
+                }
                 if self.client.text(&email).await {
                     fill(true, "Address typed into the focused field.")
                 } else {
@@ -504,6 +508,9 @@ impl Account {
                 let Some(secret) = self.vault.get() else {
                     return fill(false, "The saved password could not be read from the Windows keychain.");
                 };
+                if !is_typeable_text(&secret) {
+                    return fill(false, "This password has a character that can’t be typed into Android from here. Type it on the device’s own keyboard.");
+                }
                 if self.client.text_secret(&secret, no_log()).await {
                     fill(true, "Password typed into the focused field.")
                 } else {
@@ -650,6 +657,13 @@ mod tests {
             account.set_auto_fill(true);
             assert!(account.fill(FillField::Password).await.ok);
             assert_eq!(*engine.inputs.lock().unwrap(), ["secret:7"], "typed as a secret, never as a shell command");
+
+            account.set_password(Some("żółw"));
+            account.set_auto_fill(true);
+            let refused = account.fill(FillField::Password).await;
+            assert!(!refused.ok && refused.message.contains("on the device’s own keyboard"), "{}", refused.message);
+            assert!(!refused.message.contains('ż'), "nothing of the password is repeated");
+            assert_eq!(engine.inputs.lock().unwrap().len(), 1, "half a password is never typed");
         }
     }
 }
