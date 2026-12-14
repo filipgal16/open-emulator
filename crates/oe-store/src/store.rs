@@ -330,7 +330,7 @@ mod tests {
         let engine = guest(true);
         let store = store_with(&engine, dir.path());
         assert_eq!(store.play_get("com.whatsapp").await, PlayGet::Opened);
-        assert!(engine.shells.lock().unwrap().iter().any(|shell| shell.contains("market://details?id=com.whatsapp")));
+        assert!(engine.shells.lock().unwrap().iter().any(|shell| shell.starts_with("am start") && shell.contains("market://details?id=com.whatsapp")));
         assert_eq!(store.play_get("com.x; reboot").await, PlayGet::Failed);
     }
 
@@ -339,7 +339,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let engine = guest(false);
         assert_eq!(store_with(&engine, dir.path()).play_get("com.whatsapp").await, PlayGet::NoPlay);
-        assert!(!engine.shells.lock().unwrap().iter().any(|shell| shell.contains("market://")), "nothing to open it in");
+        assert!(!engine.shells.lock().unwrap().iter().any(|shell| shell.starts_with("am start")), "nothing to open it in");
 
         let stopped = Arc::new(FakeEngine::new().answering(|_| oe_engine::testing::failed("no devices/emulators found")));
         assert_eq!(store_with(&stopped, dir.path()).play_get("com.whatsapp").await, PlayGet::NotRunning);

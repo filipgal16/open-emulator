@@ -271,13 +271,15 @@ code: "came from the right URL" is a weaker claim than "is the artefact the cata
 
 #### Play in the guest
 
-Installing from Google Play needs the `play` profile: `google_apis_playstore`, the only image
-shipping `com.android.vending`. On any other version an app's page says so, and how to switch.
+Installing from Google Play needs the `play` profile: `google_apis_playstore`, the only image with
+the Play Store app. On any other version an app's page says so, and how to switch. The app does not
+go by the package name: Google's other images carry a licence checker as `com.android.vending`, so it
+asks whether that package can show an app's page (`market://details`).
 
 **Play certification and device spoofing are mutually exclusive.** The Play image is certified
-against its own build fingerprint. Rewriting `build.prop` to impersonate a Pixel produces *"device
-is not Play Protect certified"* and blocks sign-in. A Google Play app's page detects a spoofed
-fingerprint and says so. The Play image is also a user build: `adb root` is refused on it.
+against its own build fingerprint. Reporting as another phone (Settings → Device identity) produces
+*"device is not Play Protect certified"* and blocks sign-in. A Google Play app's page detects a
+spoofed fingerprint and says so. The Play image is also a user build: `adb root` is refused on it.
 
 #### Local files
 
@@ -395,14 +397,14 @@ profile's snapshot (which would fail to load and force a re-provision), and its 
 
 | Profile | Menu name | System image | GMS | Play Store |
 |---|---|---|---|---|
-| **`openemu`** (default) | open-emulator Android | `default`, rebuilt by our recipe | No | No |
+| **`openemu`** (default) | open-emulator | `default`, rebuilt by our recipe | No | No |
 | **`openemu-compat`** | open-emulator Android (Google APIs) | `google_apis`, rebuilt by our recipe | Yes | No |
 | **`fast`** | Fast | `system-images;android-30;default;x86_64`, as shipped | No | No |
 | **`full`** | Google apps | `google_apis` | Yes | No |
 | **`play`** | Play Store | `google_apis_playstore` | Yes | Yes |
 
 The profiles without GMS drop the single biggest cold-boot saving available; most apps run fine
-without it. `play` is the only image shipping `com.android.vending`. `openemu-compat` exists because
+without it. `play` is the only image with the Play Store app. `openemu-compat` exists because
 the Google APIs image carries an ARM translator, without which games that ship only ARM libraries do
 not install.
 

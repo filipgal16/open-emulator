@@ -89,7 +89,7 @@ impl OpenEmuClient {
     /// Opens the guest's own "add a Google account" flow. Nothing is automated past this point.
     pub async fn start_add_google_account(&self, on_log: LogHandler) -> bool {
         let command = "am start -a android.settings.ADD_ACCOUNT_SETTINGS --esa account_types com.google";
-        self.engine.shell(command, on_log, Duration::from_secs(30)).await.success()
+        started(&self.engine.shell(command, on_log, Duration::from_secs(30)).await)
     }
 
     /// Takes a path on the Windows filesystem.
@@ -122,10 +122,11 @@ impl OpenEmuClient {
         self.engine.push_file(host_path, guest_path, on_log, timeout.unwrap_or(MINUTES_10)).await
     }
 
-    /// Fires a VIEW intent: how the Play client is driven (`market://search?q=…`).
-    pub async fn view_intent(&self, uri: &str, on_log: LogHandler) -> bool {
-        let command = format!("am start -a android.intent.action.VIEW -d {}", self.engine.quote_guest_arg(uri));
-        self.engine.shell(&command, on_log, Duration::from_secs(30)).await.success()
+    /// Has one app open a link: how the Play client is driven (`market://search?q=…`). The app is
+    /// named because others take such links too, and Android would then ask which one to use.
+    pub async fn view_in(&self, package: &str, uri: &str, on_log: LogHandler) -> bool {
+        let command = format!("am start -a android.intent.action.VIEW -d {} -p {package}", self.engine.quote_guest_arg(uri));
+        started(&self.engine.shell(&command, on_log, Duration::from_secs(30)).await)
     }
 
     /// A single system property, or `None` when the guest doesn't answer.
@@ -145,6 +146,12 @@ impl OpenEmuClient {
     pub async fn shell(&self, command: &str, on_log: LogHandler, timeout: Option<Duration>) -> CommandResult {
         self.engine.shell(command, on_log, timeout.unwrap_or(Duration::from_secs(15))).await
     }
+}
+
+/// Whether `am start` opened anything. It exits with 0 either way, so only its words tell:
+/// "Error: Activity not started, unable to resolve Intent …".
+fn started(result: &CommandResult) -> bool {
+    result.success() && !result.stdout.iter().chain(&result.stderr).any(|line| line.trim_start().starts_with("Error"))
 }
 
 #[cfg(test)]
@@ -189,6 +196,22 @@ mod tests {
         *engine.shell_reply.lock().unwrap() = Some(Box::new(|_| failed("Permission denied")));
         assert!(!client.push_file(r"C:\x\y.obb", "/data/locked/y.obb", no_log(), None).await.success());
         assert_eq!(engine.pushes.lock().unwrap().len(), 1, "no copy after the directory was refused");
+    }
+
+    /// Word for word what Android 11 without Google Play answers. The Store used to say "Google Play
+    /// is open on the device" to it.
+    #[tokio::test]
+    async fn a_screen_android_could_not_open_is_not_reported_as_open() {
+        let (engine, client) = client();
+        assert!(client.view_in("com.android.vending", "market://details?id=com.x", no_log()).await);
+        assert!(client.start_add_google_account(no_log()).await);
+        assert_eq!(engine.shells.lock().unwrap()[0], "am start -a android.intent.action.VIEW -d 'market://details?id=com.x' -p com.android.vending");
+
+        *engine.shell_reply.lock().unwrap() = Some(Box::new(|_| {
+            ok(&["Starting: Intent { act=android.intent.action.VIEW dat=market://details?id=com.x }", "Error: Activity not started, unable to resolve Intent { act=android.intent.action.VIEW }"])
+        }));
+        assert!(!client.view_in("com.android.vending", "market://details?id=com.x", no_log()).await);
+        assert!(!client.start_add_google_account(no_log()).await);
     }
 
     #[tokio::test]

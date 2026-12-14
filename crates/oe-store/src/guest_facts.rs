@@ -15,7 +15,7 @@ use crate::types::now_ms;
 pub struct GuestFacts {
     /// API level, or `None` when the guest is not answering.
     pub sdk: Option<u32>,
-    /// Whether `com.android.vending` is actually present in this profile's image.
+    /// Whether this profile's image has the Play Store, and not only something under its name.
     pub play_available: bool,
     pub fingerprint: Option<String>,
     /// True when the build fingerprint has been rewritten to impersonate a real device.
@@ -42,11 +42,16 @@ const TTL_MS: i64 = 60_000;
 /// Sent as it is, not quoted: there is one shell between here and the guest, and it is the one
 /// that has to run this. The Electron app quoted it once more for WSL's extra shell, which made the
 /// native guest's `sh` look for a command named after the whole script.
+///
+/// Google Play is asked for what the Store needs of it: a screen for an app's page. That its
+/// package is there says little. Google's images without Play carry a licence checker under the
+/// same name, and the Store then offered apps from a Play Store that does not exist.
 const SCRIPT: &str = concat!(
     "echo \"OE_SDK=$(getprop ro.build.version.sdk)\"; ",
     "echo \"OE_FP=$(getprop ro.build.fingerprint)\"; ",
     "echo \"OE_AVD=$(getprop ro.boot.qemu.avd_name)\"; ",
-    "pm path com.android.vending >/dev/null 2>&1 && echo OE_PLAY=1 || echo OE_PLAY=0"
+    "cmd package resolve-activity --brief -a android.intent.action.VIEW -d 'market://details?id=com.android.vending' com.android.vending 2>/dev/null ",
+    "| grep -q '^com.android.vending/' && echo OE_PLAY=1 || echo OE_PLAY=0"
 );
 
 pub fn parse_facts(stdout: &[String]) -> GuestFacts {
@@ -161,6 +166,10 @@ mod tests {
         let shells = engine.shells.lock().unwrap();
         assert_eq!(shells.len(), 1);
         assert!(shells[0].starts_with("echo \"OE_SDK="), "the guest's shell runs the script itself: {}", shells[0]);
+        assert!(
+            shells[0].contains("resolve-activity") && !shells[0].contains("pm path"),
+            "asked for a screen that shows an app: Google's images without Play have the package, with a licence checker in it"
+        );
     }
 
     #[tokio::test]
