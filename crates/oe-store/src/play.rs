@@ -46,13 +46,13 @@ impl PlayController {
         if trimmed.is_empty() {
             return self.open().await;
         }
-        self.client.view_intent(&format!("market://search?q={}&c=apps", encode_uri_component(trimmed)), no_log()).await
+        self.client.view_in(PLAY_PACKAGE, &format!("market://search?q={}&c=apps", encode_uri_component(trimmed)), no_log()).await
     }
 
     /// Opens one app's Play listing.
     pub async fn details(&self, package_name: &str) -> bool {
         is_valid_package_name(package_name)
-            && self.client.view_intent(&format!("market://details?id={package_name}"), no_log()).await
+            && self.client.view_in(PLAY_PACKAGE, &format!("market://details?id={package_name}"), no_log()).await
     }
 
     pub async fn back(&self) -> bool {
@@ -89,8 +89,8 @@ mod tests {
         assert!(play.details("com.chess").await);
         assert!(!play.details("com.chess; reboot").await);
         let shells = engine.shells.lock().unwrap();
-        assert_eq!(shells[0], "am start -a android.intent.action.VIEW -d 'market://search?q=chess&c=apps'");
-        assert_eq!(shells[1], "am start -a android.intent.action.VIEW -d 'market://details?id=com.chess'");
+        assert_eq!(shells[0], "am start -a android.intent.action.VIEW -d 'market://search?q=chess&c=apps' -p com.android.vending");
+        assert_eq!(shells[1], "am start -a android.intent.action.VIEW -d 'market://details?id=com.chess' -p com.android.vending");
         assert_eq!(shells.len(), 2);
     }
 }

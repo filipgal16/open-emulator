@@ -29,7 +29,7 @@ The rest of this file is the runtime configuration every profile shares.
 - 720×1280 @ 240dpi (lighter than flagship skins; still usable)
 - 8 GiB `/data` + 512 MB sdcard for installing real apps
 - Audio, keyboard, GPS, cameras enabled for app compatibility
-- Play Store left enabled
+- Play Store claimed only for the `play` profile, the one whose image has it
 - Snapshot boot pointed at `booted` after provision (used on KVM)
 
 ## Guest profiles (`profiles/`)
@@ -43,9 +43,9 @@ The rest of this file is the runtime configuration every profile shares.
   `design/openemu-rom.md` ("openemu-compat") and `LICENSING.md` before shipping it.
 - `fast`: stock AOSP, no GMS. Untouched Google image.
 - `full`: `google_apis`. GMS, but no Play Store app.
-- `play`: `google_apis_playstore`. Google's own Play-enabled image; the only one that ships
-  `com.android.vending`, and what the desktop Store's Play tab wraps. Not `adb root`-able, and
-  spoofing its build fingerprint breaks Play certification; keep it on the stock `generic` device.
+- `play`: `google_apis_playstore`. Google's own Play-enabled image; the only one with the Play
+  Store app, which the desktop Store's Play tab wraps. Not `adb root`-able, and spoofing its build
+  fingerprint breaks Play certification; keep it on the stock `generic` device.
 
 ## Runtime (`crates/oe-engine`)
 

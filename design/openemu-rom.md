@@ -403,7 +403,7 @@ game's own cap (its main thread used under 20 % of a core).
 - **64-bit only.** Android 14 images dropped 32-bit: `armeabi-v7a`-only apps do not install. The
   Android 11 Google APIs image translates both; the recipe mechanism takes it as a third recipe
   once that image is downloaded, and it is the better base for old games.
-- **No Play Store app.** Google APIs has Play services but not `com.android.vending`; apps arrive
+- **No Play Store app.** Google APIs has Play services but not the store itself; apps arrive
   as APK files. A Play Store base is a `user` build with no root, which the in-image cpuinfo fix no
   longer needs; also a candidate third recipe.
 - **Emulator tells remain** (`ranchu`, `qemu`, the `sdk_gphone` model), as on `openemu`.
