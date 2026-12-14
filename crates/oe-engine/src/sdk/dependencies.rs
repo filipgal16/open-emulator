@@ -7,8 +7,9 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Duration;
 
-use crate::download::{download_all, DigestAlgorithm, DownloadOptions, DownloadSpec, ProgressHandler};
+use crate::download::{download_all, no_answer, DigestAlgorithm, DownloadOptions, DownloadSpec, ProgressHandler};
 use crate::env_file::GuestProfile;
 use crate::layout::SdkLayout;
 use crate::sdk::repository::{parse_repository, sys_img_manifest_for, HostOs, SdkArchive, REPOSITORY_URL};
@@ -22,8 +23,91 @@ pub struct DependencyPlan {
     pub total_bytes: u64,
 }
 
+impl DependencyPlan {
+    fn of(archives: Vec<SdkArchive>) -> DependencyPlan {
+        let mut license_ids: Vec<String> = Vec::new();
+        for id in archives.iter().filter_map(|a| a.license_id.clone()) {
+            if !license_ids.contains(&id) {
+                license_ids.push(id);
+            }
+        }
+        let total_bytes = archives.iter().map(|a| a.size_bytes).sum();
+        DependencyPlan { archives, license_ids, total_bytes }
+    }
+
+    /// This plan without what is already on this PC: what there is to download.
+    ///
+    /// Another Android version needs its own image and nothing else. Fetching the emulator and adb
+    /// again cost half a gigabyte, and then every such switch failed: the app's own adb server runs
+    /// from that folder for as long as Windows does, and Windows does not let a running program's
+    /// folder be replaced.
+    pub fn missing_from(self, layout: &SdkLayout) -> DependencyPlan {
+        DependencyPlan::of(self.archives.into_iter().filter(|archive| !is_installed(layout, &archive.path)).collect())
+    }
+
+    /// The room downloading and unpacking this still takes. An archive stays until it is unpacked,
+    /// and Google's unpack to about two and a half times their size. What has been downloaded
+    /// already, on an earlier try, takes no more.
+    fn room_needed(&self, layout: &SdkLayout) -> u64 {
+        let here: u64 = self
+            .archives
+            .iter()
+            .filter_map(|archive| archive_paths(layout, archive).ok())
+            .map(|(zip, _)| [with_suffix(&zip, ".part"), zip].iter().filter_map(|file| file.metadata().ok()).map(|file| file.len()).max().unwrap_or(0))
+            .sum();
+        (self.total_bytes / 2 * 7).saturating_sub(here)
+    }
+}
+
+/// Whether a package is in the SDK. Its folder appears only once it is whole (see
+/// [`extract_into`]), so the file the app looks for elsewhere stands for all of it.
+fn is_installed(layout: &SdkLayout, path: &str) -> bool {
+    match path {
+        "platform-tools" => layout.adb.exists(),
+        "emulator" => layout.emulator.exists(),
+        // Every one of Google's packages says what it is in `source.properties`.
+        path => {
+            let sign = if path.starts_with("system-images;") { "system.img" } else { "source.properties" };
+            package_dir(layout, path).is_ok_and(|dir| dir.join(sign).exists())
+        }
+    }
+}
+
+/// The packages a profile needs, as Google's lists name them.
+///
+/// `platform-tools` carries adb; `emulator` is the emulator itself; the platform and the system
+/// image are what the AVD is created against.
+fn packages_of(profile: &GuestProfile) -> [String; 4] {
+    // A derived image (`openemu`) is built here, not downloaded; what the repository has to supply
+    // is the stock image it is built from, at the profile's API level, which is also the base's.
+    let image_tag = profile.base_image_tag.as_deref().unwrap_or(&profile.image_tag);
+    let api = profile.api_level;
+    [
+        "platform-tools".to_owned(),
+        "emulator".to_owned(),
+        format!("platforms;android-{api}"),
+        format!("system-images;android-{api};{image_tag};x86_64"),
+    ]
+}
+
+/// About how much `profile` still has to download on this PC, in bytes, without asking Google: what
+/// its packages weighed in December 2026. They change by a few per cent from release to release.
+pub fn download_size(layout: &SdkLayout, profile: &GuestProfile) -> u64 {
+    let weight = |path: &str| match path {
+        "platform-tools" => 8_000_000,
+        "emulator" => 457_000_000,
+        "system-images;android-30;default;x86_64" => 676_000_000,
+        "system-images;android-30;google_apis;x86_64" => 1_438_000_000,
+        "system-images;android-30;google_apis_playstore;x86_64" => 1_404_000_000,
+        "system-images;android-34;google_apis;x86_64" => 1_564_000_000,
+        image if image.starts_with("system-images;") => 1_500_000_000,
+        _platform => 60_000_000,
+    };
+    packages_of(profile).iter().filter(|path| !is_installed(layout, path)).map(|path| weight(path)).sum()
+}
+
 async fn fetch_text(client: &reqwest::Client, url: &str) -> Result<String> {
-    let response = client.get(url).send().await.map_err(|error| err!("could not reach {url}: {error}"))?;
+    let response = client.get(url).send().await.map_err(|error| err!("{}", no_answer(url, &error)))?;
     if !response.status().is_success() {
         fail!("{url} answered with status {}", response.status().as_u16());
     }
@@ -31,25 +115,14 @@ async fn fetch_text(client: &reqwest::Client, url: &str) -> Result<String> {
 }
 
 /// The packages a profile needs, picked out of the two manifests.
-///
-/// `platform-tools` carries adb; `emulator` is the emulator itself; the platform and the system
-/// image are what the AVD is created against.
 pub fn plan_from_manifests(profile: &GuestProfile, main_xml: &str, sys_xml: &str, host: HostOs) -> Result<DependencyPlan> {
-    // A derived image (`openemu`) is built here, not downloaded; what the repository has to supply
-    // is the stock image it is built from, at the profile's API level, which is also the base's.
     let image_tag = profile.base_image_tag.as_deref().unwrap_or(&profile.image_tag);
-    let api = profile.api_level;
     let main = parse_repository(main_xml, host, REPOSITORY_URL);
     let sys = parse_repository(sys_xml, host, sys_img_manifest_for(image_tag));
 
-    let wanted = [
-        ("platform-tools".to_owned(), &main.packages),
-        ("emulator".to_owned(), &main.packages),
-        (format!("platforms;android-{api}"), &main.packages),
-        (format!("system-images;android-{api};{image_tag};x86_64"), &sys.packages),
-    ];
     let mut archives = Vec::new();
-    for (coordinate, source) in wanted {
+    for coordinate in packages_of(profile) {
+        let source = if coordinate.starts_with("system-images;") { &sys.packages } else { &main.packages };
         // Naming the missing coordinate matters: "the download failed" sends someone to check
         // their network, when the real cause is a manifest that no longer carries this API level.
         let Some(archive) = source.get(&coordinate) else {
@@ -57,14 +130,7 @@ pub fn plan_from_manifests(profile: &GuestProfile, main_xml: &str, sys_xml: &str
         };
         archives.push(archive.clone());
     }
-    let mut license_ids: Vec<String> = Vec::new();
-    for id in archives.iter().filter_map(|a| a.license_id.clone()) {
-        if !license_ids.contains(&id) {
-            license_ids.push(id);
-        }
-    }
-    let total_bytes = archives.iter().map(|a| a.size_bytes).sum();
-    Ok(DependencyPlan { archives, license_ids, total_bytes })
+    Ok(DependencyPlan::of(archives))
 }
 
 /// Which packages this profile needs, with URLs and digests resolved. The system image lives in a
@@ -84,32 +150,59 @@ fn sanitize_segment(segment: &str) -> Result<&str> {
     Ok(segment)
 }
 
-/// Where a package's zip lands, and the directory it must end up as.
+/// The directory a package must end up as.
 ///
 /// A package coordinate maps directly onto the SDK's directory layout: `platforms;android-30`
 /// becomes `platforms/android-30`, and `system-images;android-30;default;x86_64` becomes the
 /// matching four-deep path. `platform-tools` and `emulator` have a single segment.
+fn package_dir(layout: &SdkLayout, path: &str) -> Result<PathBuf> {
+    let mut dir = layout.sdk_root.clone();
+    for segment in path.split(';') {
+        dir.push(sanitize_segment(segment)?);
+    }
+    Ok(dir)
+}
+
+/// Where a package's zip lands, and the directory it must end up as.
 fn archive_paths(layout: &SdkLayout, archive: &SdkArchive) -> Result<(PathBuf, PathBuf)> {
     let name = archive.url.rsplit('/').next().filter(|n| !n.is_empty()).map(str::to_owned).unwrap_or_else(|| format!("{}.zip", archive.path));
     let zip = layout.root.join("downloads").join(sanitize_segment(&name)?);
-    let mut dest = layout.sdk_root.clone();
-    for segment in archive.path.split(';') {
-        dest.push(sanitize_segment(segment)?);
-    }
-    Ok((zip, dest))
+    Ok((zip, package_dir(layout, &archive.path)?))
 }
 
-/// Downloads and extracts everything in the plan.
+fn free_space(path: &Path) -> Option<u64> {
+    #[cfg(windows)]
+    {
+        oe_win::system::free_space(path)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = path;
+        None
+    }
+}
+
+/// Why a plan does not fit on the drive, when it does not. Said before the download: found out
+/// halfway, it has cost the download and filled the drive.
+fn no_room(needed: u64, free: Option<u64>, folder: &Path) -> Option<String> {
+    let free = free.filter(|free| *free < needed)?;
+    Some(format!(
+        "There is not enough free space for this: it takes about {} and the drive with {} has {} left. Make some room, then try again.",
+        format_bytes(needed),
+        folder.display(),
+        format_bytes(free)
+    ))
+}
+
+/// Downloads everything in the plan, several at once, to the folder [`unpack_dependencies`] takes
+/// it from.
 ///
-/// Downloads run in parallel; extraction is serial, because unzipping three archives at once on one
-/// disk is slower than doing them in turn and makes progress meaningless.
-pub async fn acquire_dependencies(
-    layout: &SdkLayout,
-    plan: &DependencyPlan,
-    on_progress: Option<ProgressHandler>,
-    on_log: LogHandler,
-    keep_archives: bool,
-) -> Result<()> {
+/// Nothing the app uses is touched, so this can be stopped at any point, by dropping it: what has
+/// arrived is kept, and the next download goes on from there.
+pub async fn download_dependencies(layout: &SdkLayout, plan: &DependencyPlan, on_progress: Option<ProgressHandler>, on_log: LogHandler) -> Result<()> {
+    if let Some(reason) = no_room(plan.room_needed(layout), free_space(&layout.root), &layout.root) {
+        fail!("{reason}");
+    }
     let mut specs = Vec::new();
     for archive in &plan.archives {
         let (zip, _) = archive_paths(layout, archive)?;
@@ -132,7 +225,15 @@ pub async fn acquire_dependencies(
             .collect();
         fail!("could not download {} package(s): {}", result.failures.len(), detail.join("; "));
     }
+    Ok(())
+}
 
+/// Unpacks what [`download_dependencies`] fetched to where it belongs, in turn: unzipping three
+/// archives at once on one disk is slower than one after the other.
+///
+/// Each archive is deleted once it is unpacked. Others stay: they are what another Android version
+/// had downloaded when it was stopped, and it was promised to go on from there.
+pub async fn unpack_dependencies(layout: &SdkLayout, plan: &DependencyPlan, on_log: LogHandler) -> Result<()> {
     for archive in &plan.archives {
         let (zip, dest) = archive_paths(layout, archive)?;
         on_log(LogStream::Stdout, &format!("extracting {}", archive.display_name));
@@ -142,15 +243,7 @@ pub async fn acquire_dependencies(
             .map_err(|error| err!("extraction did not finish: {error}"))??;
         // Only after the extraction it belongs to has succeeded. Deleting eagerly would mean a
         // failure here costs the whole download again.
-        if !keep_archives {
-            let _ = std::fs::remove_file(&zip);
-        }
-    }
-
-    // The archives are gone; the directory that held them is just clutter.
-    let downloads = layout.root.join("downloads");
-    if !keep_archives && std::fs::read_dir(&downloads).is_ok_and(|mut entries| entries.next().is_none()) {
-        let _ = std::fs::remove_dir_all(&downloads);
+        let _ = std::fs::remove_file(&zip);
     }
     Ok(())
 }
@@ -195,15 +288,50 @@ pub fn extract_into(zip: &Path, dest: &Path) -> Result<()> {
             [only] if only.file_type()?.is_dir() => only.path(),
             _ => staging.clone(),
         };
-        let _ = std::fs::remove_dir_all(dest);
-        if let Some(parent) = dest.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        std::fs::rename(&source, dest)?;
-        Ok(())
+        put_in_place(&source, dest)
     })();
     let _ = std::fs::remove_dir_all(&staging);
     outcome
+}
+
+/// Moves a freshly unpacked folder to where it belongs, in place of what is there.
+///
+/// The old folder is moved aside first and deleted last, so whatever goes wrong it is still there,
+/// whole: it is part of the Android the user already has.
+fn put_in_place(source: &Path, dest: &Path) -> Result<()> {
+    let old = with_suffix(dest, ".old");
+    let _ = std::fs::remove_dir_all(&old);
+    if let Some(parent) = dest.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let replacing = dest.exists();
+    if replacing {
+        rename_patiently(dest, &old).map_err(|error| err!("{} is in use and could not be replaced: {error}", dest.display()))?;
+    }
+    if let Err(error) = rename_patiently(source, dest) {
+        if replacing {
+            let _ = std::fs::rename(&old, dest);
+        }
+        fail!("could not move the new files to {}: {error}", dest.display());
+    }
+    let _ = std::fs::remove_dir_all(&old);
+    Ok(())
+}
+
+/// A rename that waits out whoever is looking at the files: a virus scanner reads everything that
+/// was just written, and Windows refuses to move a folder with an open file in it.
+fn rename_patiently(from: &Path, to: &Path) -> std::io::Result<()> {
+    const TRIES: u32 = 12;
+    let mut tried = 1;
+    loop {
+        match std::fs::rename(from, to) {
+            Err(_) if tried < TRIES => {
+                tried += 1;
+                std::thread::sleep(Duration::from_millis(250));
+            }
+            done => return done,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -212,12 +340,11 @@ pub struct CleanupReport {
     pub bytes_freed: u64,
 }
 
-/// Removes what setup no longer needs.
+/// Makes room, when asked to in Settings.
 ///
-/// Every path here is safe to remove at any time: the archives have already been extracted,
-/// `.part` files belong to downloads that either completed or were abandoned, and the SDK's own
-/// scratch directories are rebuilt on demand. Exposed to the UI as "free up space" as well as
-/// running automatically, so the same code path serves both and cannot rot from disuse.
+/// Every path here is safe to remove at any time: an archive that is still there belongs to a
+/// download that was stopped or failed, which then starts again from nothing, and the SDK's own
+/// scratch directories are rebuilt on demand.
 pub fn cleanup(layout: &SdkLayout, drop_jre: bool) -> CleanupReport {
     let mut targets = vec![
         layout.root.join("downloads"),
@@ -241,8 +368,7 @@ pub fn cleanup(layout: &SdkLayout, drop_jre: bool) -> CleanupReport {
         let _ = std::fs::remove_dir_all(&target);
         report.removed.push(target);
     }
-    // Orphaned partial downloads anywhere under the root: a `.part` whose download was abandoned
-    // long ago is not a head start, it is dead weight.
+    // Partial downloads anywhere under the root.
     for stale in find_by_extension(&layout.root, ".part", 4) {
         report.bytes_freed += size_of(&stale);
         let _ = std::fs::remove_file(&stale);
@@ -321,6 +447,143 @@ mod tests {
         extract_into(&zip, &dest).unwrap();
         assert!(dest.join("system.img").exists());
         assert!(!dest.join("x86_64").exists());
+    }
+
+    fn archive(path: &str, file: &str, size_bytes: u64) -> SdkArchive {
+        SdkArchive {
+            path: path.into(),
+            display_name: path.into(),
+            url: format!("https://dl.google.com/android/repository/{file}"),
+            size_bytes,
+            sha1: "ab".into(),
+            license_id: Some(format!("licence of {path}")),
+        }
+    }
+
+    fn put(file: &Path, words: &str) {
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(file, words).unwrap();
+    }
+
+    #[test]
+    fn another_version_downloads_only_what_this_pc_does_not_have() {
+        let root = tempfile::tempdir().unwrap();
+        let layout = SdkLayout::new(root.path());
+        let image = "system-images;android-30;google_apis;x86_64";
+        let plan = DependencyPlan::of(vec![
+            archive("platform-tools", "platform-tools.zip", 8),
+            archive("emulator", "emulator.zip", 450),
+            archive("platforms;android-30", "platform-30.zip", 50),
+            archive(image, "x86_64-30.zip", 1400),
+        ]);
+        let left = |plan: &DependencyPlan| plan.clone().missing_from(&layout).archives.into_iter().map(|a| a.path).collect::<Vec<_>>();
+        assert_eq!(plan.clone().missing_from(&layout), plan, "a first install needs all of it");
+
+        // As another version leaves things: the tools, the platform, and an image of its own.
+        put(&layout.adb, "adb");
+        put(&layout.emulator, "emulator");
+        put(&layout.sdk_root.join("platforms/android-30/source.properties"), "Pkg.Revision=3");
+        put(&layout.sdk_root.join("system-images/android-30/default/x86_64/system.img"), "img");
+        assert_eq!(left(&plan), [image]);
+        let switch = plan.clone().missing_from(&layout);
+        assert_eq!((switch.total_bytes, switch.license_ids.as_slice()), (1400, [format!("licence of {image}")].as_slice()));
+
+        // A tool that has gone missing is fetched again, whatever else is there.
+        std::fs::remove_file(&layout.emulator).unwrap();
+        assert_eq!(left(&plan), ["emulator", image]);
+
+        put(&layout.emulator, "emulator");
+        put(&layout.sdk_root.join("system-images/android-30/google_apis/x86_64/system.img"), "img");
+        assert!(left(&plan).is_empty());
+    }
+
+    #[test]
+    fn what_a_version_costs_is_what_this_pc_is_missing_of_it() {
+        let android = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../android");
+        let root = tempfile::tempdir().unwrap();
+        let layout = SdkLayout::new(root.path());
+        let size = |id: &str| format_bytes(download_size(&layout, &crate::env_file::load_profile(&android, id).unwrap()));
+        let all = || ["openemu", "openemu-compat", "fast", "full", "play"].map(size);
+        assert_eq!(all(), ["1.1 GB", "1.9 GB", "1.1 GB", "1.8 GB", "1.8 GB"], "a first download, tools and all");
+
+        put(&layout.adb, "adb");
+        put(&layout.emulator, "emulator");
+        put(&layout.sdk_root.join("platforms/android-30/source.properties"), "Pkg.Revision=3");
+        put(&layout.sdk_root.join("system-images/android-30/default/x86_64/system.img"), "img");
+        assert_eq!(all(), ["1 KB", "1.5 GB", "1 KB", "1.3 GB", "1.3 GB"], "only an image, and for another Android its platform");
+        let fast = crate::env_file::load_profile(&android, "fast").unwrap();
+        assert_eq!(download_size(&layout, &fast), 0);
+    }
+
+    #[test]
+    fn a_drive_without_the_room_is_said_before_the_download_and_names_both_numbers() {
+        let root = tempfile::tempdir().unwrap();
+        let layout = SdkLayout::new(root.path());
+        let plan = DependencyPlan::of(vec![archive("emulator", "emulator.zip", 1_000_000)]);
+        assert_eq!(plan.room_needed(&layout), 3_500_000);
+        // What an earlier try left counts as room already taken.
+        put(&layout.root.join("downloads").join("emulator.zip.part"), &"x".repeat(500_000));
+        assert_eq!(plan.room_needed(&layout), 3_000_000);
+
+        const GB: u64 = 1024 * 1024 * 1024;
+        let folder = Path::new("C:/data");
+        assert_eq!(no_room(6 * GB, Some(6 * GB), folder), None);
+        assert_eq!(no_room(6 * GB, None, folder), None, "unknown is not a reason to refuse");
+        let reason = no_room(6 * GB, Some(2 * GB), folder).unwrap();
+        assert!(reason.contains("about 6.0 GB") && reason.contains("has 2.0 GB left"), "{reason}");
+        #[cfg(windows)]
+        assert!(free_space(&root.path().join("not").join("there").join("yet")).is_some_and(|free| free > 0));
+    }
+
+    #[test]
+    fn a_new_folder_takes_the_place_of_the_old_one_and_leaves_nothing_beside_it() {
+        let root = tempfile::tempdir().unwrap();
+        let zip = root.path().join("emulator.zip");
+        std::fs::write(&zip, make_zip(&[ZipFile::deflated("emulator/new.txt", b"new")], false)).unwrap();
+        let dest = root.path().join("sdk").join("emulator");
+        put(&dest.join("old.txt"), "old");
+        put(&with_suffix(&dest, ".old").join("left-behind.txt"), "from a run that was cut short");
+        extract_into(&zip, &dest).unwrap();
+        assert_eq!(std::fs::read(dest.join("new.txt")).unwrap(), b"new");
+        assert!(!dest.join("old.txt").exists());
+        let beside: Vec<_> = std::fs::read_dir(dest.parent().unwrap()).unwrap().map(|e| e.unwrap().file_name()).collect();
+        assert_eq!(beside, ["emulator"]);
+    }
+
+    /// What happened to everyone who switched versions: adb runs from the folder being replaced.
+    /// The folder used to be emptied as far as Windows allowed before the failure.
+    #[cfg(windows)]
+    #[test]
+    fn a_folder_in_use_stays_whole_when_it_cannot_be_replaced() {
+        let root = tempfile::tempdir().unwrap();
+        let zip = root.path().join("platform-tools.zip");
+        std::fs::write(&zip, make_zip(&[ZipFile::deflated("platform-tools/adb.exe", b"new")], false)).unwrap();
+        let dest = root.path().join("sdk").join("platform-tools");
+        put(&dest.join("adb.exe"), "running");
+        put(&dest.join("AdbWinApi.dll"), "needed by it");
+        let running = std::fs::File::open(dest.join("adb.exe")).unwrap();
+        let error = extract_into(&zip, &dest).unwrap_err();
+        assert!(error.0.contains("platform-tools is in use"), "{error}");
+        assert_eq!(std::fs::read(dest.join("AdbWinApi.dll")).unwrap(), b"needed by it");
+        assert_eq!(std::fs::read(dest.join("adb.exe")).unwrap(), b"running");
+        assert!(!with_suffix(&dest, ".staging").exists());
+        drop(running);
+        extract_into(&zip, &dest).unwrap();
+        assert_eq!(std::fs::read(dest.join("adb.exe")).unwrap(), b"new");
+    }
+
+    #[tokio::test]
+    async fn unpacking_one_version_leaves_what_another_has_downloaded_so_far() {
+        let root = tempfile::tempdir().unwrap();
+        let layout = SdkLayout::new(root.path());
+        let downloads = layout.root.join("downloads");
+        put(&downloads.join("x86_64-30_r10-windows.zip.part"), "stopped halfway");
+        std::fs::write(downloads.join("x86_64-30_r16.zip"), make_zip(&[ZipFile::deflated("x86_64/system.img", b"img")], false)).unwrap();
+        let plan = DependencyPlan::of(vec![archive("system-images;android-30;google_apis;x86_64", "x86_64-30_r16.zip", 1)]);
+        unpack_dependencies(&layout, &plan, crate::no_log()).await.unwrap();
+        assert!(layout.sdk_root.join("system-images/android-30/google_apis/x86_64/system.img").exists());
+        let left: Vec<_> = std::fs::read_dir(&downloads).unwrap().map(|e| e.unwrap().file_name()).collect();
+        assert_eq!(left, ["x86_64-30_r10-windows.zip.part"]);
     }
 
     #[test]

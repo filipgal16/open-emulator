@@ -45,7 +45,8 @@ From 0.3.0 on, each [release](https://github.com/filipgal16/open-emulator/releas
 | **Network** | Needed for the first run and to download apps |
 
 No Linux, WSL, JDK or Android Studio is involved. The app downloads the Android SDK parts it needs
-(about 1.2 GB) by itself.
+by itself: about 1.1 GB, or 1.9 GB for the versions that include Google software. Switching to
+another version later downloads only that version's system image, 0.6 to 1.6 GB.
 
 ---
 
@@ -86,7 +87,8 @@ to `%LOCALAPPDATA%\open-emulator` at first. If your system drive is small, choos
 Settings → Storage. What is already downloaded moves to the new folder instead of being downloaded
 again, and the change takes effect when the app restarts.
 
-If something fails, the setup screen says what failed and offers **Try again**. **Details** shows
+If something fails, the setup screen says what failed and offers **Try again**. **Choose another
+version** goes back to the question; it is also there while the download runs. **Details** shows
 the step list and the full log. Nothing already downloaded is fetched twice.
 
 ---
@@ -250,8 +252,10 @@ until you close the app, which installs it then.
 The **Android** menu in the title bar switches between Android versions; the device must be stopped
 first. Hover over it to see which version the device runs; in the menu, that version is
 highlighted. Each version keeps its own device, apps and snapshot, so switching never disturbs the
-others. Picking one that is not on the PC yet asks first, then downloads and prepares it the way the
-first run does. If that fails, **Back to the app** returns to the version you had. The versions are
+others. Picking one that is not on the PC yet asks first, then downloads what it still needs, which is
+only its system image, and prepares it the way the first run does. While it downloads, and if it
+fails, **Back to the app** returns to the version you had; what has arrived is kept for the next
+try. Until the new version is ready, the app keeps opening with the one you had. The versions are
 defined in `android/profiles/*.env`.
 
 | Version | Profile | Android | What it is | Ships? |

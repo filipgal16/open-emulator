@@ -65,9 +65,9 @@ This only works if the new version number is higher than the installed one.
 ## What a user still has to download
 
 The installer is small. On first run the app downloads the emulator and a system image (about
-1.1 GB) and builds its ROM, which the setup screen does by itself. **Say this on the download
-page.** It is not a "download and run" app, and finding that out after double-clicking is a bad first
-impression.
+1.1 GB, or up to 1.9 GB for a version that includes Google software) and builds its ROM, which the
+setup screen does by itself. **Say this on the download page.** It is not a "download and run" app,
+and finding that out after double-clicking is a bad first impression.
 
 ## Code signing
 

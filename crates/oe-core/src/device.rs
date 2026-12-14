@@ -127,10 +127,11 @@ impl DeviceState {
 /// Which Android version the user chose, kept in `device.json` as the Electron app kept it.
 pub struct DevicePrefsStore {
     file: PathBuf,
+    /// The version in use, which a version being [tried out](Self::try_out) already is.
     profile: std::sync::Mutex<ProfileId>,
-    /// Whether `device.json` names a version: one was picked, on this launch or an earlier one.
-    /// Until then the profile is only the fallback, and first-run setup asks before downloading.
-    chosen: std::sync::atomic::AtomicBool,
+    /// The version `device.json` names: one was picked, on this launch or an earlier one. Until
+    /// then the one in use is only the fallback, and first-run setup asks before downloading.
+    saved: std::sync::Mutex<Option<ProfileId>>,
 }
 
 impl DevicePrefsStore {
@@ -143,7 +144,7 @@ impl DevicePrefsStore {
         DevicePrefsStore {
             file,
             profile: std::sync::Mutex::new(stored.unwrap_or(fallback)),
-            chosen: std::sync::atomic::AtomicBool::new(stored.is_some()),
+            saved: std::sync::Mutex::new(stored),
         }
     }
 
@@ -151,14 +152,28 @@ impl DevicePrefsStore {
         *self.profile.lock().unwrap_or_else(|p| p.into_inner())
     }
 
-    /// Whether a version has been picked and saved, rather than this being the fallback.
-    pub fn chosen(&self) -> bool {
-        self.chosen.load(std::sync::atomic::Ordering::Relaxed)
+    /// The version picked and saved, the one the next launch opens with. `None` before anyone has
+    /// picked one.
+    pub fn saved(&self) -> Option<ProfileId> {
+        *self.saved.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    /// Uses a version without saving it as the choice yet: until [`Self::keep`], the next launch
+    /// opens with the one before it.
+    pub fn try_out(&self, profile: ProfileId) {
+        *self.profile.lock().unwrap_or_else(|p| p.into_inner()) = profile;
+    }
+
+    /// The version in use is the choice from now on.
+    pub fn keep(&self) {
+        if self.saved() != Some(self.get()) {
+            self.set(self.get());
+        }
     }
 
     pub fn set(&self, profile: ProfileId) -> ProfileId {
-        *self.profile.lock().unwrap_or_else(|p| p.into_inner()) = profile;
-        self.chosen.store(true, std::sync::atomic::Ordering::Relaxed);
+        self.try_out(profile);
+        *self.saved.lock().unwrap_or_else(|p| p.into_inner()) = Some(profile);
         if let Some(dir) = self.file.parent() {
             let _ = std::fs::create_dir_all(dir);
         }
@@ -223,12 +238,28 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join("device.json");
         let first = DevicePrefsStore::new(&file, ProfileId::Openemu);
-        assert!(!first.chosen(), "the fallback is not a choice");
+        assert_eq!(first.saved(), None, "the fallback is not a choice");
         first.set(ProfileId::Play);
-        assert!(first.chosen());
-        assert!(DevicePrefsStore::new(&file, ProfileId::Openemu).chosen(), "and it is remembered");
+        assert_eq!(first.saved(), Some(ProfileId::Play));
+        assert_eq!(DevicePrefsStore::new(&file, ProfileId::Openemu).saved(), Some(ProfileId::Play), "and it is remembered");
 
         std::fs::write(&file, r#"{"profile":"gone"}"#).unwrap();
-        assert!(!DevicePrefsStore::new(&file, ProfileId::Openemu).chosen(), "a version this app no longer has is asked again");
+        assert_eq!(DevicePrefsStore::new(&file, ProfileId::Openemu).saved(), None, "a version this app no longer has is asked again");
+    }
+
+    /// Switching to a version that could not be downloaded, then closing the app, used to leave
+    /// people with an app that opened on that failure every time.
+    #[test]
+    fn a_version_being_tried_out_is_the_next_launchs_only_once_it_is_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("device.json");
+        let next_launch = || DevicePrefsStore::new(&file, ProfileId::Openemu).saved();
+        let prefs = DevicePrefsStore::new(&file, ProfileId::Openemu);
+        prefs.set(ProfileId::Full);
+        prefs.try_out(ProfileId::Play);
+        assert_eq!((prefs.get(), prefs.saved()), (ProfileId::Play, Some(ProfileId::Full)));
+        assert_eq!(next_launch(), Some(ProfileId::Full));
+        prefs.keep();
+        assert_eq!(next_launch(), Some(ProfileId::Play));
     }
 }

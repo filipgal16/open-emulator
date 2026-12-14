@@ -80,8 +80,10 @@ pub fn view(app: &App) -> Element<'_, Message> {
     if setup.finished && !failed {
         buttons = buttons.push(go(t, "Continue", Some(Message::SetupContinue)));
     }
-    if failed && setup.back_to.is_some() {
-        buttons = buttons.push(back(app));
+    // Out of a download that failed, or is not wanted after all. Once everything is here and only
+    // unpacking is left, it is over in a minute, and there is nothing to stop.
+    if failed || (setup.running && setup.progress.is_some()) {
+        buttons = buttons.push(way_out(app));
     }
     buttons = buttons.push(action(t, if setup.show_details { "Hide details" } else { "Details" }, Kind::Ghost, Some(Message::SetupDetails)));
     card = card.push(buttons);
@@ -96,9 +98,11 @@ pub fn view(app: &App) -> Element<'_, Message> {
     hero(app, card)
 }
 
-/// Returns to the version in use before another was asked for.
-fn back(app: &App) -> Element<'_, Message> {
-    action(app.tokens, "Back to the app", Kind::Secondary, (!app.setup.running).then_some(Message::SetupBack))
+/// Returns to the version in use before another was asked for, or, with none, to the question.
+fn way_out(app: &App) -> Element<'_, Message> {
+    let (label, message) =
+        if app.setup.back_to.is_some() { ("Back to the app", Message::SetupBack) } else { ("Choose another version", Message::SetupChoose) };
+    action(app.tokens, label, Kind::Secondary, Some(message))
 }
 
 /// The first launch's question: which Android setup should download. Every version the Android
@@ -107,14 +111,19 @@ fn back(app: &App) -> Element<'_, Message> {
 fn choose_android(app: &App, picked: ProfileId) -> Column<'_, Message> {
     let t = app.tokens;
     let mut options = Column::new().spacing(4);
-    for profile in ProfileId::ALL {
+    let mut needed = 0;
+    for (profile, size) in ProfileId::ALL.into_iter().zip(app.setup.sizes) {
         let spec = profile.spec();
         let chosen = profile == picked;
+        if chosen {
+            needed = size;
+        }
         let mut name = row![text(spec.label).size(theme::TEXT_MD).font(theme::SEMIBOLD).color(t.text)].spacing(8).align_y(Alignment::Center);
         if profile == ProfileId::Openemu {
             name = name.push(text("Recommended").size(theme::TEXT_XS).font(theme::MEDIUM).color(t.accent));
         }
-        let mut facts = row![text(spec.download_hint).size(theme::TEXT_XS).color(t.muted)].spacing(10);
+        let cost = if size == 0 { "Already on this PC".to_owned() } else { format!("{} to download", oe_store::types::format_bytes(size)) };
+        let mut facts = row![text(cost).size(theme::TEXT_XS).color(t.muted)].spacing(10);
         if spec.proprietary {
             facts = facts.push(text("Includes Google software: personal use").size(theme::TEXT_XS).color(t.warn));
         }
@@ -130,22 +139,30 @@ fn choose_android(app: &App, picked: ProfileId) -> Column<'_, Message> {
     }
 
     let switching = app.setup.back_to.is_some();
-    let mut buttons = row![go(t, "Download and set up", Some(Message::ConfirmAndroid))].spacing(8).align_y(Alignment::Center);
+    let here = needed == 0;
+    let confirm = if here { "Use this version" } else { "Download and set up" };
+    let (title, note) = match (switching, here) {
+        (false, false) => (
+            "Choose your Android",
+            "Setup downloads it once and keeps it on this PC. You can switch to another version later from the Android menu.",
+        ),
+        (false, true) => ("Choose your Android", "It is already on this PC. You can switch to another version later from the Android menu."),
+        (true, false) => (
+            "Download this Android?",
+            "It is not on this PC yet. Setup downloads it once, and the device you use now keeps its apps and data.",
+        ),
+        (true, true) => ("Use this Android?", "It is already on this PC. The device you use now keeps its apps and data."),
+    };
+    let mut buttons = row![go(t, confirm, Some(Message::ConfirmAndroid))].spacing(8).align_y(Alignment::Center);
     if switching {
-        buttons = buttons.push(back(app));
+        buttons = buttons.push(way_out(app));
     }
     column![
         row![icon(Icon::Brand, 20.0, t.text), text("open-emulator").size(theme::TEXT_LG).font(theme::SEMIBOLD).color(t.text)]
             .spacing(8)
             .align_y(Alignment::Center),
-        text(if switching { "Download this Android?" } else { "Choose your Android" }).size(theme::DISPLAY).font(theme::HEADLINE).color(t.text),
-        text(if switching {
-            "It is not on this PC yet. Setup downloads it once, and the device you use now keeps its apps and data."
-        } else {
-            "Setup downloads it once and keeps it on this PC. You can switch to another version later from the Android menu."
-        })
-        .size(theme::TEXT_LG)
-        .color(t.muted),
+        text(title).size(theme::DISPLAY).font(theme::HEADLINE).color(t.text),
+        text(note).size(theme::TEXT_LG).color(t.muted),
         container(options).padding(6).width(Length::Fill).style(theme::panel(t)),
         buttons,
     ]

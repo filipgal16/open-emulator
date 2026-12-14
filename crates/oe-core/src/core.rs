@@ -20,7 +20,7 @@ use oe_engine::host::{tune_for_host, HostFacts, TuningOverrides};
 use oe_engine::layout::{avd_dir, emulator_root, native_root, SdkLayout};
 use oe_engine::mirror::{EngineMirror, DEFAULT_INTERVAL};
 use oe_engine::profiles::ProfileId;
-use oe_engine::sdk::dependencies::cleanup;
+use oe_engine::sdk::dependencies::{self, cleanup};
 use oe_engine::sdk::sdk_engine::{Performance, SdkEngine, SdkEngineOptions};
 use oe_engine::{CommandResult, LogHandler, LogStream};
 use oe_store::app_library::InstalledApp;
@@ -56,8 +56,9 @@ pub enum CoreEvent {
     StoreInstalled(String),
     StoreIndexUpdated(StoreState),
     Update(UpdateState),
-    /// The setup download's progress, in bytes.
-    SetupProgress(u64, u64),
+    /// The setup download's progress, in bytes, both 0 until its size is known. `None` once it has
+    /// ended; only until then can it be [stopped](Core::stop_download).
+    SetupProgress(Option<(u64, u64)>),
     /// The macro now playing, or `None` once playback ends or stops.
     MacroPlaying(Option<String>),
 }
@@ -136,6 +137,15 @@ pub struct DefenderResult {
     pub error: Option<String>,
 }
 
+/// Whether a version is saved as the choice the moment it is picked.
+///
+/// One that has to be downloaded first is not, as long as the saved one works: closing the app
+/// halfway, or a download that fails, then leaves the next launch an Android that starts. With
+/// nothing that works, on a first launch say, the next launch goes on with the download instead.
+fn saves_at_once(saved: Option<ProfileId>, picked: ProfileId, missing: impl Fn(ProfileId) -> bool) -> bool {
+    !missing(picked) || saved.is_none_or(missing)
+}
+
 #[derive(Default)]
 struct DeviceRuntime {
     last: StatusReport,
@@ -153,6 +163,10 @@ pub struct Core {
     engine: Arc<SdkEngine>,
     client: OpenEmuClient,
     setup: SetupRunner,
+    /// One setup run at a time: one that was told to stop may still be unpacking.
+    setup_turn: tokio::sync::Mutex<()>,
+    /// How many setup runs were given up: see [`Core::stop_download`].
+    stop_download: Arc<tokio::sync::watch::Sender<u64>>,
     store: Arc<Store>,
     account: Account,
     updates: Arc<UpdateService>,
@@ -249,6 +263,7 @@ impl Core {
         }));
         let client = OpenEmuClient::new(engine.clone() as Arc<dyn AndroidEngine>);
 
+        let stop_download = Arc::new(tokio::sync::watch::Sender::new(0));
         let setup = SetupRunner::new(build_native_steps(NativeSetupContext {
             layout: layout.clone(),
             client: client.clone(),
@@ -262,10 +277,11 @@ impl Core {
             }),
             on_progress: Some({
                 let events = events.clone();
-                Arc::new(move |done, total| {
-                    let _ = events.send(CoreEvent::SetupProgress(done, total));
+                Arc::new(move |progress| {
+                    let _ = events.send(CoreEvent::SetupProgress(progress));
                 })
             }),
+            stop_download: stop_download.clone(),
         }));
 
         let store = Store::new(
@@ -353,6 +369,8 @@ impl Core {
             engine,
             client,
             setup,
+            setup_turn: tokio::sync::Mutex::default(),
+            stop_download,
             store,
             account,
             updates,
@@ -423,6 +441,12 @@ impl Core {
     /// Checks everything and repairs what it can, unattended: the first-run path. Once every
     /// blocking step passes, the one-time first boot starts in the background.
     pub async fn run_setup_auto(self: &Arc<Self>) -> Vec<SetupStepStatus> {
+        let stops = self.stop_download.subscribe();
+        let given_up = || stops.has_changed().unwrap_or(false);
+        let _turn = self.setup_turn.lock().await;
+        if given_up() {
+            return self.setup.list();
+        }
         let results = self
             .setup
             .run_auto(
@@ -435,11 +459,21 @@ impl Core {
                 self.log_handler(),
             )
             .await;
-        if results.iter().filter(|r| r.blocking).all(|r| r.status == crate::setup::StepState::Pass) {
+        // Given up too late to stop it, it has only put a version on this PC that is not wanted now.
+        if !given_up() && results.iter().filter(|r| r.blocking).all(|r| r.status == crate::setup::StepState::Pass) {
+            // The version it was for is here and works: the next launch opens with it too.
+            self.device_prefs.keep();
             let core = self.clone();
             tokio::spawn(async move { core.start_background_provisioning().await });
         }
         results
+    }
+
+    /// Gives up the setup that is running, if one is, and stops its download. What has arrived is
+    /// kept, and the next download goes on from there. Past the download it runs to its end, but the
+    /// version it was for is neither saved as the one to open with nor started.
+    pub fn stop_download(&self) {
+        self.stop_download.send_modify(|times| *times += 1);
     }
 
     pub async fn run_setup_fix(&self, id: &str) -> Result<SetupStepStatus> {
@@ -452,7 +486,7 @@ impl Core {
     /// this PC. Someone updating from a release that never asked already has Android, so they are
     /// not asked; the version they have is saved as their choice instead.
     pub async fn android_choice_needed(&self) -> bool {
-        if self.device_prefs.chosen() {
+        if self.device_prefs.saved().is_some() {
             return false;
         }
         let present = match self.setup.steps().iter().find(|step| step.id == "sdk") {
@@ -603,6 +637,14 @@ impl Core {
         load_profile(&self.paths.android_root, profile.id()).is_ok_and(|profile| needs_download(&self.layout, &profile))
     }
 
+    /// About how many bytes setup would download for `profile`: 0 when it is on this PC.
+    pub fn download_size(&self, profile: ProfileId) -> u64 {
+        load_profile(&self.paths.android_root, profile.id())
+            .ok()
+            .filter(|profile| needs_download(&self.layout, profile))
+            .map_or(0, |profile| dependencies::download_size(&self.layout, &profile))
+    }
+
     /// Refused while the emulator is running; the returned state carries the reason.
     pub async fn device_set_profile(&self, profile: ProfileId) -> DeviceState {
         let running = self.current_device_state();
@@ -612,7 +654,11 @@ impl Core {
         }
         self.device_runtime().error = None;
         self.engine.set_profile(Some(profile.id().to_owned()));
-        self.device_prefs.set(profile);
+        if saves_at_once(self.device_prefs.saved(), profile, |profile| self.download_needed(profile)) {
+            self.device_prefs.set(profile);
+        } else {
+            self.device_prefs.try_out(profile);
+        }
         // Another device, with a one-time first boot of its own: setup starts it in the background
         // once the version is downloaded, as it did for the first one.
         self.provisioning_started.store(false, Ordering::SeqCst);
@@ -1345,4 +1391,20 @@ fn grpc_key_name(keycode: &str) -> Option<&'static str> {
         "KEYCODE_VOLUME_DOWN" => "AudioVolumeDown",
         _ => return None,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_version_still_to_be_downloaded_is_saved_at_once_only_when_nothing_else_works() {
+        use ProfileId::{Fast, Full, Openemu, Play};
+        let here = [Full, Openemu];
+        let missing = |profile: ProfileId| !here.contains(&profile);
+        assert!(saves_at_once(Some(Full), Openemu, missing), "on this PC already");
+        assert!(!saves_at_once(Some(Full), Play, missing), "the next launch can open Full");
+        assert!(saves_at_once(None, Play, missing), "a first launch");
+        assert!(saves_at_once(Some(Fast), Play, missing), "a first launch that picked again");
+    }
 }

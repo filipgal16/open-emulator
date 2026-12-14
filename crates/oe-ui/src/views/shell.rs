@@ -189,10 +189,7 @@ fn profile_menu(app: &App) -> Element<'_, Message> {
     items = items.push(
         container(super::quiet(
             t,
-            format!(
-                "Each version keeps its own device and apps. Switching downloads it the first time ({}) and needs the device stopped.",
-                ProfileId::Play.spec().download_hint
-            ),
+            "Each version keeps its own device and apps. Stop Android before switching. A version that isn’t on this PC yet is downloaded first, and you are asked before that.",
         ))
         .padding([6, 10]),
     );
