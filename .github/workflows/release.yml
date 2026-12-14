@@ -50,6 +50,10 @@ jobs:
 
       - run: cargo xtask dist
 
+      - name: The installer installs, updates and removes a working app
+        shell: pwsh
+        run: ./packaging/windows/check-installer.ps1 (Get-Item target/dist/open-emulator-Setup-*.exe)
+
       - name: Publish the release
         if: startsWith(github.ref, 'refs/tags/v')
         shell: bash
