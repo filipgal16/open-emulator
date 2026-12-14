@@ -9,10 +9,10 @@ image, without the phone apps an emulator has no use for. See [Our own Android](
 
 No terminal. Double-click, choose which Android you want, wait once, use Android.
 
-> **Status: 0.5.0 is the current release.** New in it: the first launch [asks which Android you
-> want](#first-run), Android [takes the shape of the window](#device) and is never stretched, every
-> start after the first takes seconds, and the app leaves any other emulator on the PC alone. Get it
-> from the [latest release](https://github.com/filipgal16/open-emulator/releases/latest).
+> **Status: 0.5.1 is the current release.** New in it: the app [shows Google's licence](#first-run)
+> and downloads nothing before you agree to it, switching to [another Android](#android-versions)
+> works again and downloads only what is missing, and quick starts no longer hang. Get it from the
+> [latest release](https://github.com/filipgal16/open-emulator/releases/latest).
 >
 > Since 0.3.0 the app is a Rust rewrite, which replaced the Electron app (0.2.0 and older). CI runs
 > the whole test suite on Windows and the `oe-vmm` tests on Linux, and both pass.
