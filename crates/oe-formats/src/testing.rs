@@ -6,7 +6,7 @@ use std::io::Write;
 use flate2::write::DeflateEncoder;
 use flate2::Compression;
 
-use crate::bytes::{put_u16le, put_u32le, put_u64le};
+use crate::bytes::{put_u16be, put_u16le, put_u32be, put_u32le, put_u64be, put_u64le};
 
 /// One member of a test archive.
 pub struct ZipFile<'a> {
@@ -123,6 +123,93 @@ pub fn make_zip(files: &[ZipFile], zip64: bool) -> Vec<u8> {
     put_u32le(&mut end, 16, if zip64 { 0xffffffff } else { offset as u32 });
     out.extend_from_slice(&end);
     out
+}
+
+/// A processor of a saved machine: the interrupts its controller has down as being handled and as
+/// waiting, and what the processor has been asked to look into.
+pub struct SavedProcessor<'a> {
+    pub handling: &'a [u8],
+    pub waiting: &'a [u8],
+    pub requests: u32,
+}
+
+/// A qcow2 disk with a snapshot of this name in it, as the emulator leaves a device's disks: one of
+/// them holds the saved machine as well, with these processors, and the others have `None`.
+///
+/// The clusters are the smallest there are and lie in the file in reverse, so a reader that expects
+/// the machine in one piece does not get away with it.
+pub fn snapshot_disk(snapshot: &str, processors: Option<&[SavedProcessor]>) -> Vec<u8> {
+    const CLUSTER: usize = 512;
+    const PER_TABLE: usize = CLUSTER / 8;
+    const DISK_SIZE: usize = 100_000;
+
+    fn section(machine: &mut Vec<u8>, number: u32, name: &str, instance: u32, version: u32, content: &[u8]) {
+        machine.push(4);
+        machine.extend(number.to_be_bytes());
+        machine.push(name.len() as u8);
+        machine.extend(name.as_bytes());
+        machine.extend(instance.to_be_bytes());
+        machine.extend(version.to_be_bytes());
+        machine.extend(content);
+        machine.push(0x7e);
+        machine.extend(number.to_be_bytes());
+    }
+
+    let mut machine = Vec::new();
+    if let Some(processors) = processors {
+        machine.extend(b"QEVM\0\0\0\x03");
+        for (i, processor) in (0u32..).zip(processors) {
+            let requests = [1u32.to_be_bytes(), processor.requests.to_be_bytes()].concat();
+            section(&mut machine, 3 * i + 1, "cpu_common", i, 1, &requests);
+            section(&mut machine, 3 * i + 2, "cpu", i, 12, &[0xc5; 3000]);
+            let mut controller = vec![0xab; 181];
+            controller[13..109].fill(0);
+            for (at, interrupts) in [(13, processor.handling), (77, processor.waiting)] {
+                for &interrupt in interrupts {
+                    // Eight numbers of 32 bits, each with its first byte last in what it counts.
+                    controller[at + usize::from(interrupt / 32) * 4 + 3 - usize::from(interrupt % 32 / 8)] |= 1 << (interrupt % 8);
+                }
+            }
+            section(&mut machine, 3 * i + 3, "apic", i, 3, &controller);
+        }
+        machine.resize(machine.len().next_multiple_of(CLUSTER) + 100, 0x11);
+    }
+
+    let data = machine.len().div_ceil(CLUSTER);
+    let tables = data.div_ceil(PER_TABLE);
+    let first = DISK_SIZE.div_ceil(CLUSTER * PER_TABLE);
+    let mut disk = vec![0; (3 + tables + data) * CLUSTER];
+    disk[..4].copy_from_slice(b"QFI\xfb");
+    put_u32be(&mut disk, 4, 3);
+    put_u32be(&mut disk, 20, CLUSTER.trailing_zeros());
+    put_u64be(&mut disk, 24, DISK_SIZE as u64);
+    put_u32be(&mut disk, 60, 2);
+    put_u64be(&mut disk, 64, CLUSTER as u64);
+
+    // The list of snapshots: an earlier one, then this one.
+    let mut at = CLUSTER;
+    for (id, name, size) in [("1", "earlier", 0), ("22", snapshot, machine.len())] {
+        put_u64be(&mut disk, at, 2 * CLUSTER as u64);
+        put_u32be(&mut disk, at + 8, (first + tables) as u32);
+        put_u16be(&mut disk, at + 12, id.len() as u16);
+        put_u16be(&mut disk, at + 14, name.len() as u16);
+        put_u32be(&mut disk, at + 36, 16);
+        put_u64be(&mut disk, at + 40, size as u64);
+        let names = [id, name].concat();
+        disk[at + 56..][..names.len()].copy_from_slice(names.as_bytes());
+        at = (at + 56 + names.len()).next_multiple_of(8);
+    }
+
+    // The snapshot's tables, and the machine from the first one that is all past the disk's end.
+    for table in 0..tables {
+        put_u64be(&mut disk, 2 * CLUSTER + (first + table) * 8, ((3 + table) * CLUSTER) as u64);
+    }
+    for (n, part) in machine.chunks(CLUSTER).enumerate() {
+        let offset = (3 + tables + data - 1 - n) * CLUSTER;
+        put_u64be(&mut disk, (3 + n / PER_TABLE) * CLUSTER + n % PER_TABLE * 8, offset as u64);
+        disk[offset..offset + part.len()].copy_from_slice(part);
+    }
+    disk
 }
 
 /// A stand-in APK: a zip with a manifest at its root, which is all bundle detection looks for.
