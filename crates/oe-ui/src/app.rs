@@ -141,8 +141,8 @@ pub enum Message {
     FilesQueued(Vec<InstallJob>),
     /// What opening a Google Play app's listing on the device came to.
     PlayGot(String, PlayGet),
-    /// A toast whose time is up, cleared if it is still the one showing.
-    ToastExpired(String),
+    /// A toast whose time is up, by its number, cleared if it is still the one showing.
+    ToastExpired(u64),
 
     // Settings
     Settings(SettingsState),
@@ -277,6 +277,8 @@ pub struct App {
     pub update: UpdateState,
     pub account: AccountUi,
     pub toast: Option<String>,
+    /// How many there have been: which one is showing, when two say the same.
+    toasts: u64,
     /// Store art, decoded from the cached files' bytes. The cache names files by a hash with no
     /// extension, and iced decides a file's format from its extension, so a path would not load.
     pub icons: HashMap<PathBuf, image::Handle>,
@@ -317,6 +319,7 @@ impl App {
             update: core.update_state(),
             account: AccountUi::default(),
             toast: None,
+            toasts: 0,
             icons: HashMap::new(),
             mapping: MappingUi { maps: core.keymaps(), macros: core.macros(), ..MappingUi::default() },
             core: core.clone(),
@@ -418,6 +421,21 @@ impl App {
             subscriptions.push(time::every(Duration::from_secs(3)).map(|_| Message::Mapping(MapMessage::PollForeground)));
         }
         Subscription::batch(subscriptions)
+    }
+
+    /// Says something in the strip at the top, for as long as it takes to read.
+    pub(crate) fn say(&mut self, note: impl Into<String>, seconds: u64) -> Task<Message> {
+        self.toast = Some(note.into());
+        self.toasts += 1;
+        let number = self.toasts;
+        Task::perform(tokio::time::sleep(Duration::from_secs(seconds)), move |()| Message::ToastExpired(number))
+    }
+
+    /// To the device's screen, because something has just happened there.
+    fn show_device(&mut self) -> Task<Message> {
+        self.workspace = Workspace::Device;
+        self.show_account = false;
+        self.report_viewport()
     }
 
     pub(crate) fn visible(&self) -> bool {
@@ -753,10 +771,7 @@ impl App {
                 },
                 Message::ScreenshotSaved,
             ),
-            Message::ScreenshotSaved(saved) => {
-                self.toast = saved.map(|path| format!("Screenshot saved to {path}"));
-                Task::none()
-            }
+            Message::ScreenshotSaved(saved) => saved.map_or_else(Task::none, |path| self.say(format!("Screenshot saved to {path}"), 10)),
             Message::ToggleTheater => {
                 self.theater = !self.theater;
                 match self.window {
@@ -923,16 +938,10 @@ impl App {
                 )
             }
             Message::PlayGot(_, outcome) => match outcome {
-                PlayGet::Opened => {
-                    self.workspace = Workspace::Device;
-                    self.show_account = false;
-                    let note = "Google Play is open on the device: press Install there. If Play asks, sign in to Google first.".to_owned();
-                    self.toast = Some(note.clone());
-                    Task::batch([
-                        self.report_viewport(),
-                        Task::perform(tokio::time::sleep(Duration::from_secs(15)), move |()| Message::ToastExpired(note.clone())),
-                    ])
-                }
+                PlayGet::Opened => Task::batch([
+                    self.show_device(),
+                    self.say("Google Play is open on the device: press Install there. If Play asks, sign in to Google first.", 15),
+                ]),
                 PlayGet::NoPlay => {
                     self.store.message = Some(NO_PLAY.to_owned());
                     Task::none()
@@ -946,8 +955,8 @@ impl App {
                     Task::none()
                 }
             },
-            Message::ToastExpired(note) => {
-                if self.toast.as_deref() == Some(note.as_str()) {
+            Message::ToastExpired(number) => {
+                if number == self.toasts {
                     self.toast = None;
                 }
                 Task::none()

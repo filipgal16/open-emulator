@@ -130,9 +130,8 @@ impl App {
             }
             let on = !self.mapping.maps.enabled;
             self.mapping.maps = self.core.keymaps_update(|maps| maps.enabled = on);
-            let note = if on { "Key mapping is on." } else { "Key mapping is off: keys type into Android." }.to_owned();
-            self.toast = Some(note.clone());
-            return Some(Task::perform(tokio::time::sleep(std::time::Duration::from_secs(4)), move |()| Message::ToastExpired(note.clone())));
+            let note = if on { "Key mapping is on." } else { "Key mapping is off: keys type into Android." };
+            return Some(self.say(note, 4));
         }
         if is_app_shortcut(code, modifiers) {
             return None;
