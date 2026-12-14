@@ -179,8 +179,20 @@ fn decode_entities(text: &str) -> String {
     text.replace("&lt;", "<").replace("&gt;", ">").replace("&quot;", "\"").replace("&apos;", "'").replace("&amp;", "&")
 }
 
+/// How far a listed package is from the one people should get, smaller being better: the channel it
+/// is published to (`channel-0` is stable, then beta, dev and canary), then whether Google has
+/// marked it obsolete.
+fn release_rank(package_block: &str) -> (u32, bool) {
+    let channel = attribute(package_block, "channelRef", "ref").and_then(|id| id.strip_prefix("channel-")?.parse().ok()).unwrap_or(0);
+    let opening = &package_block[..package_block.find('>').unwrap_or(0)];
+    (channel, opening.contains("obsolete=\"true\""))
+}
+
 pub fn parse_repository(xml: &str, host: HostOs, manifest_url: &str) -> ParsedRepository {
     let mut parsed = ParsedRepository::default();
+    // One package can be listed several times: its stable release, previews of the next one, and
+    // revisions since withdrawn, in any order. The best of them is the one to have.
+    let mut ranks: BTreeMap<String, (u32, bool)> = BTreeMap::new();
 
     for block in blocks(xml, "license") {
         let Some(id) = attribute(block, "license", "id") else { continue };
@@ -205,6 +217,11 @@ pub fn parse_repository(xml: &str, host: HostOs, manifest_url: &str) -> ParsedRe
         if url.is_empty() || sha1.is_empty() || size == 0 {
             continue;
         }
+        let rank = release_rank(block);
+        if ranks.get(path).is_some_and(|best| *best < rank) {
+            continue;
+        }
+        ranks.insert(path.to_owned(), rank);
 
         parsed.packages.insert(
             path.to_owned(),
@@ -326,6 +343,28 @@ mod tests {
     #[test]
     fn a_package_with_no_usable_archive_is_skipped_rather_than_half_parsed() {
         assert!(package(HostOs::Windows, "broken;no-archive").is_none());
+    }
+
+    /// Google's own list has the emulator twice, stable and preview, and some platforms with a
+    /// withdrawn revision. Which comes last is up to Google, so the order must not decide.
+    #[test]
+    fn the_stable_release_is_chosen_wherever_previews_and_withdrawn_revisions_are_listed() {
+        let entry = |channel: &str, obsolete: &str, file: &str| {
+            format!(
+                r#"<remotePackage path="emulator"{obsolete}><display-name>Emulator</display-name><uses-license ref="l"/><channelRef ref="{channel}"/>
+                <archives><archive><complete><size>10</size><checksum type="sha1">ab</checksum><url>{file}</url></complete></archive></archives></remotePackage>"#
+            )
+        };
+        let stable = entry("channel-0", "", "stable.zip");
+        let canary = entry("channel-3", "", "canary.zip");
+        let withdrawn = entry("channel-0", r#" obsolete="true""#, "withdrawn.zip");
+        for order in [[&stable, &canary, &withdrawn], [&canary, &withdrawn, &stable], [&withdrawn, &stable, &canary]] {
+            let xml = order.iter().map(|entry| entry.as_str()).collect::<String>();
+            let parsed = parse_repository(&xml, HostOs::Windows, MANIFEST_URL);
+            assert!(parsed.packages["emulator"].url.ends_with("/stable.zip"), "{}", parsed.packages["emulator"].url);
+        }
+        let parsed = parse_repository(&canary, HostOs::Windows, MANIFEST_URL);
+        assert!(parsed.packages["emulator"].url.ends_with("/canary.zip"), "a package with nothing better is still there");
     }
 
     #[test]
