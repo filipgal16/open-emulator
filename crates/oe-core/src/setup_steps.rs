@@ -12,6 +12,7 @@ use tokio::sync::watch;
 use oe_engine::acceleration::detect_acceleration;
 use oe_engine::client::OpenEmuClient;
 use oe_engine::download::{http_client, DownloadProgress, ProgressHandler};
+use oe_engine::engine::BoxFuture;
 use oe_engine::env_file::GuestProfile;
 use oe_engine::host::GuestTuning;
 use oe_engine::layout::{system_image_path, SdkLayout};
@@ -25,7 +26,7 @@ use crate::setup::{CheckResult, Step};
 use crate::{err, Result};
 
 pub type ProfileSource = Arc<dyn Fn() -> Result<GuestProfile> + Send + Sync>;
-pub type TuningSource = Arc<dyn Fn(&GuestProfile) -> GuestTuning + Send + Sync>;
+pub type TuningSource = Arc<dyn Fn(&GuestProfile) -> BoxFuture<'static, GuestTuning> + Send + Sync>;
 pub type ProgressSink = Arc<dyn Fn(Option<(u64, u64)>) + Send + Sync>;
 
 pub struct NativeSetupContext {
@@ -59,8 +60,11 @@ pub fn build_native_steps(context: NativeSetupContext) -> Vec<Step> {
 /// Setup can run before acceleration is enabled, and the core count depends on it. That is fine:
 /// at the first start the engine sees params that differ from the build's, rebuilds (it takes
 /// seconds), and the new ROM id drops any snapshot taken against the old one.
-fn params_for(context: &NativeSetupContext, profile: &GuestProfile) -> RomParams {
-    context.tuning.as_ref().map(|tuning| rom_params(&tuning(profile))).unwrap_or_default()
+async fn params_for(context: &NativeSetupContext, profile: &GuestProfile) -> RomParams {
+    match &context.tuning {
+        Some(tuning) => rom_params(&tuning(profile).await),
+        None => RomParams::default(),
+    }
 }
 
 async fn reboot_pending() -> bool {
@@ -164,7 +168,7 @@ async fn sdk_check(context: &NativeSetupContext) -> Result<CheckResult> {
         // Any build passes. An outdated one is rebuilt by the engine at the next start, the one
         // moment Android is known to be stopped; failing setup over it would lock the user out of
         // an app whose guest may be running right now.
-        let params = params_for(context, &current);
+        let params = params_for(context, &current).await;
         let sdk_root = layout.sdk_root.clone();
         let name = recipe.display_name.clone();
         let state = tokio::task::spawn_blocking(move || rom_state(&sdk_root, &recipe, None, params))
@@ -209,7 +213,7 @@ async fn sdk_fix(context: &NativeSetupContext, on_log: LogHandler) -> Result<()>
     // Our own ROM is built from the stock image just fetched. See design/openemu-rom.md.
     if let Some(recipe) = recipe {
         on_log(LogStream::Stdout, &format!("building {} from the {} image", recipe.display_name, recipe.base_tag));
-        let options = (layout.sdk_root.clone(), rom_key_dir(&layout.root), params_for(context, &current));
+        let options = (layout.sdk_root.clone(), rom_key_dir(&layout.root), params_for(context, &current).await);
         tokio::task::spawn_blocking(move || {
             let (sdk_root, key_dir, params) = options;
             let log_line = |line: &str| on_log(LogStream::Stdout, line);

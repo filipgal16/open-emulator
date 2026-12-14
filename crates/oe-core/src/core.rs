@@ -272,8 +272,16 @@ impl Core {
                 Arc::new(move || engine.profile())
             },
             tuning: Some({
-                let engine = engine.clone();
-                Arc::new(move |profile| engine.guest_tuning(profile))
+                let (engine, accelerated) = (engine.clone(), accelerated.subscribe());
+                Arc::new(move |profile| {
+                    let (engine, profile, mut accelerated) = (engine.clone(), profile.clone(), accelerated.clone());
+                    // With nothing to download, setup was here before the answer, and a ROM was
+                    // built for two processors and, at the first start, again for six.
+                    Box::pin(async move {
+                        let _ = accelerated.wait_for(Option::is_some).await;
+                        engine.guest_tuning(&profile)
+                    })
+                })
             }),
             on_progress: Some({
                 let events = events.clone();
