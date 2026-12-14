@@ -2,22 +2,21 @@
 //!
 //! The old `fetch_android.sh` piped `yes` into `sdkmanager --licenses`; it accepted every Google
 //! licence automatically, without ever showing one. `LICENSING.md` rests its whole argument on each
-//! user's machine accepting Google's licence, so here the text is shown and the acceptance is
-//! explicit.
+//! user agreeing to Google's licence, so setup shows the text, and nothing is downloaded before
+//! somebody has agreed to it (see `DependencyPlan::open_licenses`).
 //!
 //! The acceptance is recorded in the same format `sdkmanager` uses (a file per licence id under
 //! `<sdk>/licenses/`, containing the SHA-1 of the licence text), so the SDK directory stays
 //! interchangeable with a normally-installed one.
 
-use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use sha1::{Digest, Sha1};
 
 use crate::sdk::repository::SdkLicense;
-use crate::{fail, Result};
+use crate::{err, fail, Result};
 
-/// `sdkmanager` identifies an accepted licence by the SHA-1 of its exact text.
+/// `sdkmanager` identifies an accepted licence by the SHA-1 of its text, as [`SdkLicense`] has it.
 pub fn license_hash(text: &str) -> String {
     oe_formats::bytes::hex(&Sha1::digest(text.as_bytes()))
 }
@@ -52,9 +51,6 @@ pub fn is_accepted(sdk_root: &Path, license: &SdkLicense) -> Result<bool> {
 /// accepted over time, and overwriting would silently revoke consent to the others.
 pub fn record_acceptance(sdk_root: &Path, license: &SdkLicense) -> Result<()> {
     let file = license_file(sdk_root, &license.id)?;
-    if let Some(parent) = file.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
     let hash = license_hash(&license.text);
     let mut existing = recorded_hashes(&file);
     if existing.contains(&hash) {
@@ -62,33 +58,8 @@ pub fn record_acceptance(sdk_root: &Path, license: &SdkLicense) -> Result<()> {
     }
     existing.push(hash);
     // Leading newline matches the layout sdkmanager writes.
-    std::fs::write(&file, format!("\n{}\n", existing.join("\n")))?;
-    Ok(())
-}
-
-/// The licences that still need showing, given what has already been accepted.
-pub fn pending_licenses(
-    sdk_root: &Path,
-    licenses: &BTreeMap<String, SdkLicense>,
-    required_ids: &[String],
-) -> Result<Vec<SdkLicense>> {
-    let mut seen = Vec::new();
-    let mut pending = Vec::new();
-    for id in required_ids {
-        if seen.contains(id) {
-            continue;
-        }
-        seen.push(id.clone());
-        // A package referencing a licence the manifest does not carry cannot be lawfully accepted
-        // on the user's behalf, so it is surfaced rather than skipped.
-        let Some(license) = licenses.get(id) else {
-            fail!("the manifest references licence \"{id}\" but does not define it");
-        };
-        if !is_accepted(sdk_root, license)? {
-            pending.push(license.clone());
-        }
-    }
-    Ok(pending)
+    let noted = std::fs::create_dir_all(sdk_root.join("licenses")).and_then(|()| std::fs::write(&file, format!("\n{}\n", existing.join("\n"))));
+    noted.map_err(|error| err!("Could not note in {} that Google's licence was agreed to: {error}", file.display()))
 }
 
 /// Accepts every licence in the list. Call only once a person has actually agreed to them.
@@ -133,13 +104,11 @@ mod tests {
     }
 
     #[test]
-    fn only_unaccepted_licences_are_pending_and_an_undefined_one_is_surfaced() {
+    fn an_agreement_that_cannot_be_noted_down_says_where() {
         let root = tempfile::tempdir().unwrap();
-        let all = BTreeMap::from([("a".to_owned(), license("a", "A")), ("b".to_owned(), license("b", "B"))]);
-        accept_all(root.path(), &[license("a", "A")]).unwrap();
-        let pending = pending_licenses(root.path(), &all, &["a".into(), "b".into(), "b".into()]).unwrap();
-        assert_eq!(pending, vec![license("b", "B")]);
-        assert!(pending_licenses(root.path(), &all, &["missing".into()]).unwrap_err().0.contains("does not define it"));
+        std::fs::write(root.path().join("licenses"), "a file where the folder should be").unwrap();
+        let error = accept_all(root.path(), &[license("a", "A")]).unwrap_err();
+        assert!(error.0.starts_with("Could not note in ") && error.0.contains("licenses"), "{error}");
     }
 
     #[test]

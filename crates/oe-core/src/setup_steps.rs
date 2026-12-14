@@ -17,7 +17,9 @@ use oe_engine::env_file::GuestProfile;
 use oe_engine::host::GuestTuning;
 use oe_engine::layout::{system_image_path, SdkLayout};
 use oe_engine::rom_profile::{recipe_for_profile, rom_params};
-use oe_engine::sdk::dependencies::{download_dependencies, format_bytes, resolve_dependencies, unpack_dependencies, DependencyPlan};
+use oe_engine::sdk::dependencies::{download_dependencies, format_bytes, resolve_dependencies, unpack_dependencies, DependencyPlan, OpenLicense};
+use oe_engine::sdk::licenses::accept_all;
+use oe_engine::sdk::repository::SdkLicense;
 use oe_engine::{no_log, LogHandler, LogStream};
 use oe_formats::builder::{build_rom, rom_key_dir, rom_state, BuildOptions};
 use oe_formats::recipe::RomParams;
@@ -28,6 +30,7 @@ use crate::{err, Result};
 pub type ProfileSource = Arc<dyn Fn() -> Result<GuestProfile> + Send + Sync>;
 pub type TuningSource = Arc<dyn Fn(&GuestProfile) -> BoxFuture<'static, GuestTuning> + Send + Sync>;
 pub type ProgressSink = Arc<dyn Fn(Option<(u64, u64)>) + Send + Sync>;
+pub type LicenseSink = Arc<dyn Fn(Vec<OpenLicense>) + Send + Sync>;
 
 pub struct NativeSetupContext {
     pub layout: SdkLayout,
@@ -41,6 +44,10 @@ pub struct NativeSetupContext {
     /// both are 0 until its size is known. `None` once it has ended and what is left is this PC's
     /// own work. The bar and the way out of it belong to the first part only.
     pub on_progress: Option<ProgressSink>,
+    /// Puts the licences on screen that somebody has to agree to before the download starts.
+    pub on_licenses: LicenseSink,
+    /// What somebody has just agreed to, in the words that were on the screen.
+    pub agreed: Arc<watch::Sender<Vec<SdkLicense>>>,
     /// How often a stop was asked for. The next one stops the download, if there is one: see
     /// [`DOWNLOAD_STOPPED`]. Unpacking and building do not listen. They are over in a minute, and
     /// halfway they leave a mess.
@@ -249,10 +256,32 @@ async fn until_stopped<T>(
     downloaded
 }
 
-/// Downloads what `profile` needs and this PC does not have yet.
+/// Waits for somebody to agree to the licences the plan's packages come under, for as long as that
+/// takes, and notes it down. Nothing is asked when all of them are on record already.
+///
+/// The record decides, not the answer: agreeing to anything else leaves the question open.
+async fn until_agreed(context: &NativeSetupContext, plan: &DependencyPlan, on_log: &LogHandler) -> Result<()> {
+    let mut answers = context.agreed.subscribe();
+    loop {
+        let open = plan.open_licenses(&context.layout)?;
+        if open.is_empty() {
+            return Ok(());
+        }
+        for OpenLicense { license, packages } in &open {
+            on_log(LogStream::Stdout, &format!("waiting for somebody to agree to {}, for {}", license.id, packages.join(", ")));
+        }
+        (context.on_licenses)(open);
+        answers.changed().await.map_err(|_| err!("the question about Google's licence was never answered"))?;
+        let agreed = answers.borrow_and_update().clone();
+        accept_all(&context.layout.sdk_root, &agreed)?;
+    }
+}
+
+/// Downloads what `profile` needs and this PC does not have yet, once its licences are agreed to.
 async fn download_missing(context: &NativeSetupContext, profile: &GuestProfile, on_log: &LogHandler) -> Result<DependencyPlan> {
     let layout = &context.layout;
     let plan = resolve_dependencies(profile, &http_client()).await?.missing_from(layout);
+    until_agreed(context, &plan, on_log).await?;
     on_log(LogStream::Stdout, &format!("{} packages, {} total", plan.archives.len(), format_bytes(plan.total_bytes)));
     let on_progress = context.on_progress.clone().map(|sink| -> ProgressHandler {
         Arc::new(move |progress: &DownloadProgress| sink(Some((progress.bytes_done, progress.bytes_total))))
@@ -310,6 +339,7 @@ fn provisioned_step(context: Arc<NativeSetupContext>) -> Step {
 mod tests {
     use std::path::Path;
 
+    use oe_engine::sdk::repository::SdkArchive;
     use oe_engine::testing::FakeEngine;
 
     use super::*;
@@ -350,6 +380,8 @@ mod tests {
             profile: Arc::new(move || Ok(profile.clone())),
             tuning: None,
             on_progress: None,
+            on_licenses: Arc::new(|_| {}),
+            agreed: Arc::default(),
             stop_download: Arc::default(),
         })
     }
@@ -438,6 +470,8 @@ mod tests {
                     }
                 })
             }),
+            on_licenses: Arc::new(|_| {}),
+            agreed: Arc::default(),
             stop_download: stop.clone(),
         });
         // One asked for earlier, with nothing to stop, does not stop the next download.
@@ -458,6 +492,62 @@ mod tests {
         assert_eq!(until_stopped(&stop, late, async { Ok(7) }).await.unwrap_err().0, DOWNLOAD_STOPPED);
         let failed = until_stopped(&stop, late, async { Err::<(), _>(err!("no answer")) }).await;
         assert_eq!(failed.unwrap_err().0, "no answer", "what went wrong says more than that it was stopped");
+    }
+
+    #[tokio::test]
+    async fn a_download_waits_for_its_licence_and_asks_again_only_for_other_words() {
+        let dir = tempfile::tempdir().unwrap();
+        let words = |text: &str| SdkLicense { id: "terms".into(), text: text.into() };
+        let plan = |text: &str| {
+            let image = SdkArchive {
+                path: "emulator".into(),
+                display_name: "Android Emulator".into(),
+                url: "http://127.0.0.1:9/emulator.zip".into(),
+                size_bytes: 1,
+                sha1: "ab".into(),
+                license_id: Some("terms".into()),
+            };
+            DependencyPlan { archives: vec![image], licenses: vec![words(text)], total_bytes: 1 }
+        };
+        let asked = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let context = NativeSetupContext {
+            layout: SdkLayout::new(dir.path()),
+            client: OpenEmuClient::new(Arc::new(FakeEngine::new())),
+            profile: Arc::new(|| Ok(fast())),
+            tuning: None,
+            on_progress: None,
+            on_licenses: {
+                let asked = asked.clone();
+                Arc::new(move |open| asked.lock().unwrap().extend(open.into_iter().map(|open| (open.license.text, open.packages))))
+            },
+            agreed: Arc::default(),
+            stop_download: Arc::default(),
+        };
+        let question = |text: &str| (text.to_owned(), vec!["Android Emulator".to_owned()]);
+        let (first, log) = (plan("first words"), no_log());
+        let soon = std::time::Duration::from_millis(50);
+
+        // Agreed to before the question was asked: that was about something else.
+        context.agreed.send_replace(vec![words("first words")]);
+        let mut waiting = Box::pin(until_agreed(&context, &first, &log));
+        assert!(tokio::time::timeout(soon, &mut waiting).await.is_err(), "it waits");
+        context.agreed.send_replace(vec![words("older words")]);
+        assert!(tokio::time::timeout(soon, &mut waiting).await.is_err(), "and goes on waiting after the answer to another question");
+        assert_eq!(*asked.lock().unwrap(), [question("first words"), question("first words")]);
+        context.agreed.send_replace(vec![words("first words")]);
+        waiting.await.unwrap();
+
+        // The next download, also after the app was closed in between, asks nothing.
+        until_agreed(&context, &first, &log).await.unwrap();
+        assert_eq!(asked.lock().unwrap().len(), 2);
+
+        // Google says something new: that is another question, and a stop ends it with nothing noted.
+        let reworded = plan("new words");
+        let stop = watch::Sender::new(0);
+        let ask_then_stop = async { tokio::join!(until_stopped(&stop, |_| {}, until_agreed(&context, &reworded, &log)), async { stop.send_replace(1) }).0 };
+        assert_eq!(ask_then_stop.await.unwrap_err().0, DOWNLOAD_STOPPED);
+        assert_eq!(asked.lock().unwrap().last(), Some(&question("new words")));
+        assert_eq!(reworded.open_licenses(&context.layout).unwrap().len(), 1);
     }
 
     #[test]

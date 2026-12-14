@@ -1,5 +1,5 @@
-//! First run: which Android to download, the checks setup makes, the one long download, and what to
-//! do if something fails.
+//! First run: which Android to download, the checks setup makes, Google's licence, the one long
+//! download, and what to do if something fails.
 
 use iced::widget::{button, column, container, progress_bar, row, scrollable, text, Column};
 use iced::{Alignment, Element, Length};
@@ -14,6 +14,9 @@ use crate::theme::{self, Kind};
 pub fn view(app: &App) -> Element<'_, Message> {
     if let Some(picked) = app.setup.picking {
         return hero(app, choose_android(app, picked));
+    }
+    if !app.setup.licenses.is_empty() {
+        return hero(app, google_licenses(app));
     }
     let t = app.tokens;
     let setup = &app.setup;
@@ -46,7 +49,7 @@ pub fn view(app: &App) -> Element<'_, Message> {
                 icon(glyph, 16.0, color),
                 column![
                     text(step.label.clone()).size(theme::TEXT_MD).font(theme::SEMIBOLD).color(t.text),
-                    text(step.detail.clone()).size(theme::TEXT_SM).color(t.muted),
+                    text(step.detail.clone()).size(theme::TEXT_SM).color(t.muted).wrapping(text::Wrapping::WordOrGlyph),
                 ]
                 .spacing(2)
             ]
@@ -60,7 +63,8 @@ pub fn view(app: &App) -> Element<'_, Message> {
             .spacing(8)
             .align_y(Alignment::Center),
         text(headline).size(theme::DISPLAY).font(theme::HEADLINE).color(t.text),
-        text(detail).size(theme::TEXT_LG).color(if failed { t.danger } else { t.muted }),
+        // What failed can name a long path, which has no spaces to break a line at.
+        text(detail).size(theme::TEXT_LG).color(if failed { t.danger } else { t.muted }).wrapping(text::Wrapping::WordOrGlyph),
     ]
     .spacing(14)
     .max_width(520);
@@ -96,6 +100,33 @@ pub fn view(app: &App) -> Element<'_, Message> {
     }
 
     hero(app, card)
+}
+
+/// What Google gives the download out under, in full. The download waits here for somebody to agree
+/// to it, or to leave by the same way out the download has.
+fn google_licenses(app: &App) -> Column<'_, Message> {
+    let t = app.tokens;
+    let mut words = Column::new().spacing(14).width(Length::Fill);
+    let texts = app.setup.licenses.len();
+    for (at, open) in app.setup.licenses.iter().enumerate() {
+        // The second starts far below the first, so the first says that there is one.
+        let number = if texts > 1 { format!("Licence {} of {texts}: for", at + 1) } else { "For".to_owned() };
+        words = words.push(text(format!("{number} {}", open.packages.join(", "))).size(theme::TEXT_SM).font(theme::SEMIBOLD).color(t.text));
+        words = words.push(text(&open.license.text).size(theme::TEXT_SM).color(t.text_dim));
+    }
+    column![
+        row![icon(Icon::Brand, 20.0, t.text), text("open-emulator").size(theme::TEXT_LG).font(theme::SEMIBOLD).color(t.text)]
+            .spacing(8)
+            .align_y(Alignment::Center),
+        text("Google’s licence terms").size(theme::DISPLAY).font(theme::HEADLINE).color(t.text),
+        text("Android is downloaded straight from Google. Please read Google’s terms: the download starts once you agree to them.")
+            .size(theme::TEXT_LG)
+            .color(t.muted),
+        container(scrollable(words).height(300).spacing(12)).padding(16).width(Length::Fill).style(theme::panel(t)),
+        row![go(t, "Agree and download", Some(Message::AgreeToLicenses)), way_out(app)].spacing(8).align_y(Alignment::Center),
+    ]
+    .spacing(14)
+    .max_width(520)
 }
 
 /// Returns to the version in use before another was asked for, or, with none, to the question.

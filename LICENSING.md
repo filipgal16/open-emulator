@@ -27,9 +27,10 @@ runtime is Google's SDK emulator and Google's system images, and the Android SDK
 > incorporating a part of the SDK**.
 
 The product's whole runtime is "the SDK combined with other software". You do not redistribute it:
-each user's machine downloads it and accepts Google's licence, which is the arrangement every
-Android tooling vendor relies on. But "combine any part of the SDK with other software" is broad,
-and it is the single clause that stands between this and a product you can sell without worrying.
+each user downloads it from Google, after reading Google's licence in the app and agreeing to it,
+which is the arrangement every Android tooling vendor relies on. (Up to 0.5.0 the app downloaded it
+without showing the licence.) But "combine any part of the SDK with other software" is broad, and it
+is the single clause that stands between this and a product you can sell without worrying.
 
 **The three emulators that ship Google Play legally (BlueStacks, LDPlayer, Genymotion) all hold
 GMS certification agreements with Google.** That is a commercial negotiation, not something that
@@ -64,7 +65,7 @@ Measured from the licence manifests in the fetched SDK (`emulator/NOTICE.csv`):
 | **Android SDK emulator** | Apache-2.0 for Google's QEMU fork, but the package also contains **GPL-2.0-only** (`qemu`, `e2fs`), **GPL-2.0-or-later** (`ffmpeg`, `dtc`), **LGPL-3.0** (Qt 6 Core/Gui/Widgets/Svg), **LGPL-2.1** (glib), **LGPL-2.0** (bios) | You never redistribute it, so the copyleft obligations do not attach to you. The **SDK Terms** are the real constraint. |
 | **`default` system image** (the `fast` profile, and the base of `openemu`) | AOSP, Apache-2.0 upstream, but distributed by Google under `android-sdk-license` | Cleanest of the three. Apache-2.0 is fully sellable *if you build the image yourself*. |
 | **`google_apis` image** (the `full` profile) | `android-sdk-license` + **Google Mobile Services, proprietary** | Not redistributable. Commercial use needs an agreement with Google. |
-| **`google_apis_playstore`** (the `play` profile) | same, plus the Play Store | Same, and Play certification is explicitly a per-vendor agreement. |
+| **`google_apis_playstore`** (the `play` profile) | a licence of its own, `android-sdk-arm-dbt-license`: the SDK licence plus a paragraph 4.7 on running Arm apps. And the Play Store | Same, and Play certification is explicitly a per-vendor agreement. Paragraph 4.7 allows running Arm apps for developing and debugging apps only, so do not advertise this version for games before a lawyer has read it. |
 | **`openemu-compat`** (our ROM built *from* `google_apis`; `openemu` is the same recipe applied to the AOSP `default` image, which is a smaller version of the same question) | everything the `google_apis` row says, **plus** it is a modified copy of that image: apps removed, two files rewritten, vbmeta re-signed | The hardest case here, and **unresolved**. SDK Terms §3.3 forbid modifying or making derivative works of the SDK; this ROM is one, made on the user's machine from their own download and never redistributed. Fine to develop and measure with. Do not make it a shipped default, or sell a build that produces it, before a lawyer has read §3.3 against it. |
 | **F-Droid catalogue** | `fdroiddata` metadata is **AGPL-3.0**; the client code here is yours | You consume a public API and cache it locally; you do not run a modified F-Droid server, so AGPL §13 does not bite. Low risk, worth confirming. |
 | **The APKs users install** | whatever each app is under | Not your problem; you are a delivery mechanism, like any store. F-Droid's own `NonFreeAssets` flag already surfaces restricted ones, and the Store shows anti-features. |

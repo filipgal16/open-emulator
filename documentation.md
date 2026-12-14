@@ -107,13 +107,16 @@ that version's files and its Apps & features entry and keeps the shortcuts and t
 
 ### First run and the setup wizard
 
-The setup runner (in `oe-core`) is unattended and resumable. It works out what the machine already
-has, then:
+The setup runner (in `oe-core`) is resumable, and unattended but for one question. It works out what
+the machine already has, then:
 
 1. Checks acceleration (Windows Hypervisor Platform).
-2. Downloads the SDK pieces (the emulator, platform tools and the system image) resumably, checking
+2. Shows Google's licence for the SDK pieces it has to download, taken from the list that names them,
+   and waits until the user agrees to it. What was agreed to is noted in the SDK's `licenses/` folder
+   the way Google's `sdkmanager` does it, by the hash of the words, so each licence is asked about
+   once, and again when Google changes it. The download itself refuses to start without that note.
+3. Downloads the SDK pieces (the emulator, platform tools and the system image) resumably, checking
    each against Google's published SHA digests, and extracts them.
-3. Accepts the SDK licences recorded in the app's data folder.
 4. Creates the AVD from `android/config/avd_config.ini` and the chosen profile and device.
 5. Builds the open-emulator ROM from the stock image (see [The ROM](#the-rom)), for the profiles
    that use it.
@@ -372,8 +375,8 @@ Guest bring-up for **Android 11 (API 30)**, x86_64, on Google's SDK emulator, dr
 
 `oe-engine` owns it:
 
-- **SDK**: download, verify and extract the emulator, platform tools and the system image; record
-  licence acceptance.
+- **SDK**: download, verify and extract the emulator, platform tools and the system image; keep note
+  of which of Google's licences were agreed to, and download nothing under one that was not.
 - **AVDs**: create them from `android/config/avd_config.ini` plus the profile and device, and
   rewrite their config when settings change.
 - **adb**: a client for adb's socket protocol (device lists, shell, port forwards, sync), with
@@ -530,9 +533,9 @@ licences are permissive or offer a permissive choice; the list is in
 
 **The problem is what the app downloads on first run.** The runtime is Google's SDK emulator and
 Google's system images, and the Android SDK Terms §3.3 forbid combining "any part of the SDK" with
-other software or distributing software incorporating it. You do not redistribute it: each user's
-machine downloads it and accepts Google's licence, but the clause is broad, and it is the one thing
-standing between this and a product you can sell without worrying.
+other software or distributing software incorporating it. You do not redistribute it: each user
+downloads it from Google, after agreeing to Google's licence in the app. But the clause is broad, and
+it is the one thing standing between this and a product you can sell without worrying.
 
 BlueStacks, LDPlayer and Genymotion all ship Google Play under **GMS certification agreements with
 Google**. That is a commercial negotiation, not something that can be coded around.

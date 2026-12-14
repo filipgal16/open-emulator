@@ -12,27 +12,31 @@ use std::time::Duration;
 use crate::download::{download_all, no_answer, DigestAlgorithm, DownloadOptions, DownloadSpec, ProgressHandler};
 use crate::env_file::GuestProfile;
 use crate::layout::SdkLayout;
-use crate::sdk::repository::{parse_repository, sys_img_manifest_for, HostOs, SdkArchive, REPOSITORY_URL};
+use crate::sdk::licenses::is_accepted;
+use crate::sdk::repository::{parse_repository, sys_img_manifest_for, HostOs, SdkArchive, SdkLicense, REPOSITORY_URL};
 use crate::{err, fail, LogHandler, LogStream, Result};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DependencyPlan {
     pub archives: Vec<SdkArchive>,
-    /// Licence ids these packages require, for the acceptance step.
-    pub license_ids: Vec<String>,
+    /// The licences Google gives these packages out under.
+    pub licenses: Vec<SdkLicense>,
     pub total_bytes: u64,
 }
 
+/// A licence nobody has agreed to on this PC yet, and the packages that come under it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OpenLicense {
+    pub license: SdkLicense,
+    pub packages: Vec<String>,
+}
+
 impl DependencyPlan {
-    fn of(archives: Vec<SdkArchive>) -> DependencyPlan {
-        let mut license_ids: Vec<String> = Vec::new();
-        for id in archives.iter().filter_map(|a| a.license_id.clone()) {
-            if !license_ids.contains(&id) {
-                license_ids.push(id);
-            }
-        }
+    /// `licenses` may have more than these packages come under; the rest is left out.
+    fn of(archives: Vec<SdkArchive>, mut licenses: Vec<SdkLicense>) -> DependencyPlan {
+        licenses.retain(|license| archives.iter().any(|archive| archive.license_id.as_ref() == Some(&license.id)));
         let total_bytes = archives.iter().map(|a| a.size_bytes).sum();
-        DependencyPlan { archives, license_ids, total_bytes }
+        DependencyPlan { archives, licenses, total_bytes }
     }
 
     /// This plan without what is already on this PC: what there is to download.
@@ -42,7 +46,20 @@ impl DependencyPlan {
     /// from that folder for as long as Windows does, and Windows does not let a running program's
     /// folder be replaced.
     pub fn missing_from(self, layout: &SdkLayout) -> DependencyPlan {
-        DependencyPlan::of(self.archives.into_iter().filter(|archive| !is_installed(layout, &archive.path)).collect())
+        DependencyPlan::of(self.archives.into_iter().filter(|archive| !is_installed(layout, &archive.path)).collect(), self.licenses)
+    }
+
+    /// The licences somebody has to agree to before any of this is downloaded: those with no
+    /// agreement to these very words on record.
+    pub fn open_licenses(&self, layout: &SdkLayout) -> Result<Vec<OpenLicense>> {
+        let mut open = Vec::new();
+        for license in &self.licenses {
+            if !is_accepted(&layout.sdk_root, license)? {
+                let under_it = self.archives.iter().filter(|archive| archive.license_id.as_ref() == Some(&license.id));
+                open.push(OpenLicense { license: license.clone(), packages: under_it.map(|archive| archive.display_name.clone()).collect() });
+            }
+        }
+        Ok(open)
     }
 
     /// The room downloading and unpacking this still takes. An archive stays until it is unpacked,
@@ -120,17 +137,27 @@ pub fn plan_from_manifests(profile: &GuestProfile, main_xml: &str, sys_xml: &str
     let main = parse_repository(main_xml, host, REPOSITORY_URL);
     let sys = parse_repository(sys_xml, host, sys_img_manifest_for(image_tag));
 
-    let mut archives = Vec::new();
+    let (mut archives, mut licenses) = (Vec::new(), Vec::new());
     for coordinate in packages_of(profile) {
-        let source = if coordinate.starts_with("system-images;") { &sys.packages } else { &main.packages };
+        let source = if coordinate.starts_with("system-images;") { &sys } else { &main };
         // Naming the missing coordinate matters: "the download failed" sends someone to check
         // their network, when the real cause is a manifest that no longer carries this API level.
-        let Some(archive) = source.get(&coordinate) else {
+        let Some(archive) = source.packages.get(&coordinate) else {
             fail!("the SDK manifest has no package \"{coordinate}\" for {}", host.name());
         };
+        // Nobody can agree to a licence that cannot be shown, so one without its words is no
+        // reason to go on without it.
+        if let Some(id) = &archive.license_id {
+            let Some(license) = source.licenses.get(id) else {
+                fail!("the SDK manifest does not have the licence \"{id}\" that \"{coordinate}\" comes under");
+            };
+            if !licenses.contains(license) {
+                licenses.push(license.clone());
+            }
+        }
         archives.push(archive.clone());
     }
-    Ok(DependencyPlan::of(archives))
+    Ok(DependencyPlan::of(archives, licenses))
 }
 
 /// Which packages this profile needs, with URLs and digests resolved. The system image lives in a
@@ -198,8 +225,12 @@ fn no_room(needed: u64, free: Option<u64>, folder: &Path) -> Option<String> {
 /// it from.
 ///
 /// Nothing the app uses is touched, so this can be stopped at any point, by dropping it: what has
-/// arrived is kept, and the next download goes on from there.
+/// arrived is kept, and the next download goes on from there. It refuses to start while one of the
+/// plan's licences is [open](DependencyPlan::open_licenses): asking is the caller's part.
 pub async fn download_dependencies(layout: &SdkLayout, plan: &DependencyPlan, on_progress: Option<ProgressHandler>, on_log: LogHandler) -> Result<()> {
+    if !plan.open_licenses(layout)?.is_empty() {
+        fail!("Nobody has agreed to Google's licence yet, so nothing was downloaded.");
+    }
     if let Some(reason) = no_room(plan.room_needed(layout), free_space(&layout.root), &layout.root) {
         fail!("{reason}");
     }
@@ -460,6 +491,10 @@ mod tests {
         }
     }
 
+    fn license(id: &str, text: &str) -> SdkLicense {
+        SdkLicense { id: id.into(), text: text.into() }
+    }
+
     fn put(file: &Path, words: &str) {
         std::fs::create_dir_all(file.parent().unwrap()).unwrap();
         std::fs::write(file, words).unwrap();
@@ -470,12 +505,14 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let layout = SdkLayout::new(root.path());
         let image = "system-images;android-30;google_apis;x86_64";
-        let plan = DependencyPlan::of(vec![
+        let archives = vec![
             archive("platform-tools", "platform-tools.zip", 8),
             archive("emulator", "emulator.zip", 450),
             archive("platforms;android-30", "platform-30.zip", 50),
             archive(image, "x86_64-30.zip", 1400),
-        ]);
+        ];
+        let licenses = archives.iter().map(|archive| license(archive.license_id.as_ref().unwrap(), "words")).collect();
+        let plan = DependencyPlan::of(archives, licenses);
         let left = |plan: &DependencyPlan| plan.clone().missing_from(&layout).archives.into_iter().map(|a| a.path).collect::<Vec<_>>();
         assert_eq!(plan.clone().missing_from(&layout), plan, "a first install needs all of it");
 
@@ -486,7 +523,7 @@ mod tests {
         put(&layout.sdk_root.join("system-images/android-30/default/x86_64/system.img"), "img");
         assert_eq!(left(&plan), [image]);
         let switch = plan.clone().missing_from(&layout);
-        assert_eq!((switch.total_bytes, switch.license_ids.as_slice()), (1400, [format!("licence of {image}")].as_slice()));
+        assert_eq!((switch.total_bytes, switch.licenses), (1400, vec![license(&format!("licence of {image}"), "words")]));
 
         // A tool that has gone missing is fetched again, whatever else is there.
         std::fs::remove_file(&layout.emulator).unwrap();
@@ -495,6 +532,46 @@ mod tests {
         put(&layout.emulator, "emulator");
         put(&layout.sdk_root.join("system-images/android-30/google_apis/x86_64/system.img"), "img");
         assert!(left(&plan).is_empty());
+    }
+
+    /// Google's lists as the "Play Store" version finds them: its image comes under a licence of its
+    /// own, and both lists have the one for the rest.
+    #[tokio::test]
+    async fn nothing_is_downloaded_before_every_licence_it_comes_under_is_agreed_to() {
+        let entry = |path: &str, license: &str| {
+            format!(
+                r#"<remotePackage path="{path}"><display-name>Name of {path}</display-name><uses-license ref="{license}"/><archives><archive><complete>
+                <size>10</size><checksum type="sha1">ab</checksum><url>http://127.0.0.1:9/{license}.zip</url></complete></archive></archives></remotePackage>"#
+            )
+        };
+        let tools = ["platform-tools", "emulator", "platforms;android-30"].map(|path| entry(path, "sdk")).concat();
+        let main = format!(r#"<license id="sdk">All words</license><license id="preview">Not for these</license>{tools}"#);
+        let image = entry("system-images;android-30;google_apis_playstore;x86_64", "arm");
+        let sys = format!(r#"<license id="sdk">All words</license><license id="arm">Words for Arm</license>{image}"#);
+
+        let play = crate::env_file::load_profile(&Path::new(env!("CARGO_MANIFEST_DIR")).join("../../android"), "play").unwrap();
+        let plan = plan_from_manifests(&play, &main, &sys, HostOs::Windows).unwrap();
+        let root = tempfile::tempdir().unwrap();
+        let layout = SdkLayout::new(root.path());
+        let open = plan.open_licenses(&layout).unwrap();
+        assert_eq!(open.iter().map(|open| open.license.clone()).collect::<Vec<_>>(), [license("sdk", "All words"), license("arm", "Words for Arm")]);
+        assert_eq!(open[0].packages, ["Name of platform-tools", "Name of emulator", "Name of platforms;android-30"]);
+        assert_eq!(open[1].packages, ["Name of system-images;android-30;google_apis_playstore;x86_64"]);
+
+        // One of two is not enough.
+        crate::sdk::licenses::accept_all(&layout.sdk_root, &[license("sdk", "All words")]).unwrap();
+        assert_eq!(plan.open_licenses(&layout).unwrap(), open[1..]);
+        let refused = download_dependencies(&layout, &plan, None, crate::no_log()).await.unwrap_err();
+        assert!(refused.0.contains("agreed to Google's licence"), "{refused}");
+        assert!(!layout.root.join("downloads").exists());
+
+        crate::sdk::licenses::accept_all(&layout.sdk_root, &[license("arm", "Words for Arm")]).unwrap();
+        assert!(plan.open_licenses(&layout).unwrap().is_empty());
+        let reworded = plan_from_manifests(&play, &main.replace("All words", "All new words"), &sys, HostOs::Windows).unwrap();
+        assert_eq!(reworded.open_licenses(&layout).unwrap()[0].license, license("sdk", "All new words"), "other words are asked about again");
+
+        let unsaid = plan_from_manifests(&play, &main, &image, HostOs::Windows).unwrap_err();
+        assert!(unsaid.0.contains("does not have the licence \"arm\""), "{unsaid}");
     }
 
     #[test]
@@ -519,7 +596,7 @@ mod tests {
     fn a_drive_without_the_room_is_said_before_the_download_and_names_both_numbers() {
         let root = tempfile::tempdir().unwrap();
         let layout = SdkLayout::new(root.path());
-        let plan = DependencyPlan::of(vec![archive("emulator", "emulator.zip", 1_000_000)]);
+        let plan = DependencyPlan::of(vec![archive("emulator", "emulator.zip", 1_000_000)], vec![]);
         assert_eq!(plan.room_needed(&layout), 3_500_000);
         // What an earlier try left counts as room already taken.
         put(&layout.root.join("downloads").join("emulator.zip.part"), &"x".repeat(500_000));
@@ -579,7 +656,7 @@ mod tests {
         let downloads = layout.root.join("downloads");
         put(&downloads.join("x86_64-30_r10-windows.zip.part"), "stopped halfway");
         std::fs::write(downloads.join("x86_64-30_r16.zip"), make_zip(&[ZipFile::deflated("x86_64/system.img", b"img")], false)).unwrap();
-        let plan = DependencyPlan::of(vec![archive("system-images;android-30;google_apis;x86_64", "x86_64-30_r16.zip", 1)]);
+        let plan = DependencyPlan::of(vec![archive("system-images;android-30;google_apis;x86_64", "x86_64-30_r16.zip", 1)], vec![]);
         unpack_dependencies(&layout, &plan, crate::no_log()).await.unwrap();
         assert!(layout.sdk_root.join("system-images/android-30/google_apis/x86_64/system.img").exists());
         let left: Vec<_> = std::fs::read_dir(&downloads).unwrap().map(|e| e.unwrap().file_name()).collect();
