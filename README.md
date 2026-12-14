@@ -263,8 +263,8 @@ defined in `android/profiles/*.env`.
 | **open-emulator** | `openemu` | 11 | [Our own ROM](#our-own-android), built on your PC from Google's stock AOSP image: debloated, rebranded and re-signed. No Google Play. The default. | Derived from Apache-2.0 AOSP; see [`LICENSING.md`](LICENSING.md) |
 | **open-emulator Android (Google APIs)** | `openemu-compat` | 14 | [Our second ROM](#our-own-android), for games, built on your PC from Google's image with Google APIs. It runs apps made for ARM phones, and has Google Play Services for signing in, but no Play Store app. | Built from Google's image on your PC; personal use only |
 | **Fast** | `fast` | 11 | Plain stock Android (AOSP). Boots quickest. No Google Play. | Apache-2.0 upstream |
-| **Google apps** | `full` | 11 | Adds Google Play Services for apps that need them. No Play Store app. | Google proprietary; personal use only |
-| **Play Store** | `play` | 11 | Google Play built in. Slowest to start. | Google proprietary; personal use only |
+| **Google apps** | `full` | 11 | Adds Google Play Services for apps that need them. No Play Store app. Also runs apps made for ARM phones, older 32-bit ones included. | Google proprietary; personal use only |
+| **Play Store** | `play` | 11 | Google Play built in. Runs the same ARM apps. Slowest to start. | Google proprietary; personal use only |
 
 Every version marked "personal use only" contains Google Mobile Services, which cannot be
 redistributed. Read [`LICENSING.md`](LICENSING.md) before shipping anything based on one of them.

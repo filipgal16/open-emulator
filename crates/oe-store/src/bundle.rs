@@ -259,13 +259,15 @@ pub struct BundleSelection {
 }
 
 fn no_matching_abi_message(bundle_abis: &[&str]) -> String {
-    if bundle_abis.iter().all(|abi| abi.starts_with("arm")) {
-        return format!(
-            "This app is built for ARM phones, and this Android version can’t run those. Switch to “{}” in the Android version menu, then try again.",
-            ProfileId::OpenemuCompat.spec().label
-        );
+    if !bundle_abis.iter().all(|abi| abi.starts_with("arm")) {
+        return "This app is built for a different kind of phone, and this Android version can’t run it.".to_owned();
     }
-    "This app is built for a different kind of phone, and this Android version can’t run it.".to_owned()
+    // The Android made for such apps runs 64-bit ones only. Google's Android 11 runs both.
+    let (phones, runs_it) = if bundle_abis.contains(&"arm64-v8a") { ("ARM phones", ProfileId::OpenemuCompat) } else { ("older, 32-bit ARM phones", ProfileId::Full) };
+    format!(
+        "This app is built for {phones}, and this Android version can’t run those. Switch to “{}” in the Android version menu, then try again.",
+        runs_it.spec().label
+    )
 }
 
 /// Picks the APKs this guest should get.
@@ -439,6 +441,8 @@ mod tests {
         assert_eq!(translated.abi.as_deref(), Some("arm64-v8a"));
         let refused = select_apks(&apks, None, &abis("x86_64,x86")).unwrap_err();
         assert!(refused.0.contains("ARM phones") && refused.0.contains("open-emulator Android (Google APIs)"), "{refused}");
+        let old = select_apks(&sized(&[("base.apk", 10), ("config.armeabi_v7a.apk", 5)]), None, &abis("x86_64,arm64-v8a")).unwrap_err();
+        assert!(old.0.contains("32-bit ARM phones") && old.0.contains("“Google apps”"), "{old}");
         let mips = select_apks(&sized(&[("base.apk", 1), ("config.mips.apk", 1)]), None, &abis("x86_64")).unwrap_err();
         assert!(mips.0.contains("different kind of phone"));
     }
