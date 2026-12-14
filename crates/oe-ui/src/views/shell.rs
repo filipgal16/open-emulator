@@ -1,10 +1,10 @@
 //! The window's frame, Graphite's header: a full-width announcement strip over the navigation bar,
 //! then the page; and, beside the device, the bezel of device buttons.
 //!
-//! Every panel is in the flow, never floating: the version menu pushes the page down rather than
-//! covering it, so nothing is ever drawn over the device's screen.
+//! The version menu lies over the page. Pushing the page down, as it did, gave Android a display of
+//! another shape for as long as the menu was open, and whatever ran in it was laid out again.
 
-use iced::widget::{button, column, container, row, space, text, tooltip, Column};
+use iced::widget::{button, column, container, mouse_area, opaque, row, space, text, tooltip, Column, Stack};
 use iced::{Alignment, Color, Element, Length};
 use oe_core::device::EmuPhase;
 use oe_core::update::UpdatePhase;
@@ -34,11 +34,14 @@ pub fn view(app: &App) -> Element<'_, Message> {
         main = main.push(strip(app));
         main = main.push(navbar(app));
         main = main.push(hairline(app));
-        if app.profile_menu {
-            main = main.push(profile_menu(app));
-        }
     }
-    main = main.push(container(stage).width(Length::Fill).height(Length::Fill));
+    let mut page = Stack::new().width(Length::Fill).height(Length::Fill).push(container(stage).width(Length::Fill).height(Length::Fill));
+    if app.profile_menu && !app.theater {
+        // A click beside the menu closes it, and does nothing else.
+        page = page.push(mouse_area(space().width(Length::Fill).height(Length::Fill)).on_press(Message::ToggleProfileMenu));
+        page = page.push(profile_menu(app));
+    }
+    main = main.push(page);
 
     let mut body = row![main.width(Length::Fill)];
     if !app.show_account && (app.workspace == Workspace::Device || app.theater) {
@@ -194,7 +197,7 @@ fn profile_menu(app: &App) -> Element<'_, Message> {
         .padding([6, 10]),
     );
     // Under the bar, at the start of the content column, where its link is.
-    let menu = container(items).padding(8).max_width(560).style(theme::menu(t));
+    let menu = opaque(container(items).padding(8).max_width(560).style(theme::menu(t)));
     container(container(menu).max_width(theme::CONTENT_WIDTH).width(Length::Fill)).padding([8, 24]).center_x(Length::Fill).into()
 }
 
