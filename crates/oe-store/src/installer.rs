@@ -613,7 +613,8 @@ mod tests {
     }
 
     async fn finished(installer: &Installer, id: &str) -> InstallJob {
-        for _ in 0..500 {
+        // Half a minute: it takes a moment, but a PC busy with something else once took over five seconds.
+        for _ in 0..3000 {
             if let Some(job) = installer.jobs().into_iter().find(|job| job.id == id && job.state.is_finished()) {
                 return job;
             }
