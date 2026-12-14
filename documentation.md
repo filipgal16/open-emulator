@@ -89,7 +89,7 @@ stream, which is what lets the same logic be tested and driven without a GUI.
 |---|---|
 | **OS** | Windows 10 or 11, x64 |
 | **Virtualization** | Enabled in BIOS, and the Windows Hypervisor Platform turned on in Windows Features |
-| **Disk** | About 10 GB free. Installer is small; the SDK and system image are roughly 1.1 GB to download and grow with use |
+| **Disk** | About 10 GB free. Installer is small; the SDK and system image are roughly 1.1 GB to download (up to 1.9 GB for a version that includes Google software) and grow with use |
 | **RAM** | 8 GB workable, 16 GB comfortable |
 | **Network** | First run only; after setup the app works offline, except for the store |
 

@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, ERROR_CANCELLED, WAIT_OBJECT_0, WAIT_TIMEOUT};
-use windows_sys::Win32::Storage::FileSystem::GetShortPathNameW;
+use windows_sys::Win32::Storage::FileSystem::{GetDiskFreeSpaceExW, GetShortPathNameW};
 use windows_sys::Win32::System::Registry::{RegCloseKey, RegOpenKeyExW, HKEY, HKEY_LOCAL_MACHINE, KEY_READ};
 use windows_sys::Win32::System::Services::{
     CloseServiceHandle, OpenSCManagerW, OpenServiceW, QueryServiceStatus, SC_MANAGER_CONNECT, SERVICE_QUERY_STATUS,
@@ -51,6 +51,15 @@ fn short_path(path: &Path) -> Option<PathBuf> {
     let mut short = [0u16; 1024];
     let length = unsafe { GetShortPathNameW(long.as_ptr(), short.as_mut_ptr(), short.len() as u32) } as usize;
     (1..short.len()).contains(&length).then(|| PathBuf::from(OsString::from_wide(&short[..length])))
+}
+
+/// How many bytes this user can still write where `path` is, or will be: the folder itself need
+/// not exist yet.
+pub fn free_space(path: &Path) -> Option<u64> {
+    let folder = wide(path.ancestors().find(|folder| folder.is_dir())?);
+    let mut free = 0u64;
+    let answered = unsafe { GetDiskFreeSpaceExW(folder.as_ptr(), &mut free, std::ptr::null_mut(), std::ptr::null_mut()) } != 0;
+    answered.then_some(free)
 }
 
 /// One argument quoted the way `CommandLineToArgvW` and the C runtime read it back.

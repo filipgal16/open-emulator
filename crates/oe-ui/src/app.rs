@@ -85,8 +85,11 @@ pub enum Message {
     ConfirmAndroid,
     /// Leave setup for the version in use before another was asked for.
     SetupBack,
+    /// Back to the question which Android to download, on a first launch.
+    SetupChoose,
     AndroidChosen(DeviceState),
-    SetupDone(Vec<SetupStepStatus>),
+    /// Which run of setup, and how it ended.
+    SetupDone(u32, Vec<SetupStepStatus>),
     SetupRetry,
     SetupContinue,
     SetupDetails,
@@ -187,14 +190,20 @@ pub enum Message {
 #[derive(Default)]
 pub struct SetupUi {
     pub steps: Vec<SetupStepStatus>,
+    /// Counts the runs, so one that was given up cannot end the one after it.
+    run: u32,
     pub running: bool,
     pub finished: bool,
     pub show_details: bool,
     pub log: Vec<String>,
+    /// The download's bytes, done and in all, both 0 until its size is known. `None` when there
+    /// is no download, and so nothing to stop.
     pub progress: Option<(u64, u64)>,
     /// The first-launch question, which Android to download, is on screen with this version
     /// picked. Setup waits for the answer.
     pub picking: Option<ProfileId>,
+    /// What each version offered there would download, in the order of [`ProfileId::ALL`].
+    pub sizes: [u64; ProfileId::ALL.len()],
     /// The version in use when another was asked for that has to be downloaded first. The question
     /// above is asked again then, and this is what "Back to the app" goes back to. `None` on a
     /// first launch, which has nothing to go back to.
@@ -330,7 +339,7 @@ impl App {
         let mode = std::env::var("OPEN_EMULATOR_SETUP").unwrap_or_default();
         // A first launch asks which Android to download before setup fetches one.
         let setup = match mode.as_str() {
-            "check" | "skip" => perform(&core, |core| async move { core.run_setup_checks().await }, Message::SetupDone),
+            "check" | "skip" => perform(&core, |core| async move { core.run_setup_checks().await }, |results| Message::SetupDone(0, results)),
             _ => perform(&core, |core| async move { core.android_choice_needed().await }, Message::AndroidChoiceNeeded),
         };
         let mut app = app;
@@ -353,14 +362,12 @@ impl App {
             }
             "android" => {
                 app.ready = false;
-                app.setup.running = false;
-                app.setup.picking = Some(ProfileId::Openemu);
+                app.ask_android(ProfileId::Openemu);
                 Task::none()
             }
             "switch" => {
                 app.ready = false;
-                app.setup.running = false;
-                app.setup.picking = Some(ProfileId::Play);
+                app.ask_android(ProfileId::Play);
                 app.setup.back_to = Some(app.device.profile);
                 Task::none()
             }
@@ -421,6 +428,30 @@ impl App {
             subscriptions.push(time::every(Duration::from_secs(3)).map(|_| Message::Mapping(MapMessage::PollForeground)));
         }
         Subscription::batch(subscriptions)
+    }
+
+    /// Puts the question on screen which Android to use, with `picked` picked, and what each of
+    /// them would still download.
+    fn ask_android(&mut self, picked: ProfileId) {
+        self.setup.running = false;
+        self.setup.sizes = ProfileId::ALL.map(|profile| self.core.download_size(profile));
+        self.setup.picking = Some(picked);
+    }
+
+    /// Checks this PC, and downloads and builds what the version in use still needs.
+    fn run_setup(&mut self) -> Task<Message> {
+        self.setup.running = true;
+        self.setup.finished = false;
+        self.setup.run += 1;
+        let run = self.setup.run;
+        perform(&self.core, |core| async move { core.run_setup_auto().await }, move |results| Message::SetupDone(run, results))
+    }
+
+    /// Gives up the setup that is running, if one is. What it downloaded is kept.
+    fn give_up_setup(&mut self) {
+        self.core.stop_download();
+        self.setup.run += 1;
+        self.setup.running = false;
     }
 
     /// Says something in the strip at the top, for as long as it takes to read.
@@ -654,12 +685,11 @@ impl App {
 
             Message::AndroidChoiceNeeded(needed) => {
                 if needed || self.setup.picking.is_some() {
-                    self.setup.running = false;
                     // The default, open-emulator's own build, is picked to begin with.
-                    self.setup.picking.get_or_insert(ProfileId::Openemu);
+                    self.ask_android(self.setup.picking.unwrap_or(ProfileId::Openemu));
                     return Task::none();
                 }
-                perform(&self.core, |core| async move { core.run_setup_auto().await }, Message::SetupDone)
+                self.run_setup()
             }
             Message::PickAndroid(profile) => {
                 if self.setup.picking.is_some() {
@@ -682,20 +712,28 @@ impl App {
                 let Some(previous) = self.setup.back_to.take() else {
                     return Task::none();
                 };
+                self.give_up_setup();
                 self.setup.picking = None;
                 self.ready = true;
                 let shown = self.report_viewport();
                 if previous == self.device.profile {
                     return shown;
                 }
-                // The switch was made and the download failed: the version before it is still here.
+                // The switch was made, and the download failed or is not wanted after all: the
+                // version before it is still here.
                 Task::batch([shown, perform(&self.core, move |core| async move { core.device_set_profile(previous).await }, Message::Device)])
+            }
+            Message::SetupChoose => {
+                self.give_up_setup();
+                self.ask_android(self.device.profile);
+                Task::none()
             }
             Message::AndroidChosen(device) => {
                 let shown = self.set_device(device);
-                Task::batch([shown, perform(&self.core, |core| async move { core.run_setup_auto().await }, Message::SetupDone)])
+                Task::batch([shown, self.run_setup()])
             }
-            Message::SetupDone(results) => {
+            Message::SetupDone(run, _) if run != self.setup.run => Task::none(),
+            Message::SetupDone(_, results) => {
                 self.setup.running = false;
                 self.setup.finished = true;
                 for status in results {
@@ -711,11 +749,7 @@ impl App {
                 }
                 self.report_viewport()
             }
-            Message::SetupRetry => {
-                self.setup.running = true;
-                self.setup.finished = false;
-                perform(&self.core, |core| async move { core.run_setup_auto().await }, Message::SetupDone)
-            }
+            Message::SetupRetry => self.run_setup(),
             Message::SetupContinue => {
                 self.ready = true;
                 self.report_viewport()
@@ -742,12 +776,16 @@ impl App {
             }
             Message::SetProfile(profile) => {
                 self.profile_menu = false;
+                if profile == self.device.profile {
+                    return Task::none();
+                }
+                if self.device.busy || self.device.phase == EmuPhase::Running {
+                    return self.say(format!("Stop Android first, then choose “{}” again.", profile.spec().label), 12);
+                }
                 // A version that is not on this PC is a download of a gigabyte or more, so it is
-                // asked about first, on the screen the first launch asks on. While Android runs the
-                // switch is refused anyway, and the device screen says why.
-                let stopped = !self.device.busy && self.device.phase != EmuPhase::Running;
-                if stopped && self.core.download_needed(profile) {
-                    self.setup.picking = Some(profile);
+                // asked about first, on the screen the first launch asks on.
+                if self.core.download_needed(profile) {
+                    self.ask_android(profile);
                     self.setup.back_to = Some(self.device.profile);
                     self.ready = false;
                     return self.report_viewport();
@@ -1232,8 +1270,13 @@ impl App {
                 self.update = state;
                 Task::none()
             }
-            CoreEvent::SetupProgress(done, total) => {
-                self.setup.progress = Some((done, total));
+            CoreEvent::SetupProgress(progress) => {
+                let ended = progress.is_none() && self.setup.progress.is_some();
+                self.setup.progress = progress;
+                // What is left of the step takes a minute or two and has no bar of its own.
+                if let Some(step) = self.setup.steps.iter_mut().find(|step| ended && step.status == StepState::Running) {
+                    step.detail = "Everything is downloaded. Unpacking it and putting it together takes a minute or two.".into();
+                }
                 Task::none()
             }
             CoreEvent::MacroPlaying(id) => self.on_mapping(MapMessage::Playing(id)),

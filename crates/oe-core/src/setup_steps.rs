@@ -4,7 +4,10 @@
 //! checking for `tar.exe` are all gone: archives are unpacked here, natively. What is left is the
 //! work that was always the real cost: acceleration, the download, and the first boot.
 
+use std::future::Future;
 use std::sync::Arc;
+
+use tokio::sync::watch;
 
 use oe_engine::acceleration::detect_acceleration;
 use oe_engine::client::OpenEmuClient;
@@ -13,7 +16,7 @@ use oe_engine::env_file::GuestProfile;
 use oe_engine::host::GuestTuning;
 use oe_engine::layout::{system_image_path, SdkLayout};
 use oe_engine::rom_profile::{recipe_for_profile, rom_params};
-use oe_engine::sdk::dependencies::{acquire_dependencies, cleanup, format_bytes, resolve_dependencies};
+use oe_engine::sdk::dependencies::{download_dependencies, format_bytes, resolve_dependencies, unpack_dependencies, DependencyPlan};
 use oe_engine::{no_log, LogHandler, LogStream};
 use oe_formats::builder::{build_rom, rom_key_dir, rom_state, BuildOptions};
 use oe_formats::recipe::RomParams;
@@ -23,7 +26,7 @@ use crate::{err, Result};
 
 pub type ProfileSource = Arc<dyn Fn() -> Result<GuestProfile> + Send + Sync>;
 pub type TuningSource = Arc<dyn Fn(&GuestProfile) -> GuestTuning + Send + Sync>;
-pub type ProgressSink = Arc<dyn Fn(u64, u64) + Send + Sync>;
+pub type ProgressSink = Arc<dyn Fn(Option<(u64, u64)>) + Send + Sync>;
 
 pub struct NativeSetupContext {
     pub layout: SdkLayout,
@@ -33,9 +36,18 @@ pub struct NativeSetupContext {
     /// The tuning the engine will start a profile with: the engine's own, not a second
     /// derivation. `None` gives the ROM no facts rather than made-up ones.
     pub tuning: Option<TuningSource>,
-    /// Fires as bytes arrive, so the wizard's single bar tracks the real download.
+    /// Bytes done and in all, as they arrive, so the wizard's single bar tracks the real download;
+    /// both are 0 until its size is known. `None` once it has ended and what is left is this PC's
+    /// own work. The bar and the way out of it belong to the first part only.
     pub on_progress: Option<ProgressSink>,
+    /// How often a stop was asked for. The next one stops the download, if there is one: see
+    /// [`DOWNLOAD_STOPPED`]. Unpacking and building do not listen. They are over in a minute, and
+    /// halfway they leave a mess.
+    pub stop_download: Arc<watch::Sender<u64>>,
 }
+
+/// What the step says after a download was stopped. What has arrived is kept.
+pub const DOWNLOAD_STOPPED: &str = "The download was stopped. The next one goes on from where it was.";
 
 pub fn build_native_steps(context: NativeSetupContext) -> Vec<Step> {
     let context = Arc::new(context);
@@ -171,7 +183,7 @@ async fn sdk_check(context: &NativeSetupContext) -> Result<CheckResult> {
     Ok(CheckResult::fail(if have_emulator {
         format!("The {} system image is not downloaded yet", current.name)
     } else {
-        "Not downloaded yet (about 1.2 GB)".to_owned()
+        "Not downloaded yet".to_owned()
     }))
 }
 
@@ -185,19 +197,13 @@ async fn sdk_fix(context: &NativeSetupContext, on_log: LogHandler) -> Result<()>
         layout.emulator.exists() && layout.adb.exists() && system_image_path(layout, &base_tag, current.api_level).exists();
 
     if !have_base {
-        let plan = resolve_dependencies(&current, &http_client()).await?;
-        on_log(LogStream::Stdout, &format!("{} packages, {} total", plan.archives.len(), format_bytes(plan.total_bytes)));
-        let on_progress = context.on_progress.clone().map(|sink| -> ProgressHandler {
-            Arc::new(move |progress: &DownloadProgress| sink(progress.bytes_done, progress.bytes_total))
-        });
-        acquire_dependencies(layout, &plan, on_progress, on_log.clone(), false).await?;
-
-        // Only now, with every extraction done. Archives deleted earlier would make one failed
-        // extraction cost the whole download again.
-        let freed = cleanup(layout, false);
-        if freed.bytes_freed > 0 {
-            on_log(LogStream::Stdout, &format!("cleaned up {} of installation files", format_bytes(freed.bytes_freed)));
-        }
+        let report = |progress: Option<(u64, u64)>| {
+            if let Some(sink) = &context.on_progress {
+                sink(progress);
+            }
+        };
+        let plan = until_stopped(&context.stop_download, report, download_missing(context, &current, &on_log)).await?;
+        unpack_dependencies(layout, &plan, on_log.clone()).await?;
     }
 
     // Our own ROM is built from the stock image just fetched. See design/openemu-rom.md.
@@ -214,6 +220,41 @@ async fn sdk_fix(context: &NativeSetupContext, on_log: LogHandler) -> Result<()>
         .map_err(|error| err!("the ROM build stopped unexpectedly: {error}"))??;
     }
     Ok(())
+}
+
+/// Runs `download`, reported as something that can be stopped for as long as it lasts, and stops it
+/// when asked to.
+async fn until_stopped<T>(
+    stop: &watch::Sender<u64>,
+    report: impl Fn(Option<(u64, u64)>),
+    download: impl Future<Output = Result<T>>,
+) -> Result<T> {
+    // Listening before the first report, so a stop asked for the moment it is offered counts.
+    let mut asked = stop.subscribe();
+    report(Some((0, 0)));
+    let downloaded = tokio::select! {
+        biased;
+        _ = asked.changed() => Err(err!("{DOWNLOAD_STOPPED}")),
+        downloaded = download => downloaded,
+    };
+    report(None);
+    // Asked for just as it ended, while the screen still offered it.
+    if downloaded.is_ok() && asked.has_changed().unwrap_or(false) {
+        return Err(err!("{DOWNLOAD_STOPPED}"));
+    }
+    downloaded
+}
+
+/// Downloads what `profile` needs and this PC does not have yet.
+async fn download_missing(context: &NativeSetupContext, profile: &GuestProfile, on_log: &LogHandler) -> Result<DependencyPlan> {
+    let layout = &context.layout;
+    let plan = resolve_dependencies(profile, &http_client()).await?.missing_from(layout);
+    on_log(LogStream::Stdout, &format!("{} packages, {} total", plan.archives.len(), format_bytes(plan.total_bytes)));
+    let on_progress = context.on_progress.clone().map(|sink| -> ProgressHandler {
+        Arc::new(move |progress: &DownloadProgress| sink(Some((progress.bytes_done, progress.bytes_total))))
+    });
+    download_dependencies(layout, &plan, on_progress, on_log.clone()).await?;
+    Ok(plan)
 }
 
 fn provisioned_step(context: Arc<NativeSetupContext>) -> Step {
@@ -305,6 +346,7 @@ mod tests {
             profile: Arc::new(move || Ok(profile.clone())),
             tuning: None,
             on_progress: None,
+            stop_download: Arc::default(),
         })
     }
 
@@ -372,6 +414,46 @@ mod tests {
 
         touch(&system_image_path(&layout, "openemu", 30));
         assert!((sdk.check)().await.unwrap().pass);
+    }
+
+    #[tokio::test]
+    async fn a_download_can_be_stopped_from_the_moment_it_is_shown_and_the_step_says_so() {
+        let dir = tempfile::tempdir().unwrap();
+        let (stop, seen) = (Arc::new(watch::Sender::new(0)), Arc::new(std::sync::Mutex::new(Vec::new())));
+        let all = build_native_steps(NativeSetupContext {
+            layout: SdkLayout::new(dir.path()),
+            client: OpenEmuClient::new(Arc::new(FakeEngine::new())),
+            profile: Arc::new(|| Ok(fast())),
+            tuning: None,
+            on_progress: Some({
+                let (stop, seen) = (stop.clone(), seen.clone());
+                Arc::new(move |progress| {
+                    seen.lock().unwrap().push(progress);
+                    if progress.is_some() {
+                        stop.send_modify(|times| *times += 1);
+                    }
+                })
+            }),
+            stop_download: stop.clone(),
+        });
+        // One asked for earlier, with nothing to stop, does not stop the next download.
+        stop.send_modify(|times| *times += 1);
+        let error = step(&all, "sdk").fix.as_ref().unwrap()(no_log()).await.unwrap_err();
+        assert_eq!(error.0, DOWNLOAD_STOPPED);
+        assert_eq!(*seen.lock().unwrap(), [Some((0, 0)), None], "shown as something to stop, then as over");
+        assert!(!dir.path().join("sdk").exists());
+    }
+
+    #[tokio::test]
+    async fn a_stop_asked_for_as_the_download_ends_still_counts() {
+        let stop = watch::Sender::new(0);
+        let ask = || stop.send_modify(|times| *times += 1);
+        ask();
+        assert_eq!(until_stopped(&stop, |_| {}, async { Ok(7) }).await.unwrap(), 7, "asked for before there was anything to stop");
+        let late = |progress: Option<(u64, u64)>| if progress.is_none() { ask() };
+        assert_eq!(until_stopped(&stop, late, async { Ok(7) }).await.unwrap_err().0, DOWNLOAD_STOPPED);
+        let failed = until_stopped(&stop, late, async { Err::<(), _>(err!("no answer")) }).await;
+        assert_eq!(failed.unwrap_err().0, "no answer", "what went wrong says more than that it was stopped");
     }
 
     #[test]
