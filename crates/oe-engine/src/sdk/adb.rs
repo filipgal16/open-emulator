@@ -44,11 +44,6 @@ pub fn install_multiple_args(files: &[String]) -> Vec<String> {
     args
 }
 
-/// True when the guest has finished booting *and* its package manager will answer.
-pub fn is_boot_complete(boot_completed: Option<&str>, package_manager_ok: bool) -> bool {
-    boot_completed.map(str::trim) == Some("1") && package_manager_ok
-}
-
 #[derive(Clone)]
 pub struct Adb {
     binary: PathBuf,
@@ -184,22 +179,37 @@ impl Adb {
         self.devices().await.is_ok_and(|serials| serials.iter().any(|listed| listed == serial))
     }
 
-    /// Waits for `sys.boot_completed=1` *and* a package manager that answers.
+    /// Whether the guest has booted: `sys.boot_completed=1` *and* a package manager that answers.
+    /// `None` when there is no answer.
     ///
     /// The property alone is not enough: it flips before `pm` is ready, so an install fired the
-    /// moment it goes high fails with a package manager that is not up yet.
-    pub async fn wait_for_boot(&self, serial: &str, timeout: Duration, poll: Duration) -> bool {
+    /// moment it goes high fails with a package manager that is not up yet. And a guest that froze
+    /// with the property set still has it.
+    pub async fn booted(&self, serial: &str) -> Option<bool> {
+        let property = self.shell(serial, "getprop sys.boot_completed", no_log(), Duration::from_secs(15)).await.ok()?;
+        if !property.success() {
+            return None;
+        }
+        if !property.stdout.iter().any(|line| line.trim() == "1") {
+            return Some(false);
+        }
+        let pm = self.shell(serial, "pm path android", no_log(), Duration::from_secs(15)).await;
+        pm.is_ok_and(|pm| pm.success()).then_some(true)
+    }
+
+    /// Waits until the guest has [booted](Self::booted). When it has not in time: whether it said so
+    /// even once, or never answered at all.
+    pub async fn wait_for_boot(&self, serial: &str, timeout: Duration, poll: Duration) -> Option<bool> {
         let deadline = Instant::now() + timeout;
+        let mut heard = None;
         while Instant::now() < deadline {
-            if self.getprop(serial, "sys.boot_completed").await.as_deref().map(str::trim) == Some("1") {
-                let pm = self.shell(serial, "pm path android", no_log(), Duration::from_secs(15)).await;
-                if pm.is_ok_and(|pm| pm.success()) {
-                    return true;
-                }
+            match self.booted(serial).await {
+                Some(true) => return Some(true),
+                answer => heard = heard.or(answer),
             }
             tokio::time::sleep(poll).await;
         }
-        false
+        heard
     }
 
     /// Asks the emulator to shut itself down cleanly, so pending qcow2 writes are flushed.
@@ -252,6 +262,7 @@ impl Lines {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::sdk::adb_wire::fake::{exit, serve, stdout, Reply};
 
     fn lines(text: &[&str]) -> Vec<String> {
         text.iter().map(|s| (*s).to_owned()).collect()
@@ -279,12 +290,28 @@ mod tests {
         assert_eq!(parse_devices(&lines(&["List of devices attached", "localhost:5555\tdevice"])), vec!["localhost:5555"]);
     }
 
-    #[test]
-    fn boot_needs_the_property_and_a_package_manager_that_answers() {
-        assert!(is_boot_complete(Some("1"), true));
-        assert!(!is_boot_complete(Some("1"), false), "property high but pm silent is not booted");
-        assert!(!is_boot_complete(Some("0"), true));
-        assert!(!is_boot_complete(None, true));
-        assert!(is_boot_complete(Some("1\r"), true), "carriage returns do not defeat the comparison");
+    /// What [`Adb::wait_for_boot`] makes of a guest that says `property` and whose package manager
+    /// then says `packages`.
+    async fn boot_of(property: Reply, packages: Reply) -> Option<bool> {
+        let server = serve("emulator-5554\tdevice\n", move |service| match service {
+            "shell,v2,raw:getprop sys.boot_completed" => property.clone(),
+            "shell,v2,raw:pm path android" => packages.clone(),
+            other => panic!("asked {other}"),
+        })
+        .await;
+        let adb = Adb::new(PathBuf::from("no-adb"), Arc::new(ProcessRunner::new())).with_server_port(server.port);
+        adb.wait_for_boot("emulator-5554", Duration::from_millis(300), Duration::from_millis(20)).await
+    }
+
+    #[tokio::test]
+    async fn a_guest_has_booted_not_yet_or_says_nothing() {
+        let says = |text: &str, code: u8| Reply::Shell(vec![stdout(text), exit(code)]);
+        let offline = || Reply::Fail("device offline".into());
+        let packages = || says("package:/system/framework/framework-res.apk\n", 0);
+        assert_eq!(boot_of(says("1\r\n", 0), packages()).await, Some(true));
+        assert_eq!(boot_of(says("\n", 0), packages()).await, Some(false), "not set yet");
+        assert_eq!(boot_of(says("0\n", 0), packages()).await, Some(false));
+        assert_eq!(boot_of(offline(), packages()).await, None);
+        assert_eq!(boot_of(says("1\n", 0), says("cmd: Can't find service: package\n", 20)).await, None, "frozen, or not quite there");
     }
 }

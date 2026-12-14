@@ -377,7 +377,11 @@ Guest bring-up for **Android 11 (API 30)**, x86_64, on Google's SDK emulator, dr
 - **adb**: a client for adb's socket protocol (device lists, shell, port forwards, sync), with
   `adb.exe` only to start the server and for installs and pushes.
 - **Guest shell**: one persistent shell for taps, keys and text.
-- **Engine**: start (resuming a snapshot, or `cold`), stop, status, provision.
+- **Engine**: start (resuming a snapshot, or `cold`), stop, status, provision. Before a snapshot is
+  restored, the engine puts back the interrupts the emulator lost when it saved it
+  (`oe_formats::saved_machine`), or the guest would hang. Should one hang all the same, it is given
+  two minutes to show up in adb and two more to answer there, then the snapshot is dropped and the
+  guest boots from scratch.
 - **Screen mirror**: the fallback when there is no window to embed.
 - **Defender**: the opt-in exclusion described above.
 

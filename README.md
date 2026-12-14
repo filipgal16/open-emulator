@@ -379,8 +379,11 @@ queue, over a connection of its own, so a finger's release never overtakes its p
 mapped keys and a playing macro are each fingers of their own, so they can be down together.
 
 The emulator saves a snapshot as it closes, and the next start restores it in a few seconds
-instead of booting Android. Now and then a restore hangs. After a minute without an answer the app
-drops that snapshot and boots Android from scratch once, which keeps its apps and data.
+instead of booting Android. With Windows' hypervisor, the emulator can lose an interrupt that was
+just being delivered as it saved the snapshot, and an Android restored without it hangs: its disks,
+adb or the clock stand still. So before each such start the app looks through the saved processors
+and puts lost interrupts back. If a restored Android does not answer for two minutes all the same,
+the app drops that snapshot and boots Android from scratch once, which keeps its apps and data.
 
 For everything else the app talks to the guest through its own adb client, which speaks adb's
 socket protocol directly. It starts `adb.exe` only to start the adb server, to install apps and to
