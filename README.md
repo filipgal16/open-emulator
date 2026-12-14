@@ -210,8 +210,9 @@ banner at the top says what is left to do.
   - **Interface size**, which sets how large Android draws things (its density, in dpi).
   - **Show the emulator's own window**, off by default. When it's on, Android opens in the
     emulator's own window, with its toolbar down the side, instead of inside the app.
-- **Performance**: sliders for **Processor** cores and **Memory**. Next to them are this PC's
-  processors and memory, the graphics mode, and whether acceleration is working.
+- **Performance**: sliders for **Processor** cores (up to 6, the most the emulator can give
+  Android) and **Memory**. Next to them are this PC's processors and memory, the graphics mode, and
+  whether acceleration is working.
 - **Storage**: where Android is stored.
   - **Change folder** moves what is already there. Stop Android first.
   - **Free** deletes downloaded archives and temporary files. It never touches the installed SDK

@@ -536,7 +536,7 @@ pub fn recipe_hash(
     Ok(hex(&Sha256::digest(text.as_bytes())))
 }
 
-/// The emulator's own ceiling for `hw.cpu.ncore`.
+/// Far more than the emulator gives a guest: what is above it is not a core count.
 pub const MAX_ARM_CPU_CORES: u32 = 64;
 
 /// The params this recipe's edits actually read, checked, or `None` if it reads none. A param

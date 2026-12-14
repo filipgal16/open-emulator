@@ -7,6 +7,7 @@ use oe_core::core::SettingsState;
 use oe_core::settings::{DeviceId, ThemeChoice, DENSITY_MAX, DENSITY_MIN, DENSITY_STEP, RAM_MAX_MB, RAM_MIN_MB, RAM_STEP_MB};
 use oe_core::update::UpdatePhase;
 use oe_engine::defender::ExclusionState;
+use oe_engine::host::MAX_CORES;
 use oe_store::types::format_bytes;
 
 use super::{action, body, chip, empty, keys, megabytes, page_header, quiet, section};
@@ -152,11 +153,14 @@ fn performance<'a>(app: &'a App, state: &'a SettingsState) -> Element<'a, Messag
     let tuning = &state.tuning;
     let cores = app.settings.cores.unwrap_or(f64::from(tuning.cores));
     let ram = app.settings.ram.unwrap_or(f64::from(tuning.ram_mb));
-    let max_cores = f64::from(tuning.host_cpus.max(1));
+    let host_cores = f64::from(tuning.host_cpus.max(1));
+    let max_cores = host_cores.min(f64::from(MAX_CORES));
     let cores_advice = if !tuning.accelerated {
         "Without acceleration, more than two cores usually makes Android slower, not faster.".to_owned()
-    } else if cores >= max_cores {
+    } else if cores >= host_cores {
         "That is every core this PC has. Windows and Android will compete for them, and both get slower.".to_owned()
+    } else if cores >= max_cores {
+        format!("Uses {} of this PC's {}. The emulator cannot give Android more.", cores.round(), tuning.host_cpus)
     } else {
         format!("Uses {} of this PC's {}, leaving the rest for Windows.", cores.round(), tuning.host_cpus)
     };

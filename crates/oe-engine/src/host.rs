@@ -59,18 +59,19 @@ pub struct TuningOverrides {
     pub gpu_mode: Option<GpuMode>,
 }
 
-/// Cores.
-///
-/// A cold-boot sweep across 2/4/6/8/12/16 cores measured 28.0/25.1/26.5/24.9/24.1/25.0 seconds,
-/// so returns flatten after about 4 and the best point sits near 12. One core is left for the
-/// host.
+/// The most processors the emulator gives a guest. Asked for more, it says "Emulator does not
+/// support more than 6 cores" and gives six. A larger number would only be told to others: to the
+/// user in Settings, and to ARM games, which start a thread for each processor the ROM lists.
+pub const MAX_CORES: u32 = 6;
+
+/// Cores: all the emulator takes, with one left for the host. Cold boots gain little after four.
 fn choose_cores(cpus: u32, accelerated: bool) -> u32 {
     // Without acceleration every guest instruction is interpreted, and oversubscribing threads to
     // a software CPU loses to just using two.
     if !accelerated {
         return 2;
     }
-    cpus.saturating_sub(1).clamp(1, 12)
+    cpus.saturating_sub(1).clamp(1, MAX_CORES)
 }
 
 /// RAM: a measured constant, not a fraction of host memory.
@@ -99,7 +100,7 @@ fn choose_gpu_mode(facts: &HostFacts) -> GpuMode {
 
 pub fn tune_for_host(facts: &HostFacts, overrides: TuningOverrides) -> GuestTuning {
     GuestTuning {
-        cores: clamp_int(overrides.cores, 1, 32).unwrap_or_else(|| choose_cores(facts.cpus, facts.accelerated)),
+        cores: clamp_int(overrides.cores, 1, MAX_CORES).unwrap_or_else(|| choose_cores(facts.cpus, facts.accelerated)),
         ram_mb: clamp_int(overrides.ram_mb, 512, 16_384).unwrap_or_else(|| choose_ram_mb(facts.total_ram_mb, facts.accelerated)),
         gpu_mode: overrides.gpu_mode.unwrap_or_else(|| choose_gpu_mode(facts)),
         accel: facts.accelerated,
@@ -124,9 +125,9 @@ mod tests {
     }
 
     #[test]
-    fn a_core_is_left_for_the_host_and_the_count_is_capped_where_returns_flatten() {
-        assert_eq!(tune(HostFacts { cpus: 16, ..facts() }).cores, 12, "capped at 12");
-        assert_eq!(tune(HostFacts { cpus: 8, ..facts() }).cores, 7);
+    fn a_core_is_left_for_the_host_and_no_more_are_asked_for_than_the_emulator_gives() {
+        assert_eq!(tune(HostFacts { cpus: 16, ..facts() }).cores, 6);
+        assert_eq!(tune(HostFacts { cpus: 6, ..facts() }).cores, 5);
         assert_eq!(tune(HostFacts { cpus: 1, ..facts() }).cores, 1, "never zero");
     }
 
@@ -158,7 +159,7 @@ mod tests {
     fn overrides_win_but_are_clamped_rather_than_trusted() {
         let with = |overrides: TuningOverrides| tune_for_host(&facts(), overrides);
         assert_eq!(with(TuningOverrides { cores: Some(4.0), ..Default::default() }).cores, 4);
-        assert_eq!(with(TuningOverrides { cores: Some(9999.0), ..Default::default() }).cores, 32);
+        assert_eq!(with(TuningOverrides { cores: Some(9999.0), ..Default::default() }).cores, 6);
         assert_eq!(with(TuningOverrides { cores: Some(0.0), ..Default::default() }).cores, 1);
         assert_eq!(with(TuningOverrides { ram_mb: Some(100.0), ..Default::default() }).ram_mb, 512);
         assert_eq!(
