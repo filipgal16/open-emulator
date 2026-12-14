@@ -109,9 +109,11 @@ The workflow, on a Windows runner:
 2. Runs `cargo test --workspace`.
 3. Installs NSIS if the runner image lacks it.
 4. Runs `cargo xtask dist`.
-5. For tags, creates the GitHub release with the installer and `latest.yml` attached, and
+5. Installs the app from that installer, starts it, updates it while it is running and removes it
+   again, with `packaging/windows/check-installer.ps1`. If any of that fails, nothing is published.
+6. For tags, creates the GitHub release with the installer and `latest.yml` attached, and
    generated notes.
-6. Keeps both files as the workflow artifact `open-emulator-windows` for a week.
+7. Keeps both files as the workflow artifact `open-emulator-windows` for a week.
 
 Both release files matter:
 
