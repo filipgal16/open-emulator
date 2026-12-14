@@ -524,8 +524,33 @@ impl App {
             self.busy_since = None;
         }
         let became_live = device.phase != self.device.phase;
+        let answers = |device: &DeviceState| (device.phase == EmuPhase::Running && device.boot_completed, device.profile);
+        let another = answers(&device) != answers(&self.device);
+        let switched = device.profile != self.device.profile;
         self.device = device;
-        if became_live { Task::batch([self.report_viewport(), self.sync_mirror()]) } else { self.sync_mirror() }
+        let mut tasks = Vec::new();
+        if became_live {
+            tasks.push(self.report_viewport());
+        }
+        tasks.push(self.sync_mirror());
+        if another {
+            tasks.push(self.ask_device_again());
+        }
+        if switched {
+            // Each version has an amount of memory of its own, and the start screen says how much.
+            tasks.push(perform(&self.core, |core| async move { core.settings_state().await }, Message::Settings));
+        }
+        Task::batch(tasks)
+    }
+
+    /// Android came up, went away or was switched for another: what the Store, the apps and the
+    /// account page say about it was about another one.
+    fn ask_device_again(&self) -> Task<Message> {
+        Task::batch([
+            perform(&self.core, |core| async move { core.store_probe_guest(true).await }, Message::StoreState),
+            perform(&self.core, |core| async move { core.list_apps().await }, Message::Apps),
+            perform(&self.core, |core| async move { core.account_refresh(true).await }, Message::Account),
+        ])
     }
 
     fn select(&mut self, workspace: Workspace) -> Task<Message> {
@@ -763,8 +788,9 @@ impl App {
             Message::ToggleAccount => {
                 self.show_account = !self.show_account;
                 self.profile_menu = false;
+                // Asked afresh: the last thing done may have been signing in on the device.
                 let refresh = if self.show_account {
-                    perform(&self.core, |core| async move { core.account_refresh(false).await }, Message::Account)
+                    perform(&self.core, |core| async move { core.account_refresh(true).await }, Message::Account)
                 } else {
                     Task::none()
                 };
@@ -1134,8 +1160,16 @@ impl App {
             }
 
             Message::Account(state) => {
-                self.account.email = state.profile.email.clone().unwrap_or_default();
-                self.account.name = state.profile.display_name.clone();
+                // A field someone is typing in keeps what they typed. This arrives by itself too,
+                // when Android starts or stops.
+                let fields = |state: &AccountState| (state.profile.email.clone().unwrap_or_default(), state.profile.display_name.clone());
+                let (old, new) = (self.account.state.as_ref().map(fields).unwrap_or_default(), fields(&state));
+                if self.account.email == old.0 {
+                    self.account.email = new.0;
+                }
+                if self.account.name == old.1 {
+                    self.account.name = new.1;
+                }
                 self.account.state = Some(state);
                 Task::none()
             }
@@ -1144,8 +1178,8 @@ impl App {
                 Task::none()
             }
             Message::SaveEmail => {
-                let email = self.account.email.clone();
-                let state = self.core.account_set_email(Some(&email));
+                let state = self.core.account_set_email(Some(&self.account.email));
+                self.account.email = state.profile.email.clone().unwrap_or_default();
                 self.update(Message::Account(state))
             }
             Message::NameInput(value) => {
@@ -1153,8 +1187,8 @@ impl App {
                 Task::none()
             }
             Message::SaveName => {
-                let name = self.account.name.clone();
-                let state = self.core.account_set_display_name(&name);
+                let state = self.core.account_set_display_name(&self.account.name);
+                self.account.name = state.profile.display_name.clone();
                 self.update(Message::Account(state))
             }
             Message::PasswordInput(value) => {
@@ -1181,6 +1215,8 @@ impl App {
             }
             Message::SignOut => {
                 let state = self.core.account_sign_out();
+                self.account.email.clear();
+                self.account.name.clear();
                 self.update(Message::Account(state))
             }
             Message::BeginSignIn => perform(&self.core, |core| async move { core.account_begin_sign_in().await }, Message::FillDone),
