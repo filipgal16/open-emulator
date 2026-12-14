@@ -20,7 +20,8 @@ use oe_engine::host::{tune_for_host, HostFacts, TuningOverrides};
 use oe_engine::layout::{avd_dir, emulator_root, native_root, SdkLayout};
 use oe_engine::mirror::{EngineMirror, DEFAULT_INTERVAL};
 use oe_engine::profiles::ProfileId;
-use oe_engine::sdk::dependencies::{self, cleanup};
+use oe_engine::sdk::dependencies::{self, cleanup, OpenLicense};
+use oe_engine::sdk::repository::SdkLicense;
 use oe_engine::sdk::sdk_engine::{Performance, SdkEngine, SdkEngineOptions};
 use oe_engine::{CommandResult, LogHandler, LogStream};
 use oe_store::app_library::InstalledApp;
@@ -59,6 +60,9 @@ pub enum CoreEvent {
     /// The setup download's progress, in bytes, both 0 until its size is known. `None` once it has
     /// ended; only until then can it be [stopped](Core::stop_download).
     SetupProgress(Option<(u64, u64)>),
+    /// The setup download waits for somebody to [agree](Core::agree_to_licenses) to these licences
+    /// of Google's. It can be stopped meanwhile, like the download itself.
+    LicensesNeeded(Vec<OpenLicense>),
     /// The macro now playing, or `None` once playback ends or stops.
     MacroPlaying(Option<String>),
 }
@@ -167,6 +171,8 @@ pub struct Core {
     setup_turn: tokio::sync::Mutex<()>,
     /// How many setup runs were given up: see [`Core::stop_download`].
     stop_download: Arc<tokio::sync::watch::Sender<u64>>,
+    /// The licences somebody agreed to last: see [`Core::agree_to_licenses`].
+    agreed: Arc<tokio::sync::watch::Sender<Vec<SdkLicense>>>,
     store: Arc<Store>,
     account: Account,
     updates: Arc<UpdateService>,
@@ -264,6 +270,7 @@ impl Core {
         let client = OpenEmuClient::new(engine.clone() as Arc<dyn AndroidEngine>);
 
         let stop_download = Arc::new(tokio::sync::watch::Sender::new(0));
+        let agreed = Arc::new(tokio::sync::watch::Sender::new(Vec::new()));
         let setup = SetupRunner::new(build_native_steps(NativeSetupContext {
             layout: layout.clone(),
             client: client.clone(),
@@ -289,6 +296,13 @@ impl Core {
                     let _ = events.send(CoreEvent::SetupProgress(progress));
                 })
             }),
+            on_licenses: {
+                let events = events.clone();
+                Arc::new(move |open| {
+                    let _ = events.send(CoreEvent::LicensesNeeded(open));
+                })
+            },
+            agreed: agreed.clone(),
             stop_download: stop_download.clone(),
         }));
 
@@ -379,6 +393,7 @@ impl Core {
             setup,
             setup_turn: tokio::sync::Mutex::default(),
             stop_download,
+            agreed,
             store,
             account,
             updates,
@@ -482,6 +497,12 @@ impl Core {
     /// version it was for is neither saved as the one to open with nor started.
     pub fn stop_download(&self) {
         self.stop_download.send_modify(|times| *times += 1);
+    }
+
+    /// The person at this PC agreed to these licences of Google's, which were on the screen. Setup
+    /// notes it down, and the download that waited for it starts.
+    pub fn agree_to_licenses(&self, licenses: Vec<SdkLicense>) {
+        self.agreed.send_replace(licenses);
     }
 
     pub async fn run_setup_fix(&self, id: &str) -> Result<SetupStepStatus> {

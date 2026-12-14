@@ -52,7 +52,7 @@ another version later downloads only that version's system image, 0.6 to 1.6 GB.
 
 ## First run
 
-Double-click, pick an Android, and wait. There is no terminal involved.
+Double-click, pick an Android, agree to Google's licence, and wait. There is no terminal involved.
 
 **The first launch asks which Android to download.** The list is the same as the
 [Android menu](#android-versions): what each version is, roughly what it downloads, and which ones
@@ -67,8 +67,11 @@ Setup then checks three things and fixes what it can:
    setup turns it on, and Windows asks for permission. Windows needs a restart to finish turning it
    on, and setup tells you so. Setup carries on without acceleration, because the emulator can fall
    back to running in software, only much more slowly.
-2. **Android system image.** Downloads the emulator and Google's stock system image. The download
-   resumes after an interruption, and each file is checked against the digest Google publishes.
+2. **Android system image.** Shows Google's licence for what this version still has to download, and
+   waits until you agree to it; nothing is downloaded before. You are asked once, and again only if
+   Google changes the words or a version comes under another licence, as "Play Store" does. Then it
+   downloads the emulator and Google's stock system image. The download resumes after an
+   interruption, and each file is checked against the digest Google publishes.
    For the default version, setup then builds [our own Android](#our-own-android) from that image,
    on your PC. This is the only step setup waits for.
 3. **Preparing your device.** Setup creates the device, and Android boots once from cold and saves
@@ -88,8 +91,8 @@ Settings → Storage. What is already downloaded moves to the new folder instead
 again, and the change takes effect when the app restarts.
 
 If something fails, the setup screen says what failed and offers **Try again**. **Choose another
-version** goes back to the question; it is also there while the download runs. **Details** shows
-the step list and the full log. Nothing already downloaded is fetched twice.
+version** goes back to the question; it is also there beside Google's licence and while the download
+runs. **Details** shows the step list and the full log. Nothing already downloaded is fetched twice.
 
 ---
 

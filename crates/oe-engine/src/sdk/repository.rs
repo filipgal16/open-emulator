@@ -179,6 +179,30 @@ fn decode_entities(text: &str) -> String {
     text.replace("&lt;", "<").replace("&gt;", ">").replace("&quot;", "\"").replace("&apos;", "'").replace("&amp;", "&")
 }
 
+/// A licence's words the way Google's `sdkmanager` takes them from the list: a paragraph is one line,
+/// its words one space apart. The hash of exactly this is what it notes down of a licence somebody
+/// agreed to, and a screen can break such lines where it needs to.
+fn tidy(text: &str) -> String {
+    let mut before = None;
+    let text: Vec<char> = text
+        .chars()
+        .filter(|&c| {
+            let follows_space = before.is_some_and(is_xml_space);
+            before = Some(c);
+            !(follows_space && matches!(c, ' ' | '\t'))
+        })
+        .collect();
+    let mut tidy = String::with_capacity(text.len());
+    for (at, &c) in text.iter().enumerate() {
+        let alone = (at == 0 || text[at - 1] != '\n') && text.get(at + 1) != Some(&'\n');
+        let c = if c == '\n' && alone { ' ' } else { c };
+        if c != ' ' || !tidy.ends_with(' ') {
+            tidy.push(c);
+        }
+    }
+    tidy.trim_matches(is_xml_space).to_owned()
+}
+
 /// How far a listed package is from the one people should get, smaller being better: the channel it
 /// is published to (`channel-0` is stable, then beta, dev and canary), then whether Google has
 /// marked it obsolete.
@@ -198,10 +222,7 @@ pub fn parse_repository(xml: &str, host: HostOs, manifest_url: &str) -> ParsedRe
         let Some(id) = attribute(block, "license", "id") else { continue };
         let Some(gt) = block.find('>') else { continue };
         let text = &block[gt + 1..block.len() - "</license>".len()];
-        parsed.licenses.insert(
-            id.to_owned(),
-            SdkLicense { id: id.to_owned(), text: decode_entities(text.trim_matches(is_xml_space)) },
-        );
+        parsed.licenses.insert(id.to_owned(), SdkLicense { id: id.to_owned(), text: tidy(&decode_entities(text)) });
     }
 
     for block in blocks(xml, "remotePackage") {
@@ -381,6 +402,13 @@ mod tests {
         let parsed = parse_repository(XML, HostOs::Windows, MANIFEST_URL);
         assert_eq!(parsed.licenses.len(), 2);
         assert_eq!(parsed.licenses["android-sdk-license"].text, "Terms and Conditions & such <here>");
+    }
+
+    #[test]
+    fn a_licences_paragraphs_are_one_line_each_as_sdkmanager_reads_them() {
+        let xml = "<license id=\"l\">\n  Terms  and\n  Conditions \n\n\t1. Be kind &amp;  \n   patient.\n</license>";
+        let parsed = parse_repository(xml, HostOs::Windows, MANIFEST_URL);
+        assert_eq!(parsed.licenses["l"].text, "Terms and Conditions \n\n1. Be kind & patient.");
     }
 
     #[test]

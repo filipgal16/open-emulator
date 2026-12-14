@@ -16,6 +16,7 @@ use oe_core::setup::{SetupStepStatus, StepState};
 use oe_core::update::{UpdatePhase, UpdateState};
 use oe_engine::defender::ExclusionState;
 use oe_engine::profiles::ProfileId;
+use oe_engine::sdk::dependencies::OpenLicense;
 use oe_store::app_library::InstalledApp;
 use oe_store::types::{AppDetail, InstallJob, InstallState, PlayGet, SourceId, StoreApp, StoreShelf, StoreState};
 use tokio::sync::mpsc::UnboundedReceiver;
@@ -87,6 +88,8 @@ pub enum Message {
     SetupBack,
     /// Back to the question which Android to download, on a first launch.
     SetupChoose,
+    /// Google's licences on the screen are agreed to: the download may start.
+    AgreeToLicenses,
     AndroidChosen(DeviceState),
     /// Which run of setup, and how it ended.
     SetupDone(u32, Vec<SetupStepStatus>),
@@ -199,6 +202,8 @@ pub struct SetupUi {
     /// The download's bytes, done and in all, both 0 until its size is known. `None` when there
     /// is no download, and so nothing to stop.
     pub progress: Option<(u64, u64)>,
+    /// Google's licences on screen, which the download waits for somebody to agree to.
+    pub licenses: Vec<OpenLicense>,
     /// The first-launch question, which Android to download, is on screen with this version
     /// picked. Setup waits for the answer.
     pub picking: Option<ProfileId>,
@@ -442,6 +447,7 @@ impl App {
     fn run_setup(&mut self) -> Task<Message> {
         self.setup.running = true;
         self.setup.finished = false;
+        self.setup.licenses.clear();
         self.setup.run += 1;
         let run = self.setup.run;
         perform(&self.core, |core| async move { core.run_setup_auto().await }, move |results| Message::SetupDone(run, results))
@@ -452,6 +458,7 @@ impl App {
         self.core.stop_download();
         self.setup.run += 1;
         self.setup.running = false;
+        self.setup.licenses.clear();
     }
 
     /// Says something in the strip at the top, for as long as it takes to read.
@@ -751,6 +758,11 @@ impl App {
             Message::SetupChoose => {
                 self.give_up_setup();
                 self.ask_android(self.device.profile);
+                Task::none()
+            }
+            Message::AgreeToLicenses => {
+                let shown = std::mem::take(&mut self.setup.licenses);
+                self.core.agree_to_licenses(shown.into_iter().map(|open| open.license).collect());
                 Task::none()
             }
             Message::AndroidChosen(device) => {
@@ -1322,6 +1334,13 @@ impl App {
                 // What is left of the step takes a minute or two and has no bar of its own.
                 if let Some(step) = self.setup.steps.iter_mut().find(|step| ended && step.status == StepState::Running) {
                     step.detail = "Everything is downloaded. Unpacking it and putting it together takes a minute or two.".into();
+                }
+                Task::none()
+            }
+            CoreEvent::LicensesNeeded(open) => {
+                // Not the question of a setup that was given up as it asked.
+                if self.setup.running {
+                    self.setup.licenses = open;
                 }
                 Task::none()
             }
