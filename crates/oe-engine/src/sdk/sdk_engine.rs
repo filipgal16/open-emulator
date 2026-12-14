@@ -56,9 +56,12 @@ const DEVICE_POLL: Duration = Duration::from_millis(1000);
 /// How long a guest found running is given to answer adb before it is adopted: one restored from
 /// its snapshot a moment ago may not be listed yet.
 const ADOPT_WAIT: Duration = Duration::from_secs(60);
-/// How long a restore is given to show its device in adb. One that works takes about four seconds.
-/// One that hangs, as a few do although the emulator says the snapshot loaded, never shows it.
-const RESTORE_WAIT: Duration = Duration::from_secs(60);
+/// How long a restore is given to show its device in adb, and how long that device is then given to
+/// answer. One that works takes about four seconds for both, but took 24 with its files not in
+/// Windows' cache. One that hangs, although the emulator says the snapshot loaded, never shows it,
+/// or comes back frozen and never answers. That is rare now that [`SdkEngine::mend_snapshot`] looks
+/// first, so the wait is long: given up on too early, a slow PC would boot from scratch every time.
+const RESTORE_WAIT: Duration = Duration::from_secs(120);
 /// The same for a boot from scratch. Generous, because a first boot from a slow disk is slow: from
 /// a USB stick it took eight minutes to boot fully, and giving up at five left a guest that was
 /// about to finish.
@@ -786,7 +789,10 @@ impl SdkEngine {
         // variable), and the emulator hands the guest the public half from its own home. Without
         // a copy there, Android never trusts adb, which then sees the device `offline` for good.
         if let Some(profile) = std::env::var_os("USERPROFILE") {
-            let _ = std::fs::copy(PathBuf::from(profile).join(".android").join("adbkey.pub"), emulator_home.join("adbkey.pub"));
+            let key = PathBuf::from(profile).join(".android").join("adbkey.pub");
+            if let Err(error) = std::fs::copy(&key, emulator_home.join("adbkey.pub")) {
+                self.log(&format!("Android may refuse adb: its key {} could not be copied ({error})", key.display()));
+            }
         }
         let began = Instant::now();
         let launched = spawn_detached(&emulator, options)?;
@@ -811,25 +817,15 @@ impl SdkEngine {
             };
             let refused = said.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).refused_snapshot;
             match found {
-                Some(serial) => break serial,
+                Some(serial) => {
+                    restoring &= !refused;
+                    break serial;
+                }
                 // It is booting from scratch instead, which takes as long as it takes.
                 None if restoring && refused && !ended => restoring = false,
-                // Whatever is wrong with this snapshot would be wrong at every later start too.
                 None if restoring => {
                     let what = if ended { "closed the emulator".to_owned() } else { format!("hung: no device after {}s", wait.as_secs()) };
-                    self.log(&format!("restoring the snapshot {what}; dropping it and booting from scratch"));
-                    self.stop_within(on_log, HUNG_EXIT_GRACE).await;
-                    // Windows can hold on to the files of a process for a moment after ending it.
-                    let deadline = Instant::now() + Duration::from_secs(10);
-                    while let Err(error) = self.drop_snapshot(&avd_name) {
-                        if Instant::now() >= deadline {
-                            // Not worth failing the start over: the next one is from scratch either way.
-                            self.log(&format!("could not delete the snapshot: {error}"));
-                            break;
-                        }
-                        tokio::time::sleep(Duration::from_millis(250)).await;
-                    }
-                    return Ok(Attempt::RetryCold);
+                    return Ok(self.give_up_restore(&avd_name, &what, on_log).await);
                 }
                 None if ended => return closed("Android started"),
                 None => return done_failing("the emulator started but no adb device appeared"),
@@ -843,12 +839,23 @@ impl SdkEngine {
             self.record_pid(&avd_name, qemu);
         }
 
-        let booted = tokio::select! {
-            booted = self.adb().wait_for_boot(&serial, boot_wait(tuning.accel), BOOT_POLL) => booted,
-            () = self.launch_ended(&avd_name) => return closed("Android finished booting"),
-        };
-        if !booted {
-            return done_failing("Android did not finish booting");
+        loop {
+            let wait = if restoring { RESTORE_WAIT } else { boot_wait(tuning.accel) };
+            let (booted, ended) = tokio::select! {
+                booted = self.adb().wait_for_boot(&serial, wait, BOOT_POLL) => (booted, false),
+                () = self.launch_ended(&avd_name) => (None, true),
+            };
+            match booted {
+                Some(true) => break,
+                // It is booting from scratch instead, without a word about it.
+                Some(false) if restoring => restoring = false,
+                None if restoring => {
+                    let what = if ended { "closed the emulator".to_owned() } else { format!("hung: no answer from {serial} in {}s", wait.as_secs()) };
+                    return Ok(self.give_up_restore(&avd_name, &what, on_log).await);
+                }
+                None if ended => return closed("Android finished booting"),
+                _ => return done_failing("Android did not finish booting"),
+            }
         }
 
         // Timed, because the quick start is the point of the snapshot, and the emulator does not
@@ -872,6 +879,24 @@ impl SdkEngine {
             }
         }
         Ok(Attempt::Done(ok(vec![format!("adb_device={serial}"), "boot_completed=1".into()])))
+    }
+
+    /// Closes a guest that did not come back from its snapshot, and drops the snapshot: whatever is
+    /// wrong with it would be wrong at every later start too.
+    async fn give_up_restore(&self, avd_name: &str, what: &str, on_log: LogHandler) -> Attempt {
+        self.log(&format!("restoring the snapshot {what}; dropping it and booting from scratch"));
+        self.stop_within(on_log, HUNG_EXIT_GRACE).await;
+        // Windows can hold on to the files of a process for a moment after ending it.
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while let Err(error) = self.drop_snapshot(avd_name) {
+            if Instant::now() >= deadline {
+                // Not worth failing the start over: the next one is from scratch either way.
+                self.log(&format!("could not delete the snapshot: {error}"));
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
+        Attempt::RetryCold
     }
 
     /// Stops the guest: asked first, ended only if it will not go.
@@ -1058,7 +1083,7 @@ impl SdkEngine {
         // One found running rather than started here may still be booting. Settings written to it
         // would be lost, and the snapshot would be of a half-started Android.
         let accelerated = (self.shared.options.accelerated)();
-        if !self.adb().wait_for_boot(&serial, boot_wait(accelerated), BOOT_POLL).await {
+        if self.adb().wait_for_boot(&serial, boot_wait(accelerated), BOOT_POLL).await != Some(true) {
             return failed("Android did not finish booting");
         }
 
