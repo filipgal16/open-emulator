@@ -15,6 +15,7 @@ use std::time::{Duration, Instant};
 use oe_formats::builder::{build_rom, read_manifest, rom_key_dir, rom_paths, rom_state, BuildOptions};
 use oe_formats::bytes::{js_is_space, split_lines};
 use oe_formats::recipe::RomRecipe;
+use oe_formats::saved_machine::put_back_lost_interrupts;
 use oe_formats::time::now_iso8601;
 use tokio::process::Child;
 
@@ -559,6 +560,21 @@ impl SdkEngine {
         }
     }
 
+    /// Puts back what the emulator lost when it saved this AVD, without which the guest would hang
+    /// as it is restored. See [`oe_formats::saved_machine`].
+    fn mend_snapshot(&self, avd_name: &str) {
+        let Ok(files) = std::fs::read_dir(avd_dir(self.layout(), avd_name)) else { return };
+        for disk in files.flatten().map(|file| file.path()).filter(|path| path.extension().is_some_and(|extension| extension == "qcow2")) {
+            let file = std::fs::File::options().read(true).write(true).open(&disk);
+            match file.map_err(oe_formats::Error::from).and_then(|mut file| put_back_lost_interrupts(&mut file, SNAPSHOT)) {
+                // Nothing was lost, or this is one of the disks the guest itself is not saved in.
+                Ok(None | Some(0)) => {}
+                Ok(Some(lost)) => self.log(&format!("the snapshot was saved in the middle of {lost} interrupt(s): put them back")),
+                Err(error) => self.log(&format!("could not check the snapshot in {}: {error}", disk.display())),
+            }
+        }
+    }
+
     fn current_rom_id(&self, recipe: &RomRecipe) -> Option<String> {
         read_manifest(&rom_paths(&self.layout().sdk_root, recipe).image_dir).map(|manifest| manifest.rom_id)
     }
@@ -704,6 +720,9 @@ impl SdkEngine {
 
         let has_snapshot = self.has_snapshot(&avd_name);
         let use_snapshot = !cold && has_snapshot && tuning.accel;
+        if use_snapshot {
+            self.mend_snapshot(&avd_name);
+        }
         let device = self.device()?;
         let args = emulator_args(&EmulatorArgsInput {
             avd_name: &avd_name,
@@ -1575,6 +1594,30 @@ mod tests {
         assert_eq!(emulator_error("ERROR        | The emulator hardware cannot load snapshot: default_boot"), Some("The emulator hardware cannot load snapshot: default_boot"));
         assert_eq!(emulator_error("WARNING      | Please update the emulator"), None);
         assert_eq!(emulator_error("WHPX on Windows 10.0.26300 detected."), None);
+    }
+
+    #[test]
+    fn what_was_lost_when_the_guest_was_saved_is_put_back_before_it_is_restored() {
+        use oe_formats::testing::{snapshot_disk, SavedProcessor};
+        let saved = |handling: &[u8], waiting: &[u8], requests| snapshot_disk(SNAPSHOT, Some(&[SavedProcessor { handling, waiting, requests }]));
+        let dir = tempfile::tempdir().unwrap();
+        let said = Arc::new(Mutex::new(Vec::new()));
+        let mut options = options_in(dir.path(), Settings::default());
+        options.on_log = Some(Arc::new({
+            let said = said.clone();
+            move |line: &str| said.lock().unwrap().push(line.to_owned())
+        }));
+        let engine = SdkEngine::new(options);
+        let (avd, _) = booted_avd(dir.path(), &engine, &openemu());
+        // Every disk has the snapshot. One of them has the guest itself.
+        std::fs::write(avd.join("cache.img.qcow2"), saved(&[34], &[40], 0)).unwrap();
+        std::fs::write(avd.join("userdata-qemu.img.qcow2"), snapshot_disk(SNAPSHOT, None)).unwrap();
+        for _ in 0..2 {
+            engine.mend_snapshot(&openemu().avd_name);
+            assert!(std::fs::read(avd.join("cache.img.qcow2")).unwrap() == saved(&[], &[34, 40], 2));
+        }
+        let said = said.lock().unwrap();
+        assert!(matches!(&said[..], [once] if once.contains("in the middle of 1 interrupt")), "{said:?}");
     }
 
     #[test]

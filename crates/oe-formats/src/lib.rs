@@ -22,6 +22,7 @@ pub mod qemu_args;
 pub mod recipe;
 pub mod recipe_compat;
 pub mod recipes;
+pub mod saved_machine;
 pub mod testing;
 pub mod time;
 pub mod wallpaper;
