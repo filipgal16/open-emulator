@@ -26,7 +26,8 @@ function Invoke-Installer([string] $arguments) {
 # The app with its window open, other than the copy `$before`. It has to stay open for a while, too.
 function Wait-App([int] $before) {
     foreach ($second in 1..60) {
-        $app = Get-Process $name -ErrorAction SilentlyContinue | Where-Object { $_.Id -ne $before -and $_.MainWindowHandle -ne 0 }
+        # By its title: from its first moment the app has another window, which has none and shows nothing.
+        $app = Get-Process $name -ErrorAction SilentlyContinue | Where-Object { $_.Id -ne $before -and $_.MainWindowTitle -eq $name }
         if ($app) {
             if ($app.WaitForExit(5000)) { throw "the app closed by itself with code $($app.ExitCode)" }
             return $app
@@ -46,7 +47,7 @@ Write-Host "installed $version"
 
 Start-Process "$folder\$name.exe"
 $first = Wait-App 0
-Write-Host "started, with the window `"$($first.MainWindowTitle)`""
+Write-Host 'started, and opened its window'
 
 Invoke-Installer '--updated /S --force-run'
 if (-not $first.HasExited) { throw 'the copy that was running is still running after the update' }
