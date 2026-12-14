@@ -3,6 +3,7 @@
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
+use oe_engine::host::MAX_CORES;
 use oe_engine::sdk::dependencies::size_of;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -118,7 +119,7 @@ pub fn sanitize(raw: &Value) -> Settings {
         theme: field("theme").and_then(|v| serde_json::from_value(v.clone()).ok()).unwrap_or_default(),
         download_root: sanitize_root(field("downloadRoot")),
         device: field("device").and_then(Value::as_str).and_then(DeviceId::parse).unwrap_or_default(),
-        cores: clamp_number(field("cores"), 1, 32),
+        cores: clamp_number(field("cores"), 1, MAX_CORES),
         ram_mb: clamp_number(field("ramMb"), 1024, 16_384),
         density: clamp_number(field("density"), 120, 640),
         emulator_window: field("emulatorWindow").and_then(Value::as_bool).unwrap_or(false),
@@ -302,7 +303,7 @@ mod tests {
         }));
         assert_eq!(settings.theme, ThemeChoice::System);
         assert_eq!(settings.device, DeviceId::Pixel5);
-        assert_eq!(settings.cores, Some(32));
+        assert_eq!(settings.cores, Some(MAX_CORES));
         assert_eq!(settings.ram_mb, Some(3000));
         assert_eq!(settings.density, Some(120));
         assert_eq!(settings.download_root, None, "only an absolute folder is a place to download to");
