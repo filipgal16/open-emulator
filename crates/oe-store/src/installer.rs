@@ -499,9 +499,32 @@ async fn bundle_in(path: &Path) -> Result<Option<AppBundle>> {
     }
 }
 
+/// Android's own names for why it refused an app, and what each means to the person installing it.
+const REFUSALS: [(&str, &str); 6] = [
+    ("INSTALL_FAILED_VERSION_DOWNGRADE", "A newer version of this app is already installed. Remove that one first, then install this one"),
+    ("INSTALL_FAILED_UPDATE_INCOMPATIBLE", "The copy of this app already installed is signed by someone else. Remove that one first, then install this one"),
+    ("INSTALL_FAILED_OLDER_SDK", "This app needs a newer Android than this one"),
+    (
+        "INSTALL_FAILED_NO_MATCHING_ABIS",
+        "This app is built for a different kind of phone, and this Android version can’t run it. In the Android version menu, “open-emulator Android (Google APIs)” runs apps for ARM phones, and “Google apps” the older, 32-bit ones too",
+    ),
+    ("INSTALL_FAILED_MISSING_SPLIT", "Part of this app is missing from the file. It takes an .xapk or .apks file with every part in it"),
+    ("INSTALL_FAILED_INSUFFICIENT_STORAGE", "There is not enough free space on the device for this app"),
+];
+
+/// Why an install failed: in plain words where Android gave a reason with a name, and the name
+/// after them for whoever looks it up. Otherwise adb's own line.
+pub fn failure_detail(result: &CommandResult, command: &str) -> String {
+    let line = failure_line(result, command);
+    match REFUSALS.iter().find(|(name, _)| line.contains(name)) {
+        Some((name, plain)) => format!("{plain}. ({name})"),
+        None => line,
+    }
+}
+
 /// The one line of adb's output worth showing. "fail" rather than "failure": adb's own wording is
 /// "failed to install" and "INSTALL_FAILED_…".
-pub fn failure_detail(result: &CommandResult, command: &str) -> String {
+fn failure_line(result: &CommandResult, command: &str) -> String {
     let worth = |line: &&String| {
         let lower = line.to_lowercase();
         ["fail", "error", "not allowed", "invalid", "denied"].iter().any(|word| lower.contains(word))
@@ -676,7 +699,12 @@ mod tests {
         let (fetch, _) = downloader(b"", None);
         let installer = installer(dir.path(), engine, fetch);
         let job = finished(&installer, &installer.enqueue(local(&apk)).id).await;
-        assert!(job.error.unwrap().contains("INSTALL_FAILED_OLDER_SDK"));
+        assert_eq!(job.error.as_deref(), Some("This app needs a newer Android than this one. (INSTALL_FAILED_OLDER_SDK)"));
+        assert_eq!(failure_detail(&failed("Failure [INSTALL_FAILED_ODD_THING]"), "adb install"), "Failure [INSTALL_FAILED_ODD_THING]");
+        let arm = failure_detail(&failed("Failure [INSTALL_FAILED_NO_MATCHING_ABIS: res=-113]"), "adb install");
+        for runs_arm in [oe_engine::profiles::ProfileId::OpenemuCompat, oe_engine::profiles::ProfileId::Full] {
+            assert!(arm.contains(&format!("“{}”", runs_arm.spec().label)), "a version that does run it goes by another name now: {arm}");
+        }
         let gone = finished(&installer, &installer.enqueue(local(&dir.path().join("gone.apk"))).id).await;
         assert_eq!(gone.error.as_deref(), Some("the APK file is no longer there"));
     }

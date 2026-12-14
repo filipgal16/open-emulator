@@ -406,7 +406,8 @@ profile's snapshot (which would fail to load and force a re-provision), and its 
 The profiles without GMS drop the single biggest cold-boot saving available; most apps run fine
 without it. `play` is the only image with the Play Store app. `openemu-compat` exists because
 the Google APIs image carries an ARM translator, without which games that ship only ARM libraries do
-not install.
+not install. The images of `full` and `play` carry one too, and run 32-bit ARM apps as well, which
+Android 14 no longer does.
 
 ### Device identities
 
