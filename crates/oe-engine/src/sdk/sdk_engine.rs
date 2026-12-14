@@ -555,6 +555,15 @@ impl SdkEngine {
         remove_file_if_present(&self.state_dir(avd_name)?.join("provisioned_at"))
     }
 
+    /// A device whose folder is gone, deleted to make room say, comes back as a new one that nobody
+    /// has prepared, whatever the marker says: it is kept elsewhere.
+    fn forget_deleted_device(&self, avd_name: &str) -> Result<()> {
+        if avd_dir(self.layout(), avd_name).exists() {
+            return Ok(());
+        }
+        remove_file_if_present(&self.state_dir(avd_name)?.join("provisioned_at"))
+    }
+
     /// Deletes the snapshot and nothing else. The guest keeps its setup, which lives in its
     /// userdata, and saves another snapshot the next time it closes.
     fn drop_snapshot(&self, avd_name: &str) -> Result<()> {
@@ -718,6 +727,7 @@ impl SdkEngine {
         };
         let features_changed = self.sync_features(&avd_name)?;
         let hardware_changed = self.forget_other_hardware(&profile, &tuning)?;
+        self.forget_deleted_device(&avd_name)?;
         let provisioning_due = self.provisioning_due(&avd_name, rom_changed, features_changed, hardware_changed);
 
         self.sync_avd_config(&profile, &tuning)?;
@@ -1496,10 +1506,17 @@ mod tests {
             let _provisioning = Provisioning::begin(&engine);
             assert_eq!(due(), None, "the start belongs to a provision already");
         }
-        let (_, state) = booted_avd(dir.path(), &engine, &fast);
+        let (avd, state) = booted_avd(dir.path(), &engine, &fast);
         assert_eq!(due(), None);
         std::fs::remove_file(state.join("provisioned_at")).unwrap();
         assert!(due().is_some());
+
+        booted_avd(dir.path(), &engine, &fast);
+        engine.forget_deleted_device(&fast.avd_name).unwrap();
+        assert_eq!(due(), None);
+        std::fs::remove_dir_all(&avd).unwrap();
+        engine.forget_deleted_device(&fast.avd_name).unwrap();
+        assert!(due().is_some(), "the device was deleted, and the one made in its place is new");
     }
 
     #[test]
