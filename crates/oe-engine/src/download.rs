@@ -123,6 +123,17 @@ impl From<DownloadError> for crate::Error {
     }
 }
 
+/// A request nobody answered, in words: who was asked, what went wrong underneath, and what to do
+/// about it. The error's own text has the address twice and the reason not at all.
+pub fn no_answer(url: &str, error: &(dyn std::error::Error + 'static)) -> String {
+    let host = url.split('/').nth(2).filter(|host| !host.is_empty()).unwrap_or(url);
+    let mut reason = error;
+    while let Some(deeper) = reason.source() {
+        reason = deeper;
+    }
+    format!("Could not reach {host}. Check the internet connection, then try again. ({reason})")
+}
+
 fn io_error(context: &str, error: std::io::Error) -> DownloadError {
     DownloadError::new(format!("{context}: {error}"), true)
 }
@@ -215,6 +226,20 @@ pub async fn download_file(spec: &DownloadSpec, options: &DownloadOptions) -> Re
     }
 
     let mut existing = std::fs::metadata(&part).map(|m| m.len()).unwrap_or(0);
+    // All of it is there already: the app was closed while the file was being checked. Asking for
+    // the rest is refused, every time, because there is no rest.
+    if spec.size_bytes.is_some_and(|size| size > 0 && existing >= size) {
+        match finish(spec, &part).await {
+            Ok(file) => {
+                log(&format!("already downloaded: {}", file_name(&spec.target)));
+                progress(existing, existing);
+                return Ok(file);
+            }
+            // Not this file, or not whole after all: it is gone, and this starts from nothing.
+            Err(_) if !part.exists() => existing = 0,
+            Err(error) => return Err(error),
+        }
+    }
     if existing > 0 {
         log(&format!("resuming {} at {existing} bytes", file_name(&spec.target)));
     }
@@ -226,7 +251,7 @@ pub async fn download_file(spec: &DownloadSpec, options: &DownloadOptions) -> Re
     let mut response = request
         .send()
         .await
-        .map_err(|error| DownloadError::new(format!("could not reach {}: {error}", spec.url), true))?;
+        .map_err(|error| DownloadError::new(no_answer(&spec.url, &error), true))?;
 
     // A server that ignores Range answers 200 with the whole file; honouring it answers 206.
     // Trusting a 200 while appending would silently produce a file with the first N bytes
@@ -237,6 +262,11 @@ pub async fn download_file(spec: &DownloadSpec, options: &DownloadOptions) -> Re
         let _ = tokio::fs::remove_file(&part).await;
         existing = 0;
     } else if existing > 0 && status != StatusCode::PARTIAL_CONTENT {
+        // Nothing follows what is here, so it is no part of this file: kept, it would be refused
+        // the same way on every try.
+        if status == StatusCode::RANGE_NOT_SATISFIABLE {
+            let _ = tokio::fs::remove_file(&part).await;
+        }
         return Err(DownloadError::new(format!("resume refused with status {}", status.as_u16()), true));
     }
     if !status.is_success() {
@@ -293,21 +323,27 @@ pub async fn download_file(spec: &DownloadSpec, options: &DownloadOptions) -> Re
     streamed?;
     flushed.map_err(|e| io_error("could not write the download", e))?;
 
+    let file = finish(spec, &part).await?;
+    log(&format!("downloaded {}", file_name(&spec.target)));
+    Ok(file)
+}
+
+/// Checks a file whose bytes have all arrived and gives it its real name. One that does not match
+/// is deleted.
+async fn finish(spec: &DownloadSpec, part: &Path) -> Result<PathBuf, DownloadError> {
     if let Some(digest) = &spec.digest {
-        let actual = digest_of(&part, spec.algorithm).await.map_err(|e| io_error("could not read the download", e))?;
+        let actual = digest_of(part, spec.algorithm).await.map_err(|e| io_error("could not read the download", e))?;
         if actual != digest.to_lowercase() {
             // A mismatch after a resume usually means the remote file changed under us, so the
             // partial bytes are worthless, keeping them would make every retry fail the same way.
-            let _ = tokio::fs::remove_file(&part).await;
+            let _ = tokio::fs::remove_file(part).await;
             return Err(DownloadError::new(
                 format!("{} failed verification ({})", file_name(&spec.target), spec.algorithm.name()),
                 true,
             ));
         }
     }
-
-    tokio::fs::rename(&part, &spec.target).await.map_err(|e| io_error("could not finish the download", e))?;
-    log(&format!("downloaded {}", file_name(&spec.target)));
+    tokio::fs::rename(part, &spec.target).await.map_err(|e| io_error("could not finish the download", e))?;
     Ok(spec.target.clone())
 }
 
@@ -511,6 +547,63 @@ mod tests {
         let (base, _) = serve(|_| Behaviour { ignore_range: true, ..Behaviour::default() }).await;
         let target = download_file(&spec(&base, "pkg.zip", dir.path()), &DownloadOptions::default()).await.unwrap();
         assert_eq!(std::fs::read(target).unwrap(), payload());
+    }
+
+    /// The app was closed while the last file was being checked: every byte is there, under its
+    /// unfinished name. Google's servers refuse to send "the rest" of such a file.
+    #[tokio::test]
+    async fn a_download_that_had_all_its_bytes_is_finished_without_asking_for_more() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(part_path(&dir.path().join("pkg.zip")), payload()).unwrap();
+        let (base, ranges) = serve(|_| Behaviour::default()).await;
+        let whole = spec(&base, "pkg.zip", dir.path()).size(payload().len() as u64);
+        let target = download_file(&whole, &DownloadOptions::default()).await.unwrap();
+        assert_eq!(std::fs::read(&target).unwrap(), payload());
+        assert!(ranges.lock().unwrap().is_empty(), "no request was made");
+        assert!(!part_path(&target).exists());
+    }
+
+    #[tokio::test]
+    async fn leftovers_as_long_as_the_file_or_longer_that_are_not_the_file_are_thrown_away() {
+        let size = payload().len();
+        for leftover in [vec![7u8; size], vec![7u8; size + 500]] {
+            let dir = tempfile::tempdir().unwrap();
+            std::fs::write(part_path(&dir.path().join("pkg.zip")), leftover).unwrap();
+            let (base, ranges) = serve(|_| Behaviour::default()).await;
+            let whole = spec(&base, "pkg.zip", dir.path()).size(size as u64);
+            let target = download_file(&whole, &DownloadOptions::default()).await.unwrap();
+            assert_eq!(std::fs::read(target).unwrap(), payload());
+            assert_eq!(ranges.lock().unwrap().as_slice(), [None], "asked for once, from the start");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_part_the_server_has_nothing_to_add_to_is_dropped_so_the_next_try_starts_over() {
+        let dir = tempfile::tempdir().unwrap();
+        let part = part_path(&dir.path().join("pkg.zip"));
+        std::fs::write(&part, vec![7u8; 9000]).unwrap();
+        // Its size is not known here, so only the server can say that nothing follows.
+        let (base, _) = serve(|_| Behaviour { status: Some(416), ..Behaviour::default() }).await;
+        let error = download_file(&spec(&base, "pkg.zip", dir.path()), &DownloadOptions::default()).await.unwrap_err();
+        assert!(error.retryable && error.message.contains("416"), "{error}");
+        assert!(!part.exists());
+
+        let (healthy, ranges) = serve(|_| Behaviour::default()).await;
+        let target = download_file(&spec(&healthy, "pkg.zip", dir.path()), &DownloadOptions::default()).await.unwrap();
+        assert_eq!(std::fs::read(target).unwrap(), payload());
+        assert_eq!(ranges.lock().unwrap().as_slice(), [None]);
+    }
+
+    #[tokio::test]
+    async fn having_no_internet_is_said_in_words_with_what_to_do() {
+        let dir = tempfile::tempdir().unwrap();
+        // A port nobody listens on: taken, then let go.
+        let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        let target = DownloadSpec::new(format!("http://127.0.0.1:{port}/a/b.zip"), dir.path().join("b.zip"));
+        let error = download_file(&target, &DownloadOptions::default()).await.unwrap_err();
+        assert!(error.message.starts_with(&format!("Could not reach 127.0.0.1:{port}. Check the internet connection")), "{error}");
+        assert!(!error.message.contains("/a/b.zip"), "the address is no help: {error}");
+        assert!(error.retryable);
     }
 
     #[tokio::test]
