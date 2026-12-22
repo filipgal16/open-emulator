@@ -3176,7 +3176,11 @@ dependencies = [
 name = "oe-vmm"
 version = "0.5.1"
 dependencies = [
+ "getrandom 0.4.3",
+ "oe-formats",
  "oe-whp",
+ "oe-win",
+ "tempfile",
 ]
 
 [[package]]

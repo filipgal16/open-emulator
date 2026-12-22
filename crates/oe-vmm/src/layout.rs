@@ -27,6 +27,8 @@ pub const HIGH_MEMORY: u64 = 0x10_0000;
 
 /// Memory stops here to leave room for devices...
 pub const DEVICES: u64 = 0xC000_0000;
+/// How much of that room the devices on the PCI bus have.
+pub const DEVICES_SIZE: u64 = IO_APIC - DEVICES;
 /// ...and goes on here.
 pub const ABOVE_DEVICES: u64 = 0x1_0000_0000;
 

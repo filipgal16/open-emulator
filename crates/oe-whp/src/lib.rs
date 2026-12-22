@@ -12,9 +12,11 @@
 #![cfg(windows)]
 
 mod api;
+mod event;
 mod partition;
 mod vcpu;
 
+pub use event::Event;
 pub use partition::{Access, Config, Delivery, Doorbell, Interrupt, Partition};
 pub use vcpu::{LongMode, Outside, Stop, Vcpu};
 

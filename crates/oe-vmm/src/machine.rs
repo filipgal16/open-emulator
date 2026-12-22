@@ -1,18 +1,22 @@
 //! Puts the machine together and runs it on the Windows Hypervisor Platform.
 
 use std::io::Write;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use oe_whp::{Access, Config, Delivery, Interrupt, LongMode, Outside, Partition, Stop, Vcpu};
+use oe_whp::{Access, Config, Delivery, Doorbell, Event, Interrupt, LongMode, Outside, Partition, Stop, Vcpu};
 
 use crate::boot::{self, Linux};
 use crate::bus::{Bus, Shared, lock};
 use crate::clock::Clock;
 use crate::ioapic::{IoApic, Message, Processors, Wire};
 use crate::memory::{GuestMemory, OutOfRange, PAGE};
+use crate::pci::{self, PciBus};
 use crate::power::{self, Ending, PowerPorts, Switch};
 use crate::serial::Serial;
+use crate::virtio::pci::{Transport, Worker};
+use crate::virtio::{self, Bell};
 use crate::{acpi, cpuid, layout};
 
 /// More would need interrupt messages that reach beyond the number 255, and no PC of our users has them.
@@ -23,6 +27,8 @@ pub const PROCESSORS_MOST: u32 = 64;
 pub enum Error {
     Hypervisor(oe_whp::Error),
     Boot(boot::Error),
+    /// Windows refused something, for want of resources.
+    Windows(std::io::Error),
     /// A number of processors or an amount of memory that makes no machine.
     Size(&'static str),
 }
@@ -32,6 +38,7 @@ impl std::fmt::Display for Error {
         match self {
             Self::Hypervisor(error) => error.fmt(f),
             Self::Boot(error) => error.fmt(f),
+            Self::Windows(error) => error.fmt(f),
             Self::Size(problem) => f.write_str(problem),
         }
     }
@@ -51,6 +58,12 @@ impl From<boot::Error> for Error {
     }
 }
 
+impl From<std::io::Error> for Error {
+    fn from(error: std::io::Error) -> Self {
+        Self::Windows(error)
+    }
+}
+
 impl From<OutOfRange> for Error {
     fn from(_: OutOfRange) -> Self {
         Self::Boot(boot::Error::NotEnoughMemory)
@@ -65,6 +78,8 @@ pub struct Spec<'a> {
     pub linux: Linux<'a>,
     /// Where the serial port writes to.
     pub serial: Box<dyn Write + Send>,
+    /// The devices on the PCI bus, each with its place there: 1 to 31.
+    pub devices: Vec<(u8, Box<dyn virtio::Device>)>,
 }
 
 /// Everything around the processors.
@@ -147,10 +162,21 @@ impl Processors for ToPartition {
     }
 }
 
+impl Bell for Event {
+    fn ring(&self) {
+        self.set();
+    }
+
+    fn wait(&self) {
+        Event::wait(self);
+    }
+}
+
 /// A machine that is ready to start.
 pub struct Machine {
     partition: Arc<Partition>,
     processors: Vec<Vcpu>,
+    workers: Vec<Worker>,
     board: Board,
     serial: Shared<Serial>,
     switch: Switch,
@@ -172,7 +198,8 @@ impl Machine {
             unsafe { partition.map(memory.host(region), region.address, region.size, Access::ReadWriteExecute)? };
         }
 
-        let io_apic = Arc::new(Mutex::new(IoApic::new(Arc::new(ToPartition(Arc::clone(&partition))))));
+        let interrupts: Arc<dyn Processors> = Arc::new(ToPartition(Arc::clone(&partition)));
+        let io_apic = Arc::new(Mutex::new(IoApic::new(interrupts.clone())));
         let wire = Wire::new(Arc::clone(&io_apic), layout::SERIAL_INTERRUPT);
         let serial = Arc::new(Mutex::new(Serial::new(spec.serial, Box::new(move |up| wire.set(up)))));
         let switch = Switch::default();
@@ -181,6 +208,24 @@ impl Machine {
         ports.add(u64::from(layout::POWER_PORT), u64::from(power::PORTS), Arc::new(Mutex::new(PowerPorts(switch.clone()))));
         let mut devices = Bus::default();
         devices.add(layout::IO_APIC, layout::IO_APIC_SIZE, io_apic.clone());
+
+        let mut bus = PciBus::default();
+        let mut workers = Vec::new();
+        for (slot, device) in spec.devices {
+            let address = layout::DEVICES + u64::from(slot) * u64::from(virtio::pci::SIZE);
+            let bell = Arc::new(Event::new()?);
+            let (transport, worker) =
+                Transport::new(device, address as u32, memory.clone(), interrupts.clone(), bell.clone());
+            // The hypervisor rings the bell by itself, without stopping the processor.
+            for offset in transport.bells() {
+                partition.ring(&Doorbell { address: address + offset, size: 2, value: None }, &*bell)?;
+            }
+            let transport = Arc::new(Mutex::new(transport));
+            devices.add(address, u64::from(virtio::pci::SIZE), transport.clone());
+            bus.add(slot, transport);
+            workers.push(worker);
+        }
+        ports.add(u64::from(pci::PORTS), u64::from(pci::PORTS_SIZE), Arc::new(Mutex::new(bus)));
 
         memory.write(layout::FIRMWARE_START, &power::FIRMWARE)?;
         let tables = acpi::write(&memory, spec.processors)?;
@@ -201,7 +246,7 @@ impl Machine {
         let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default();
         let clock = Clock::new(processors[0].tsc()?, partition.tsc_frequency()?, now);
 
-        Ok(Self { partition, processors, board: Board { memory, ports, devices, io_apic, clock }, serial, switch })
+        Ok(Self { partition, processors, workers, board: Board { memory, ports, devices, io_apic, clock }, serial, switch })
     }
 
     /// Ends the machine from outside while it runs.
@@ -216,9 +261,23 @@ impl Machine {
 
     /// Runs the machine until it ends.
     pub fn run(self) -> Ending {
-        let Self { partition, processors, board, switch, .. } = self;
+        let Self { partition, processors, workers, board, switch, .. } = self;
         let count = processors.len() as u32;
+        let bells: Vec<_> = workers.iter().map(Worker::bell).collect();
+        let over = AtomicBool::new(false);
         std::thread::scope(|scope| {
+            for (index, mut worker) in workers.into_iter().enumerate() {
+                let (over, switch) = (&over, &switch);
+                std::thread::Builder::new()
+                    .name(format!("device {index}"))
+                    .spawn_scoped(scope, move || {
+                        let _end = EndOnPanic(switch);
+                        while !over.load(Ordering::Acquire) {
+                            worker.turn();
+                        }
+                    })
+                    .expect("Windows starts a thread for every device");
+            }
             for mut processor in processors {
                 let (board, switch) = (&board, &switch);
                 std::thread::Builder::new()
@@ -243,6 +302,8 @@ impl Machine {
                 // It fails for a processor that has already ended.
                 let _ = partition.cancel(index);
             }
+            over.store(true, Ordering::Release);
+            bells.iter().for_each(|bell| bell.ring());
             ending
         })
     }

@@ -112,8 +112,9 @@ interruption and its interrupt shadow along with the APIC.
   settings that Google's emulator writes today.
 - **Time:** we answer as a KVM host does, so the kernel reads its clock from a shared page (`kvmclock`)
   instead of measuring it. Its frequency is then exact and reading it costs no exit.
-- **Disks:** Google's images stay read-only. What Android writes goes to an overlay file of ours, a
-  sparse file with a map of which blocks it holds.
+- **Disks:** Google's images stay read-only. Android writes only to partitions of its own, which are
+  sparse files of ours: they take the space of what is in them. (The plan had an overlay over Google's
+  images here. Android never writes to those, so there is none.)
 - **Network:** a translator in our process, with no driver to install.
 - **adb:** over `vsock`, offered on an odd local port from 5555 to 5585. adb looks there by itself and
   names it after the port below (5555 is `emulator-5554`), so the store, installs and settings keep
@@ -156,12 +157,14 @@ emulator until milestone 8.
   machine off.
 - **Result:** it does, with one to sixteen processors, 60 starts out of 60, about a second each.
 
-### 2. Android starts
+### 2. Android starts (done, 22 December 2026)
 
-- **What:** PCI with message interrupts; `virtio` disk, console, random numbers; the overlay file;
-  Android's boot settings.
+- **What:** PCI with message interrupts; `virtio` disk, console, random numbers; an empty file system
+  for the user's data; Android's boot settings.
 - **Done when** Android 14's own `init` mounts its partitions and starts its services, from the image
   as Google ships it, and what it writes is still there after a restart.
+- **Result:** it does, also when the restart is a power cut. The display service starts after 5.4
+  seconds and stops there for want of a display. The user's partition writes 217 MB/s, encrypted.
 
 ### 3. We can talk to it
 

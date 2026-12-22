@@ -39,7 +39,7 @@ Three layers:
    which is Google's SDK emulator driven natively on Windows, with our own ROM built from Google's stock
    image.
 3. **`open-vmm`** (`crates/oe-vmm`, `oe-whp`): our own virtual PC, meant to replace Google's emulator.
-   It boots Android's kernel, not yet Android.
+   It starts Android 14 up to the point where it needs a display.
 
 The app was an Electron/TypeScript program that drove the emulator through WSL until version 0.2.
 Version 0.3.0 is a rewrite in Rust. The WSL engine was dropped; only the native Windows engine
@@ -479,9 +479,18 @@ use it yet.
 - **`crates/oe-whp`** is the Windows Hypervisor Platform behind a safe interface: a partition, its memory
   and its processors.
 - **`crates/oe-vmm`** is the machine: guest memory, starting a Linux kernel without firmware, ACPI tables,
-  interrupt controller, clock, serial port. Only its `machine` module needs the hypervisor.
+  interrupt controller, clock, serial port, PCI bus and the `virtio` devices on it. Only its `machine`
+  module needs the hypervisor. `android` gets one of Google's images ready: it makes the partitions Android
+  writes to, and passes on the settings.
 
-It boots the unmodified kernel of Google's Android 14 image in about a second:
+It starts Google's Android 14 image, with a shell of Android's on the serial port, which is the window you
+start it from:
+
+```bash
+cargo run --release -p oe-vmm -- --android <image folder> --data <folder for this device> --log log.txt
+```
+
+or any Linux kernel:
 
 ```bash
 cargo run -p oe-vmm -- --kernel <image folder>/kernel-ranchu \
@@ -491,9 +500,9 @@ cargo run -p oe-vmm -- --kernel <image folder>/kernel-ranchu \
 `open-vmm --help` lists the options. `--trace` says what the guest asked for that the machine does not
 have, which is where to look when a guest stops.
 
-`cargo test -p oe-vmm` boots that kernel too, with a small program of ours in place of Android. It looks
-for the image in `../emulator-data/sdk`, or takes the kernel that `OPEN_VMM_KERNEL` names, and skips
-itself where there is no kernel or no hypervisor.
+`cargo test -p oe-vmm` starts both: that kernel with a small program of ours, and Android twice. It looks
+for the image in `../emulator-data/sdk`, or takes the kernel that `OPEN_VMM_KERNEL` names and the image
+folder that `OPEN_VMM_IMAGE` names, and skips itself where there is no image or no hypervisor.
 
 ---
 

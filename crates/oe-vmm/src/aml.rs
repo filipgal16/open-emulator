@@ -83,6 +83,27 @@ pub fn ports(start: u16, count: u8) -> Vec<u8> {
     vec![0x47, 1, low, high, low, high, 1, count]
 }
 
+/// The numbers of the buses behind a bridge: only bus 0.
+pub fn bus_zero() -> Vec<u8> {
+    const BUSES: u8 = 2;
+    window(0x88, BUSES, 0, [0, 0, 0, 0, 1].map(u16::to_le_bytes).concat())
+}
+
+/// A range of addresses that a bridge hands on to the devices behind it.
+pub fn memory_window(start: u32, size: u32) -> Vec<u8> {
+    const MEMORY: u8 = 0;
+    const WRITABLE: u8 = 1;
+    window(0x87, MEMORY, WRITABLE, [0, start, start + (size - 1), 0, size].map(u32::to_le_bytes).concat())
+}
+
+/// A range with fixed ends. The numbers are its granularity, first, last, offset and length.
+fn window(tag: u8, kind: u8, kind_flags: u8, numbers: Vec<u8>) -> Vec<u8> {
+    const FIXED_START: u8 = 1 << 2;
+    const FIXED_END: u8 = 1 << 3;
+    let head = [kind, FIXED_START | FIXED_END, kind_flags];
+    [&[tag][..], &((head.len() + numbers.len()) as u16).to_le_bytes(), &head, &numbers].concat()
+}
+
 /// An interrupt that comes as a short pulse.
 pub fn interrupt(number: u32) -> Vec<u8> {
     const CONSUMER: u8 = 1;
@@ -106,6 +127,8 @@ mod tests {
     fn matches_what_the_reference_compiler_writes() {
         assert_eq!(eisa_id("PNP0501"), [0x0C, 0x41, 0xD0, 0x05, 0x01]);
         assert_eq!(integer(0x3F8), [0x0B, 0xF8, 0x03]);
+        // WordBusNumber (, MinFixed, MaxFixed, , 0, 0, 0, 0, 1), as iasl writes it
+        assert_eq!(bus_zero(), [0x88, 0x0D, 0, 2, 0x0C, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0]);
         // Name (_S5, Package () { 5 })
         assert_eq!(name("_S5", &list(&[integer(5)])), [0x08, b'_', b'S', b'5', b'_', 0x12, 4, 1, 0x0A, 5]);
         // Scope (\_SB) { Device (COM1) {} }
