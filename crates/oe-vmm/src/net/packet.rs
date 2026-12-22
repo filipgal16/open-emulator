@@ -180,6 +180,45 @@ impl<'a> Segment<'a> {
     }
 }
 
+/// Cuts a large TCP segment into pieces with at most `most` bytes of data, and finishes their checksums: what a good
+/// network card does itself. `each` gets the heads and the data of every piece.
+pub fn cut(heads: &[u8], data: [&[u8]; 2], most: usize, mut each: impl FnMut(&[u8], [&[u8]; 2])) {
+    const INSIDE: usize = ETHERNET + IP;
+    let mut heads = heads.to_vec();
+    let (sequence, flags) = (number32(&heads, INSIDE + 4), heads[INSIDE + 13]);
+    let (from, to) = (address(&heads, ETHERNET + 12), address(&heads, ETHERNET + 16));
+    let (split, whole) = (data[0].len(), data[0].len() + data[1].len());
+    let mut start = 0;
+    loop {
+        let end = whole.min(start + most);
+        let piece = [
+            &data[0][start.min(split)..end.min(split)],
+            &data[1][start.saturating_sub(split)..end.saturating_sub(split)],
+        ];
+        let size = heads.len() - INSIDE + end - start;
+        heads[ETHERNET + 2..][..2].copy_from_slice(&((IP + size) as u16).to_be_bytes());
+        heads[ETHERNET + 10..][..2].fill(0);
+        let check = checksum(&heads[ETHERNET..INSIDE]);
+        heads[ETHERNET + 10..][..2].copy_from_slice(&check.to_be_bytes());
+
+        heads[INSIDE + 4..][..4].copy_from_slice(&sequence.wrapping_add(start as u32).to_be_bytes());
+        // These two say that something ends, which only the last piece does.
+        heads[INSIDE + 13] = if end < whole { flags & !(FIN | PSH) } else { flags };
+        heads[INSIDE + 16..][..2].fill(0);
+        let mut check = sum(&heads[INSIDE..], pseudo_sum(from, to, TCP_PROTOCOL, size).into());
+        check = sum(piece[0], check);
+        // The sum is over pairs of bytes. After an odd count, the rest have their places in the pairs swapped.
+        let rest = sum(piece[1], 0) as u16;
+        check += u32::from(if piece[0].len() % 2 == 1 { rest.swap_bytes() } else { rest });
+        heads[INSIDE + 16..][..2].copy_from_slice(&(!sum(&[], check) as u16).to_be_bytes());
+        each(&heads, piece);
+        start = end;
+        if start >= whole {
+            return;
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -204,6 +243,35 @@ mod tests {
         let mut broken = bytes;
         broken[21] = 200;
         assert_eq!(Segment::parse(&broken).unwrap().largest, None);
+    }
+
+    #[test]
+    fn a_large_segment_is_cut_into_whole_ones() {
+        let (from, to) = (Ipv4Addr::new(10, 0, 2, 2), Ipv4Addr::new(10, 0, 2, 15));
+        let segment = Segment { from: 80, to: 4000, sequence: u32::MAX - 1, flags: ACK | PSH | FIN, window: 9, ..Segment::default() };
+        let heads = [heads([1; 6], [2; 6], from, to, TCP_PROTOCOL, TCP + 10), segment.head()].concat();
+        let pieces = |data: [&[u8]; 2], most| {
+            let mut pieces = Vec::new();
+            cut(&heads, data, most, |heads, data| pieces.push([heads, data[0], data[1]].concat()));
+            for piece in &pieces {
+                let ip = Ip::parse(&piece[ETHERNET..]).unwrap();
+                assert_eq!(checksum(&piece[ETHERNET..ETHERNET + IP]), 0);
+                let start = pseudo_sum(ip.from, ip.to, TCP_PROTOCOL, ip.content.len());
+                assert_eq!(sum(ip.content, start.into()), 0xFFFF, "a right sum");
+            }
+            let parts = |piece: &Vec<u8>| {
+                let segment = Segment::parse(&piece[ETHERNET + IP..]).unwrap();
+                (segment.sequence, segment.flags, segment.data.to_vec())
+            };
+            pieces.iter().map(parts).collect::<Vec<_>>()
+        };
+        let (middle, last) = (ACK, ACK | PSH | FIN);
+        let expected = [(u32::MAX - 1, middle, b"abcd".to_vec()), (2, middle, b"efgh".to_vec()), (6, last, b"ij".to_vec())];
+        for split in 0..=10 {
+            let (first, second) = b"abcdefghij".split_at(split);
+            assert_eq!(pieces([first, second], 4), expected);
+        }
+        assert_eq!(pieces([b"", b""], 4), [(u32::MAX - 1, last, vec![])]);
     }
 
     #[test]

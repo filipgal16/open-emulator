@@ -1,0 +1,431 @@
+//! Named channels from programs in the guest to [services](crate::services) on our side: Google's "goldfish
+//! pipe".
+//!
+//! A program opens the device, writes the name of a service, and then talks to it. Every open channel has a
+//! page of memory for its current command. The guest fills in the page and writes the channel's number to a
+//! register. When that write is over, so is the command.
+//!
+//! When there is nothing to read yet, the guest asks to be told. We then put the channel on a list and raise
+//! the interrupt, and the guest fetches the list.
+
+use std::collections::{HashMap, VecDeque};
+
+use crate::bus::Device;
+use crate::memory::{GuestMemory, OutOfRange};
+use crate::services::{Directory, Reception, Service};
+
+pub const SIZE: u64 = 0x2000;
+
+// The registers.
+const COMMAND: u64 = 0;
+const LIST_HIGH: u64 = 4;
+const LIST_LOW: u64 = 8;
+const LIST_ROOM: u64 = 12;
+const OPENING_HIGH: u64 = 20;
+const OPENING_LOW: u64 = 24;
+const VERSION: u64 = 36;
+const LISTED: u64 = 48;
+
+/// The version of the device that the guest's driver knows.
+const OUR_VERSION: u32 = 2;
+
+mod command {
+    pub const OPEN: u32 = 1;
+    pub const CLOSE: u32 = 2;
+    pub const POLL: u32 = 3;
+    pub const WRITE: u32 = 4;
+    pub const WAKE_ON_WRITE: u32 = 5;
+    pub const READ: u32 = 6;
+    pub const WAKE_ON_READ: u32 = 7;
+}
+
+// Where things lie on a channel's page, after the command. The addresses of the buffers come last, and their
+// sizes after those.
+const RESULT: u64 = 8;
+const BUFFERS: u64 = 16;
+const MOVED: u64 = 20;
+const ADDRESSES: u64 = 24;
+
+// Results that are not a number of bytes.
+const INVALID: i32 = -1;
+const NOT_YET: i32 = -2;
+const FAILED: i32 = -4;
+
+// The answer to "is there something to read, may I write, has it hung up?"
+const CAN_READ: i32 = 1;
+const CAN_WRITE: i32 = 2;
+const HUNG_UP: i32 = 4;
+
+// Why a channel is on the list.
+const BECAUSE_HUNG_UP: u32 = 1;
+const BECAUSE_READ: u32 = 2;
+const BECAUSE_WRITE: u32 = 4;
+
+/// How much is moved with one command. The guest sends the rest with the next.
+const PIECE: usize = 1 << 16;
+/// How much a service may have said that the guest has not read. Past this, nobody is reading.
+const UNREAD_MOST: usize = 1 << 20;
+
+struct Channel {
+    page: u64,
+    /// How many buffers the page has room for.
+    buffers: u32,
+    /// None when it has hung up.
+    service: Option<Reception>,
+    /// What the service has said and the guest has not read yet.
+    unread: VecDeque<u8>,
+    /// The guest wants to know when there is something to read.
+    reader_waits: bool,
+}
+
+impl Channel {
+    /// The buffers of the current command: their addresses and sizes, [`PIECE`] bytes in all at most.
+    fn buffers(&self, memory: &GuestMemory) -> Result<Vec<(u64, usize)>, OutOfRange> {
+        let mut buffers = Vec::new();
+        let mut room = PIECE;
+        for index in 0..u64::from(memory.read_u32(self.page + BUFFERS)?.min(self.buffers)) {
+            let address = memory.read_u64(self.page + ADDRESSES + 8 * index)?;
+            let size = memory.read_u32(self.page + ADDRESSES + 8 * u64::from(self.buffers) + 4 * index)? as usize;
+            buffers.push((address, size.min(room)));
+            room -= size.min(room);
+            if room == 0 {
+                break;
+            }
+        }
+        Ok(buffers)
+    }
+
+    /// The guest writes.
+    fn hear(&mut self, memory: &GuestMemory) -> Result<i32, OutOfRange> {
+        let mut data = Vec::new();
+        for (address, size) in self.buffers(memory)? {
+            let start = data.len();
+            data.resize(start + size, 0);
+            memory.read(address, &mut data[start..])?;
+        }
+        let Some(service) = &mut self.service else { return Ok(FAILED) };
+        let mut answer = Vec::new();
+        let goes_on = service.hear(&data, &mut answer);
+        self.unread.extend(answer);
+        if !goes_on || self.unread.len() > UNREAD_MOST {
+            self.service = None;
+        }
+        Ok(data.len() as i32)
+    }
+
+    /// The guest reads.
+    fn say(&mut self, memory: &GuestMemory) -> Result<i32, OutOfRange> {
+        if self.unread.is_empty() {
+            // Nothing more ever comes from a service that has hung up: that is the end.
+            return Ok(if self.service.is_some() { NOT_YET } else { 0 });
+        }
+        let mut moved = 0;
+        for (address, size) in self.buffers(memory)? {
+            let part = size.min(self.unread.len());
+            memory.write(address, &self.unread.make_contiguous()[..part])?;
+            self.unread.drain(..part);
+            moved += part;
+        }
+        Ok(moved as i32)
+    }
+}
+
+pub struct Pipe {
+    memory: GuestMemory,
+    services: Directory,
+    line: Box<dyn Fn(bool) + Send>,
+    channels: HashMap<u32, Channel>,
+    /// The channels the guest should look at, and why.
+    listed: VecDeque<(u32, u32)>,
+    /// Where the guest fetches that list, and for how many it has room.
+    list: u64,
+    list_room: u32,
+    /// Where it says which page a new channel has.
+    opening: u64,
+}
+
+impl Pipe {
+    /// `line` is the device's interrupt.
+    pub fn new(memory: GuestMemory, services: Directory, line: Box<dyn Fn(bool) + Send>) -> Self {
+        let (channels, listed) = (HashMap::new(), VecDeque::new());
+        Self { memory, services, line, channels, listed, list: 0, list_room: 0, opening: 0 }
+    }
+
+    /// Does the command on the page of channel `id`.
+    fn command(&mut self, id: u32) -> Result<(), OutOfRange> {
+        let Some(channel) = self.channels.get_mut(&id) else { return self.open(id) };
+        let (memory, page) = (&self.memory, channel.page);
+        let mut because = 0;
+        let result = match memory.read_u32(page)? {
+            command::CLOSE => {
+                self.channels.remove(&id);
+                self.listed.retain(|(listed, _)| *listed != id);
+                0
+            }
+            command::POLL => {
+                channel.reader_waits = channel.unread.is_empty();
+                let (readable, open) = (!channel.unread.is_empty(), channel.service.is_some());
+                [(readable, CAN_READ), (open, CAN_WRITE), (!open, HUNG_UP)].iter().filter(|(is, _)| *is).map(|(_, bit)| bit).sum()
+            }
+            order @ (command::WRITE | command::READ) => {
+                let result = if order == command::WRITE { channel.hear(memory) } else { channel.say(memory) };
+                // An address outside memory is the guest's mistake, and so is an error it can see.
+                let result = result.unwrap_or(FAILED);
+                memory.write(page + MOVED, &result.max(0).to_le_bytes())?;
+                result
+            }
+            command::WAKE_ON_WRITE => {
+                because = BECAUSE_WRITE;
+                0
+            }
+            command::WAKE_ON_READ => {
+                channel.reader_waits = true;
+                0
+            }
+            _ => INVALID,
+        };
+        self.memory.write(page + RESULT, &result.to_le_bytes())?;
+        if let Some(channel) = self.channels.get_mut(&id) {
+            if channel.service.is_none() {
+                because |= BECAUSE_HUNG_UP;
+            }
+            if channel.reader_waits && !channel.unread.is_empty() {
+                because |= BECAUSE_READ;
+            }
+            if because != 0 && (channel.reader_waits || because & BECAUSE_WRITE != 0) {
+                channel.reader_waits = false;
+                self.put_on_list(id, because);
+            }
+        }
+        Ok(())
+    }
+
+    fn open(&mut self, id: u32) -> Result<(), OutOfRange> {
+        let (page, buffers) = (self.memory.read_u64(self.opening)?, self.memory.read_u32(self.opening + 8)?);
+        if self.memory.read_u32(page)? == command::OPEN {
+            let service = Some(Reception::new(self.services.clone()));
+            let channel = Channel { page, buffers, service, unread: VecDeque::new(), reader_waits: false };
+            self.channels.insert(id, channel);
+            self.memory.write(page + RESULT, &0i32.to_le_bytes())?;
+        }
+        Ok(())
+    }
+
+    fn put_on_list(&mut self, id: u32, because: u32) {
+        match self.listed.iter_mut().find(|(listed, _)| *listed == id) {
+            Some((_, reasons)) => *reasons |= because,
+            None => self.listed.push_back((id, because)),
+        }
+        (self.line)(true);
+    }
+
+    /// Hands the list to the guest, as far as it has room. Returns how many channels that were.
+    fn fetch_list(&mut self) -> u32 {
+        let mut count = 0;
+        while count < self.list_room
+            && let Some((id, because)) = self.listed.pop_front()
+        {
+            let entry = [id, because].map(u32::to_le_bytes).concat();
+            if self.memory.write(self.list + 8 * u64::from(count), &entry).is_err() {
+                break;
+            }
+            count += 1;
+        }
+        if self.listed.is_empty() {
+            (self.line)(false);
+        }
+        count
+    }
+}
+
+impl Device for Pipe {
+    fn read(&mut self, offset: u64, data: &mut [u8]) {
+        let value = match offset {
+            VERSION => OUR_VERSION,
+            LISTED => self.fetch_list(),
+            _ => 0,
+        };
+        data.fill(0);
+        let size = data.len().min(4);
+        data[..size].copy_from_slice(&value.to_le_bytes()[..size]);
+    }
+
+    fn write(&mut self, offset: u64, data: &[u8]) {
+        let Ok(value) = data.try_into().map(u32::from_le_bytes) else { return };
+        let half = |address: &mut u64, high: bool| {
+            let shift = if high { 32 } else { 0 };
+            *address = *address & !(0xFFFF_FFFF << shift) | u64::from(value) << shift;
+        };
+        match offset {
+            COMMAND => {
+                if let Err(problem) = self.command(value) {
+                    trace!("a command on channel {value}: {problem}");
+                }
+            }
+            LIST_HIGH | LIST_LOW => half(&mut self.list, offset == LIST_HIGH),
+            LIST_ROOM => self.list_room = value,
+            OPENING_HIGH | OPENING_LOW => half(&mut self.opening, offset == OPENING_HIGH),
+            // The driver starts, and knows of no channels.
+            VERSION => {
+                self.channels.clear();
+                self.listed.clear();
+                (self.line)(false);
+            }
+            _ => {}
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    use super::*;
+
+    /// Repeats what it hears, and hangs up at "bye".
+    struct Echo;
+
+    impl Service for Echo {
+        fn hear(&mut self, data: &[u8], answer: &mut Vec<u8>) -> bool {
+            answer.extend(data);
+            data != b"bye"
+        }
+    }
+
+    const PAGE: u64 = 0x1000;
+    const LIST: u64 = 0x8000;
+    const OPENING: u64 = 0x9000;
+    const DATA: u64 = 0x1_0000;
+    const MOST: u32 = 336;
+
+    /// The device as the guest's driver uses it.
+    struct Driver {
+        device: Pipe,
+        memory: GuestMemory,
+        up: Arc<AtomicBool>,
+    }
+
+    impl Driver {
+        fn new() -> Self {
+            let (memory, up) = (GuestMemory::new(1 << 20), Arc::new(AtomicBool::new(false)));
+            let services: Directory = Arc::new(|name| (name == "echo").then(|| Box::new(Echo) as Box<dyn Service>));
+            let line = up.clone();
+            let mut device = Pipe::new(memory.clone(), services, Box::new(move |on| line.store(on, Ordering::Relaxed)));
+            for (register, value) in [(VERSION, 4), (LIST_HIGH, 0), (LIST_LOW, LIST as u32), (LIST_ROOM, 64), (OPENING_LOW, OPENING as u32)] {
+                device.write(register, &value.to_le_bytes());
+            }
+            let mut version = [0; 4];
+            device.read(VERSION, &mut version);
+            assert_eq!(u32::from_le_bytes(version), OUR_VERSION);
+            Self { device, memory, up }
+        }
+
+        fn command(&mut self, id: u32, command: u32) -> i32 {
+            let page = PAGE + u64::from(id) * 0x1000;
+            self.memory.write(page, &[command, id, INVALID as u32].map(u32::to_le_bytes).concat()).unwrap();
+            self.device.write(COMMAND, &id.to_le_bytes());
+            self.memory.read_u32(page + RESULT).unwrap() as i32
+        }
+
+        fn open(&mut self, id: u32) -> i32 {
+            self.memory.write(OPENING, &(PAGE + u64::from(id) * 0x1000).to_le_bytes()).unwrap();
+            self.memory.write(OPENING + 8, &MOST.to_le_bytes()).unwrap();
+            self.command(id, command::OPEN)
+        }
+
+        /// Moves data in buffers of `size` bytes, with gaps between them.
+        fn transfer(&mut self, id: u32, command: u32, size: usize, count: usize) -> i32 {
+            let page = PAGE + u64::from(id) * 0x1000;
+            self.memory.write(page + BUFFERS, &(count as u32).to_le_bytes()).unwrap();
+            for index in 0..count as u64 {
+                self.memory.write(page + ADDRESSES + 8 * index, &(DATA + index * 0x100).to_le_bytes()).unwrap();
+                let sizes = page + ADDRESSES + 8 * u64::from(MOST);
+                self.memory.write(sizes + 4 * index, &(size as u32).to_le_bytes()).unwrap();
+            }
+            let result = self.command(id, command);
+            assert_eq!(self.memory.read_u32(page + MOVED).unwrap() as i32, result.max(0));
+            result
+        }
+
+        fn write(&mut self, id: u32, data: &[u8]) -> i32 {
+            for (index, part) in data.chunks(7).enumerate() {
+                self.memory.write(DATA + index as u64 * 0x100, part).unwrap();
+            }
+            // The last buffer is as long as the others, unless there is only one.
+            if data.len() <= 7 { self.transfer(id, command::WRITE, data.len(), 1) } else { self.transfer(id, command::WRITE, 7, data.len() / 7) }
+        }
+
+        fn list(&mut self) -> Vec<(u32, u32)> {
+            let mut count = [0; 4];
+            self.device.read(LISTED, &mut count);
+            let entry = |index: u64| (self.memory.read_u32(LIST + 8 * index).unwrap(), self.memory.read_u32(LIST + 8 * index + 4).unwrap());
+            (0..u64::from(u32::from_le_bytes(count))).map(entry).collect()
+        }
+    }
+
+    #[test]
+    fn a_conversation() {
+        let mut driver = Driver::new();
+        assert_eq!(driver.open(3), 0);
+        // The name comes in pieces of any size.
+        assert_eq!((driver.write(3, b"pipe:"), driver.write(3, b"echo\0hi")), (5, 7));
+        assert_eq!(driver.command(3, command::POLL), CAN_READ | CAN_WRITE);
+        assert_eq!(driver.transfer(3, command::READ, 1, 5), 2);
+        assert_eq!(driver.memory.read_array(DATA).unwrap(), *b"h");
+        assert_eq!(driver.memory.read_array(DATA + 0x100).unwrap(), *b"i");
+        assert_eq!(driver.transfer(3, command::READ, 7, 1), NOT_YET);
+
+        // Now it wants to be told.
+        assert_eq!(driver.command(3, command::WAKE_ON_READ), 0);
+        assert!(!driver.up.load(Ordering::Relaxed));
+        assert_eq!(driver.write(3, b"fourteen bytes"), 14);
+        assert!(driver.up.load(Ordering::Relaxed));
+        assert_eq!(driver.list(), [(3, BECAUSE_READ)]);
+        assert!(!driver.up.load(Ordering::Relaxed));
+        assert_eq!(driver.transfer(3, command::READ, 100, 1), 14);
+        assert_eq!(driver.memory.read_array(DATA).unwrap(), *b"fourteen bytes");
+        assert_eq!(driver.command(3, command::WAKE_ON_WRITE), 0);
+        assert_eq!(driver.list(), [(3, BECAUSE_WRITE)], "there is always room to write");
+
+        // The service hangs up. What it said before can still be read.
+        assert_eq!(driver.command(3, command::POLL), CAN_WRITE);
+        assert_eq!(driver.write(3, b"bye"), 3);
+        assert_eq!(driver.list(), [(3, BECAUSE_READ | BECAUSE_HUNG_UP)]);
+        assert_eq!(driver.write(3, b"hello?"), FAILED);
+        assert_eq!(driver.transfer(3, command::READ, 7, 1), 3);
+        assert_eq!(driver.transfer(3, command::READ, 7, 1), 0, "the end");
+        assert_eq!(driver.command(3, command::POLL), HUNG_UP);
+        assert_eq!(driver.command(3, command::CLOSE), 0);
+        assert!(driver.device.channels.is_empty());
+        assert_eq!(driver.command(3, command::WRITE), INVALID, "nobody touched the page");
+    }
+
+    #[test]
+    fn a_guest_that_talks_nonsense() {
+        let mut driver = Driver::new();
+        assert_eq!((driver.open(0), driver.open(1)), (0, 0));
+        assert_eq!(driver.write(0, b"pipe:x\0"), 7);
+        assert_eq!(driver.command(0, command::POLL), HUNG_UP, "no such service");
+        assert_eq!(driver.command(1, 99), INVALID);
+        assert_eq!(driver.write(1, b"echo\0"), 5, "older drivers leave out the first word");
+        // A buffer outside memory, and more buffers than there can be.
+        let page = PAGE + 0x1000;
+        driver.memory.write(page + BUFFERS, &u32::MAX.to_le_bytes()).unwrap();
+        driver.memory.write(page + ADDRESSES, &u64::MAX.to_le_bytes()).unwrap();
+        assert_eq!(driver.command(1, command::WRITE), FAILED);
+        // No more than a piece at a time.
+        driver.memory.write(page + ADDRESSES, &DATA.to_le_bytes()).unwrap();
+        driver.memory.write(page + ADDRESSES + 8 * u64::from(MOST), &u32::MAX.to_le_bytes()).unwrap();
+        assert_eq!(driver.command(1, command::WRITE), PIECE as i32);
+        // Nobody reads the answers: after a while it is cut off.
+        for _ in 0..UNREAD_MOST / PIECE {
+            driver.command(1, command::WRITE);
+        }
+        assert_eq!(driver.command(1, command::WRITE), FAILED);
+        // The page of a new channel lies nowhere.
+        driver.memory.write(OPENING, &u64::MAX.to_le_bytes()).unwrap();
+        driver.device.write(COMMAND, &7u32.to_le_bytes());
+        assert!(!driver.device.channels.contains_key(&7));
+    }
+}

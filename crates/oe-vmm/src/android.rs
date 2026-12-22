@@ -23,6 +23,26 @@ pub struct Android {
     pub room: u64,
     /// The public key of the user's adb, as `adbkey.pub` has it, for an image that asks who is calling.
     pub adb_key: Option<String>,
+    /// None if nobody draws for this machine.
+    pub screen: Option<Screen>,
+}
+
+/// The screen of the phone.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Screen {
+    pub width: u32,
+    pub height: u32,
+    /// How many of its points make an inch. Android draws everything larger when there are more.
+    pub density: u32,
+}
+
+impl Screen {
+    /// What Android asks for while it starts, besides the size, which it learns from the renderer.
+    pub fn properties(&self) -> Vec<(String, String)> {
+        // The second says that the phone has no buttons, so Android draws its own.
+        let properties = [("qemu.sf.lcd_density", self.density.to_string()), ("qemu.hw.mainkeys", "0".to_string())];
+        properties.map(|(name, value)| (name.to_string(), value)).to_vec()
+    }
 }
 
 /// What the machine needs to start Android.
@@ -52,7 +72,7 @@ const CACHE_SIZE: u64 = 66 << 20;
 const COMMAND_LINE: &str = "8250.nr_uarts=1 console=ttyS0,115200 printk.devkmsg=on loop.max_part=7";
 
 /// What Android itself is told, besides what comes with the image.
-const SETTINGS: [(&str, &str); 7] = [
+const SETTINGS: [(&str, &str); 8] = [
     ("androidboot.hardware", "ranchu"),
     ("androidboot.boot_devices", "pci0000:00/0000:00:03.0 pci0000:00/0000:00:06.0"),
     ("androidboot.serialno", "EMULATOR37X1X11X0"),
@@ -60,6 +80,18 @@ const SETTINGS: [(&str, &str); 7] = [
     ("androidboot.qemu", "1"),
     ("androidboot.logcat", "*:V"),
     ("androidboot.dalvik.vm.heapsize", "576m"),
+    // Its Wi-Fi is the one of `virtio::wifi`.
+    ("androidboot.qemu.virtiowifi", "1"),
+];
+
+/// What it is told when there is a screen: drawing commands go through shared memory, there is OpenGL ES 3.0,
+/// apps draw with it, and the screen shows 60 pictures a second.
+const DRAWING: [(&str, &str); 5] = [
+    ("androidboot.hardware.gltransport", "asg"),
+    ("androidboot.qemu.gltransport.name", "asg"),
+    ("androidboot.opengles.version", "196608"),
+    ("androidboot.debug.hwui.renderer", "skiagl"),
+    ("androidboot.qemu.vsync", "60"),
 ];
 
 impl Android {
@@ -74,8 +106,9 @@ impl Android {
             mkfs::ext4(&mut disk::create(new, size)?, size, &identity()?)
         })?;
 
+        let drawing = self.screen.iter().flat_map(|_| DRAWING.iter());
         let mut settings: Vec<(String, String)> =
-            SETTINGS.iter().map(|(name, value)| ((*name).to_string(), (*value).to_string())).collect();
+            SETTINGS.iter().chain(drawing).map(|(name, value)| ((*name).to_string(), (*value).to_string())).collect();
         settings.extend(checksums(&read(&self.image.join("VerifiedBootParams.textproto")).unwrap_or_default()));
         // The first word is the key. The second says whose it is, which is none of Android's business.
         if let Some(key) = self.adb_key.as_deref().and_then(|key| key.split_whitespace().next()) {
@@ -191,7 +224,7 @@ mod tests {
         for name in ["kernel-ranchu", "ramdisk.img", "system.img", "vendor.img", "encryptionkey.img"] {
             std::fs::write(image.join(name), [1; 1024]).unwrap();
         }
-        let android = Android { image, data: folder.path().join("device"), room: 1, adb_key: None };
+        let android = Android { image, data: folder.path().join("device"), room: 1, adb_key: None, screen: None };
         let ready = android.prepare().unwrap();
         assert_eq!(ready.disks.iter().map(|disk| disk.0).collect::<Vec<_>>(), [3, 4, 5, 6, 7]);
         assert!(android.prepare().is_err(), "another machine has these disks");

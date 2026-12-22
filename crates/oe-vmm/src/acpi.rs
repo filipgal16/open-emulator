@@ -3,13 +3,15 @@
 //! This is a "hardware-reduced" machine: ACPI's word for one without the timers, interrupt controllers
 //! and power registers of a 1990s PC. Linux then does not look for them.
 
-use crate::aml;
+use crate::aml::{self, Signal};
 use crate::layout::{self, ACPI};
+use crate::goldfish::{battery, fences, pipe, shared};
 use crate::memory::{GuestMemory, OutOfRange};
 use crate::{pci, power};
 
-/// Writes the tables and returns the address where the guest starts reading.
-pub fn write(memory: &GuestMemory, processors: u32) -> Result<u64, OutOfRange> {
+/// Writes the tables and returns the address where the guest starts reading. `area` is where shared memory
+/// appears, if the machine has the devices for drawing.
+pub fn write(memory: &GuestMemory, processors: u32, area: Option<u64>) -> Result<u64, OutOfRange> {
     // The root pointer goes first; it is 36 bytes long.
     let mut next = ACPI + 64;
     let mut place = |table: Vec<u8>| -> Result<u64, OutOfRange> {
@@ -19,7 +21,7 @@ pub fn write(memory: &GuestMemory, processors: u32) -> Result<u64, OutOfRange> {
         memory.write(address, &table)?;
         Ok(address)
     };
-    let devices = place(devices())?;
+    let devices = place(devices(area))?;
     let tables = [place(fixed(devices))?, place(interrupts(processors))?];
     let list = place(table(b"XSDT", 1, &tables.map(u64::to_le_bytes).concat()))?;
     memory.write(ACPI, &root(list))?;
@@ -107,7 +109,7 @@ fn interrupts(processors: u32) -> Vec<u8> {
 }
 
 /// The device table ("DSDT").
-fn devices() -> Vec<u8> {
+fn devices(area: Option<u64>) -> Vec<u8> {
     let serial = aml::device(
         "COM1",
         &[
@@ -117,30 +119,40 @@ fn devices() -> Vec<u8> {
                 "_CRS",
                 &aml::resources(&[
                     aml::ports(layout::SERIAL_PORT, 8),
-                    aml::interrupt(u32::from(layout::SERIAL_INTERRUPT)),
+                    aml::interrupt(u32::from(layout::SERIAL_INTERRUPT), Signal::Pulse),
                 ]),
             ),
         ]
         .concat(),
     );
+    let mut handed_on = vec![
+        aml::bus_zero(),
+        aml::ports(pci::PORTS, pci::PORTS_SIZE as u8),
+        aml::memory_window(layout::DEVICES, layout::DEVICES_SIZE),
+    ];
+    handed_on.extend(area.map(|start| aml::memory_window(start, shared::AREA_SIZE)));
     let bridge = aml::device(
         "PCI0",
         &[
             aml::name("_HID", &aml::eisa_id("PNP0A03")),
             aml::name("_UID", &aml::integer(0)),
-            aml::name(
-                "_CRS",
-                &aml::resources(&[
-                    aml::bus_zero(),
-                    aml::ports(pci::PORTS, pci::PORTS_SIZE as u8),
-                    aml::memory_window(layout::DEVICES as u32, layout::DEVICES_SIZE as u32),
-                ]),
-            ),
+            aml::name("_CRS", &aml::resources(&handed_on)),
         ]
         .concat(),
     );
+    // Google's drivers find their devices by these names.
+    let goldfish = |name, id, address: u64, size: u64, interrupt: u8| {
+        let uses = [aml::registers(address as u32, size as u32), aml::interrupt(interrupt.into(), Signal::Level)];
+        aml::device(name, &[aml::name("_HID", &aml::string(id)), aml::name("_CRS", &aml::resources(&uses))].concat())
+    };
+    let battery = goldfish("BATT", "GFSH0001", layout::BATTERY, battery::SIZE, layout::BATTERY_INTERRUPT);
+    let mut devices = vec![serial, bridge, battery];
+    if area.is_some() {
+        devices.push(goldfish("PIPE", "GFSH0003", layout::PIPE, pipe::SIZE, layout::PIPE_INTERRUPT));
+        devices.push(goldfish("SYNC", "GFSH0006", layout::FENCES, fences::SIZE, layout::FENCES_INTERRUPT));
+    }
     let content = [
-        aml::scope("_SB", &[serial, bridge].concat()),
+        aml::scope("_SB", &devices.concat()),
         // What to write to switch the machine off.
         aml::name("_S5", &aml::list(&[aml::integer(u64::from(power::OFF))])),
     ];
@@ -154,7 +166,7 @@ mod tests {
     #[test]
     fn the_guest_can_follow_the_tables() {
         let memory = GuestMemory::new(layout::HIGH_MEMORY);
-        let root = write(&memory, 4).unwrap();
+        let root = write(&memory, 4, Some(16 << 30)).unwrap();
         let sum = |address: u64, size: u32| {
             let mut data = vec![0; size as usize];
             memory.read(address, &mut data).unwrap();

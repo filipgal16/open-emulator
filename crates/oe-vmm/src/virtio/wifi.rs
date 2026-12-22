@@ -1,0 +1,386 @@
+//! The phone's Wi-Fi.
+//!
+//! Google's Android images come with a radio that exists in memory only, Linux's `mac80211_hwsim`. Its air is
+//! outside the machine: we get every frame that it sends, and it hears what we give it. In that air stands one
+//! [access point](crate::net::wifi), and behind it is our own [router](crate::net).
+//!
+//! The radio talks in messages of Linux's netlink. They have a head, and then facts, each with its size and its
+//! number in front.
+
+use std::collections::VecDeque;
+use std::ops::Range;
+use std::sync::Arc;
+use std::time::Instant;
+
+use crate::net::packet::{self, ETHERNET, Mac};
+use crate::net::wifi::{self, AccessPoint, BEAT, FREQUENCY};
+use crate::net::{Card, NameServer, Router};
+use crate::virtio::queue::{Chain, Queue};
+use crate::virtio::{Bell, Device, Kind, Settings};
+
+const FROM_GUEST: usize = 0;
+const TO_GUEST: usize = 1;
+
+/// The size of the message, 12 bytes about who sent it, what it is, and three more.
+const HEAD: usize = 20;
+/// What a message is: a frame, or that the air took one.
+const FRAME: u8 = 2;
+const SENT: u8 = 3;
+
+/// The numbers of the facts.
+mod fact {
+    pub const RECEIVER: u16 = 1;
+    pub const SENDER: u16 = 2;
+    pub const FRAME: u16 = 3;
+    pub const FLAGS: u16 = 4;
+    pub const RATE: u16 = 5;
+    pub const SIGNAL: u16 = 6;
+    pub const ATTEMPTS: u16 = 7;
+    pub const COOKIE: u16 = 8;
+    pub const FREQUENCY: u16 = 19;
+}
+
+/// The one a frame was for has confirmed it.
+const CONFIRMED: u32 = 4;
+
+/// How well the phone hears us: very well.
+const SIGNAL: i32 = -50;
+/// The speed of our frames is the last in the radio's list, 54 Mbit/s.
+const FASTEST: u32 = 11;
+
+/// How many messages may wait for the guest.
+const WAITING_MOST: usize = 1024;
+/// No message is longer than a page.
+const MESSAGE_MOST: usize = 4096;
+
+/// The address our router knows the guest by. The access point puts the real one in its place.
+const GUEST_MAC: Mac = [2, 0, 0, 0, 0, 1];
+
+/// What the guest's settings call the radio by: the middle of its address.
+pub const RADIO: &str = "5554";
+
+pub struct Wifi {
+    find_names: Option<NameServer>,
+    router: Option<Router>,
+    air: Air,
+    message: Vec<u8>,
+}
+
+struct Air {
+    /// The radio's own address, known once it has sent something.
+    radio: Option<Mac>,
+    point: AccessPoint,
+    /// Messages for the guest, and buffers from it for the next ones.
+    waiting: VecDeque<Vec<u8>>,
+    spare: Vec<Chain>,
+    last_beacon: Instant,
+}
+
+impl Wifi {
+    pub fn new(find_names: NameServer) -> Self {
+        let air = Air {
+            radio: None,
+            point: AccessPoint::default(),
+            waiting: VecDeque::new(),
+            spare: Vec::new(),
+            last_beacon: Instant::now(),
+        };
+        Self { find_names: Some(find_names), router: None, air, message: vec![0; MESSAGE_MOST] }
+    }
+
+    fn hear(&mut self, size: usize, now: Instant) {
+        let Some(sent) = Sent::parse(&self.message[..size]) else { return };
+        self.air.radio = Some(sent.radio);
+        let frame = &mut self.message[sent.frame.clone()];
+        let near = sent.frequency == FREQUENCY;
+        self.air.waiting.push_back(sent.confirm(near && wifi::is_for_us(frame)));
+        if !near {
+            return;
+        }
+        let mut answers = Vec::new();
+        if let (Some(packet), Some(router)) = (self.air.point.hear(frame, &mut answers), &mut self.router) {
+            router.receive(packet, now);
+        }
+        for answer in answers {
+            self.air.waiting.push_back([frame_head(sent.radio, answer.len()), answer].concat());
+        }
+    }
+}
+
+/// A frame that the radio sent.
+struct Sent {
+    radio: Mac,
+    frame: Range<usize>,
+    flags: u32,
+    /// The speeds it was to be tried at, and how often each.
+    attempts: [u8; 8],
+    cookie: [u8; 8],
+    frequency: u32,
+}
+
+impl Sent {
+    fn parse(message: &[u8]) -> Option<Self> {
+        if message.get(16) != Some(&FRAME) {
+            return None;
+        }
+        let mut sent =
+            Self { radio: [0; 6], frame: 0..0, flags: 0, attempts: [0; 8], cookie: [0; 8], frequency: 0 };
+        let mut at = HEAD;
+        while let Some([size, more_size, number, more_number]) = message.get(at..at + 4) {
+            let (size, number) = (u16::from_le_bytes([*size, *more_size]), u16::from_le_bytes([*number, *more_number]));
+            let place = at + 4..at + usize::from(size);
+            let content = message.get(place.clone())?;
+            match number {
+                fact::SENDER => sent.radio = content.try_into().ok()?,
+                fact::FRAME => sent.frame = place,
+                fact::FLAGS => sent.flags = u32::from_le_bytes(content.try_into().ok()?),
+                fact::ATTEMPTS => sent.attempts = content.try_into().ok()?,
+                fact::COOKIE => sent.cookie = content.try_into().ok()?,
+                fact::FREQUENCY => sent.frequency = u32::from_le_bytes(content.try_into().ok()?),
+                _ => {}
+            }
+            at += usize::from(size).next_multiple_of(4);
+        }
+        (!sent.frame.is_empty()).then_some(sent)
+    }
+
+    /// Tells the radio what became of its frame. It keeps every frame until it hears that.
+    fn confirm(&self, confirmed: bool) -> Vec<u8> {
+        let flags = self.flags | if confirmed { CONFIRMED } else { 0 };
+        // The first speed worked at once, and no other was tried.
+        let attempts = [self.attempts[0], 1, 0xFF, 0, 0xFF, 0, 0xFF, 0];
+        message(
+            SENT,
+            &[
+                (fact::SENDER, &self.radio),
+                (fact::FLAGS, &flags.to_le_bytes()),
+                (fact::SIGNAL, &SIGNAL.to_le_bytes()),
+                (fact::ATTEMPTS, &attempts),
+                (fact::COOKIE, &self.cookie),
+            ],
+        )
+    }
+}
+
+fn message(what: u8, facts: &[(u16, &[u8])]) -> Vec<u8> {
+    let mut message = vec![0; HEAD];
+    (message[16], message[17]) = (what, 1);
+    for (number, content) in facts {
+        message.resize(message.len().next_multiple_of(4), 0);
+        message.extend_from_slice(&(4 + content.len() as u16).to_le_bytes());
+        message.extend_from_slice(&number.to_le_bytes());
+        message.extend_from_slice(content);
+    }
+    let size = message.len() as u32;
+    message[..4].copy_from_slice(&size.to_le_bytes());
+    message
+}
+
+/// Everything in a message that comes before a frame of `size` bytes for the radio.
+fn frame_head(radio: Mac, size: usize) -> Vec<u8> {
+    let mut head = message(
+        FRAME,
+        &[
+            (fact::RECEIVER, &radio),
+            (fact::RATE, &FASTEST.to_le_bytes()),
+            (fact::SIGNAL, &SIGNAL.to_le_bytes()),
+            (fact::FREQUENCY, &FREQUENCY.to_le_bytes()),
+            (fact::FRAME, &[]),
+        ],
+    );
+    let (whole, start) = ((head.len() + size) as u32, head.len() - 4);
+    head[..4].copy_from_slice(&whole.to_le_bytes());
+    head[start..start + 2].copy_from_slice(&(4 + size as u16).to_le_bytes());
+    head
+}
+
+struct ToPhone<'a> {
+    queue: &'a mut Queue,
+    air: &'a mut Air,
+}
+
+impl Card for ToPhone<'_> {
+    fn send(&mut self, heads: &[u8], data: [&[u8]; 2], cut: Option<u16>) -> bool {
+        let kind = [heads[ETHERNET - 2], heads[ETHERNET - 1]];
+        // Without a phone, packets are lost.
+        let (Some(radio), Some(_)) = (self.air.radio, self.air.point.carry(kind)) else { return true };
+        let cut = cut.map(|cut| usize::from(cut).max(1));
+        let pieces = cut.map_or(1, |cut| (data[0].len() + data[1].len()).div_ceil(cut).max(1));
+        while self.air.spare.len() < pieces {
+            let Some(chain) = self.queue.pop() else { return false };
+            self.air.spare.push(chain);
+        }
+        let mut used: Vec<Chain> = self.air.spare.drain(..pieces).collect();
+        let mut free = used.iter_mut();
+        let point = &mut self.air.point;
+        let mut send = |heads: &[u8], data: [&[u8]; 2]| {
+            let (Some(chain), Some(outer)) = (free.next(), point.carry(kind)) else { return };
+            let heads = &heads[ETHERNET..];
+            let size = outer.len() + heads.len() + data[0].len() + data[1].len();
+            for part in [&frame_head(radio, size)[..], &outer, heads, data[0], data[1]] {
+                // It fails if the guest gave us memory that does not exist; the packet is lost then.
+                let _ = chain.write(part);
+            }
+        };
+        match cut {
+            Some(cut) => packet::cut(heads, data, cut, send),
+            None => send(heads, data),
+        }
+        self.queue.push_all(used);
+        true
+    }
+}
+
+impl Device for Wifi {
+    fn kind(&self) -> Kind {
+        Kind::Wifi
+    }
+
+    fn features(&self) -> u64 {
+        0
+    }
+
+    fn queues(&self) -> Vec<u16> {
+        vec![256, 256]
+    }
+
+    fn settings(&self) -> Arc<dyn Settings> {
+        Arc::new(Vec::new())
+    }
+
+    fn attach(&mut self, bell: Arc<dyn Bell>) {
+        // Without its thread there is no network, but there is still a machine.
+        self.router = self.find_names.take().and_then(|find_names| Router::new(GUEST_MAC, find_names, bell, Some(BEAT)).ok());
+    }
+
+    fn start(&mut self, _: u64) {
+        self.air.radio = None;
+        self.air.point = AccessPoint::default();
+        self.air.waiting.clear();
+        self.air.spare.clear();
+        if let Some(router) = &mut self.router {
+            router.reset();
+        }
+    }
+
+    fn work(&mut self, queues: &mut [Queue]) {
+        let now = Instant::now();
+        // A guest that sends and sends without taking our answers has to wait.
+        while self.air.waiting.len() < WAITING_MOST
+            && let Some(mut chain) = queues[FROM_GUEST].pop()
+        {
+            // The buffer is larger than what is in it.
+            let mut size = chain.read(&mut self.message[..HEAD]).unwrap_or(0);
+            if size == HEAD {
+                let whole = u32::from_le_bytes([self.message[0], self.message[1], self.message[2], self.message[3]]);
+                let end = (whole as usize).clamp(HEAD, MESSAGE_MOST);
+                size += chain.read(&mut self.message[HEAD..end]).unwrap_or(0);
+            }
+            queues[FROM_GUEST].push(chain);
+            self.hear(size, now);
+        }
+        queues[FROM_GUEST].signal();
+
+        let queue = &mut queues[TO_GUEST];
+        if let Some(radio) = self.air.radio
+            && self.air.waiting.is_empty()
+            && now.duration_since(self.air.last_beacon) >= BEAT
+        {
+            self.air.last_beacon = now;
+            let beacon = self.air.point.beacon();
+            self.air.waiting.push_back([frame_head(radio, beacon.len()), beacon].concat());
+        }
+        while !self.air.waiting.is_empty()
+            && let Some(mut chain) = self.air.spare.pop().or_else(|| queue.pop())
+        {
+            if let Some(message) = self.air.waiting.pop_front() {
+                let _ = chain.write(&message);
+            }
+            queue.push(chain);
+        }
+        if let Some(router) = &mut self.router
+            && self.air.waiting.is_empty()
+        {
+            router.work(&mut ToPhone { queue, air: &mut self.air }, now);
+        }
+        queue.signal();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::net::ROUTER_MAC;
+    use crate::virtio::queue::tests::queue;
+
+    const PHONE: Mac = [2, 0x15, 0xB2, 0, 0, 0];
+
+    /// The radio sends the frame of a phone that wants to join.
+    fn joining(frequency: u32) -> Vec<u8> {
+        let frame = [&[0; 4][..], &ROUTER_MAC, &PHONE, &ROUTER_MAC, &[0x10, 0]].concat();
+        let facts: [(u16, &[u8]); 6] = [
+            (fact::SENDER, &PHONE),
+            (fact::FRAME, &frame),
+            (fact::FLAGS, &[3, 0, 0, 0]),
+            (fact::ATTEMPTS, &[7, 3, 1, 3, 0xFF, 0, 0xFF, 0]),
+            (fact::COOKIE, b"a cookie"),
+            (fact::FREQUENCY, &frequency.to_le_bytes()),
+        ];
+        message(FRAME, &facts)
+    }
+
+    fn hear(wifi: &mut Wifi, message: &[u8]) -> Vec<Vec<u8>> {
+        wifi.message[..message.len()].copy_from_slice(message);
+        wifi.hear(message.len(), Instant::now());
+        wifi.air.waiting.drain(..).collect()
+    }
+
+    #[test]
+    fn every_frame_is_confirmed() {
+        let mut wifi = Wifi::new(Box::new(|| None));
+        for (frequency, flags) in [(FREQUENCY + 5, 3), (FREQUENCY, 7)] {
+            let messages = hear(&mut wifi, &joining(frequency));
+            let facts: [(u16, &[u8]); 5] = [
+                (fact::SENDER, &PHONE),
+                (fact::FLAGS, &[flags, 0, 0, 0]),
+                (fact::SIGNAL, &SIGNAL.to_le_bytes()),
+                (fact::ATTEMPTS, &[7, 1, 0xFF, 0, 0xFF, 0, 0xFF, 0]),
+                (fact::COOKIE, b"a cookie"),
+            ];
+            assert_eq!(messages[0], message(SENT, &facts));
+            // Only an access point that hears the phone answers.
+            assert_eq!(messages.len(), if frequency == FREQUENCY { 2 } else { 1 });
+            if let Some(answer) = messages.get(1) {
+                let frame = Sent::parse(answer).unwrap().frame;
+                assert_eq!((answer[frame.start], &answer[frame.start + 4..][..6]), (0x10, &PHONE[..]), "welcome");
+            }
+        }
+    }
+
+    #[test]
+    fn half_a_message_does_no_harm() {
+        let whole = joining(FREQUENCY);
+        for size in 0..whole.len() {
+            let mut wifi = Wifi::new(Box::new(|| None));
+            hear(&mut wifi, &whole[..size]);
+            assert_eq!(wifi.air.point.carry([8, 0]), None, "{size} bytes are not enough to join");
+        }
+    }
+
+    #[test]
+    fn a_packet_goes_through_the_air() {
+        let mut wifi = Wifi::new(Box::new(|| None));
+        let (mut queue, mut driver) = queue(false);
+        let heads = [&PHONE[..], &ROUTER_MAC, &[8, 0], b"heads"].concat();
+        assert!(ToPhone { queue: &mut queue, air: &mut wifi.air }.send(&heads, [b"lost", b""], None), "nobody there");
+        hear(&mut wifi, &joining(FREQUENCY));
+        assert!(!ToPhone { queue: &mut queue, air: &mut wifi.air }.send(&heads, [b"123", b"45"], None), "no buffer");
+        driver.offer(&[], &[200]);
+        assert!(ToPhone { queue: &mut queue, air: &mut wifi.air }.send(&heads, [b"123", b"45"], None));
+        let size = driver.finished().unwrap();
+        let message = driver.piece(0, size as usize);
+        assert_eq!(message[..4], size.to_le_bytes());
+        let frame = &message[Sent::parse(&message).unwrap().frame];
+        assert_eq!(&frame[wifi::HEAD..], b"\xAA\xAA\x03\0\0\0\x08\0heads12345");
+    }
+}

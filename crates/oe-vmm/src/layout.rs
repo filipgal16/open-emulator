@@ -6,6 +6,7 @@
 //! 1 MB         the kernel, then free memory
 //! 3 GB         devices: nothing here is memory
 //! 4 GB         the rest of the memory
+//! after it     the area in which shared memory appears
 //! ```
 
 /// The descriptors of the segments the kernel starts with.
@@ -37,6 +38,16 @@ pub const IO_APIC: u64 = 0xFEC0_0000;
 pub const IO_APIC_SIZE: u64 = 0x1000;
 /// The interrupt controller inside every processor.
 pub const LOCAL_APIC: u64 = 0xFEE0_0000;
+
+/// The registers of the pipe, the fences and the battery, and their wires.
+pub const PIPE: u64 = 0xFEC1_0000;
+pub const PIPE_INTERRUPT: u8 = 18;
+pub const FENCES: u64 = 0xFEC1_2000;
+pub const FENCES_INTERRUPT: u8 = 21;
+pub const BATTERY: u64 = 0xFEC1_4000;
+pub const BATTERY_INTERRUPT: u8 = 17;
+/// The place of the shared memory on the PCI bus.
+pub const SHARED_MEMORY_SLOT: u8 = 2;
 
 pub const SERIAL_PORT: u16 = 0x3F8;
 pub const SERIAL_INTERRUPT: u8 = 4;

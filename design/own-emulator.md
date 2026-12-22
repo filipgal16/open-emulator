@@ -175,27 +175,31 @@ emulator until milestone 8.
   than 50 MB/s. (Installing an app has to wait: Android starts its package manager only once it has a
   display.)
 - **Result:** adb answers 6.4 seconds after the start, pushes 172 MB/s and pulls 356 MB/s. Over the
-  network device, Android takes 430 MB/s from this PC and sends it 700 MB/s. Not there yet: IPv6, and
-  what Android itself needs before it says it is online (its Wi-Fi or its modem).
+  network device, Android takes 430 MB/s from this PC and sends it 700 MB/s. Not there yet: IPv6.
 
-### 4. It has a picture
+### 4. It has a picture (done, 22 December 2026)
 
 - **What:** the goldfish pipe, the shared-memory device and the fence device beside it; answers for the
   sensor service; `gfxstream` behind the picture; first through the copy that Google's emulator already put
   on the development PC, then through our own build.
 - **Done when** Android reaches its home screen, `sys.boot_completed` is 1, the picture matches what
   Android itself captures, `adb install` installs an app, and Android downloads a 1 GB file.
-- **Settled on 22 December 2026, with the library alone and no Android yet:** drawing goes through
-  shared memory (`androidboot.hardware.gltransport=asg`), not through `virtio-gpu`: the image has no
-  picture memory for that. Both Android images contain the code for it. The library's plain C interface
-  serves it: a question and its answer take 17 µs, against 290 µs through the pipe, and a test picture
-  came out right in a window of ours. Three small functions are only on its C++ side (shared pixels,
-  fences, freeing a picture); our own build will export them.
+- **Result:** all of it. The home screen is there after 21 seconds, 47 on the very first start, with OpenGL
+  ES 3.1 on the PC's own graphics card. Our picture is the one Android takes of itself, to the last bit. Android is
+  online: the image joins a Wi-Fi by itself if there is one, so we play the access point. 1 GB came in at
+  64 MB/s and undamaged. At rest it all takes a tenth of one processor.
+- **How it draws:** through shared memory (`androidboot.hardware.gltransport=asg`), not through
+  `virtio-gpu`: the image has no picture memory for that. The library's plain C interface serves it: a
+  question and its answer take 17 µs, against 290 µs through the pipe.
+- **Reading a finished picture** takes 2 ms if it may be the one before the newest, and 9 ms if it must be the
+  newest. So while things move we take the first kind, and when they stop, the second.
+- **Left for later:** our own build of `gfxstream`. The parts we need that are only on its C++ side (shared
+  pixels, fences, freeing a picture, the screen) are found in Google's copy by their place in a table; our
+  build will export them. Installing 160 MB over adb takes 16 seconds, which is too long.
 - **Still open:**
-  1. Does Android 14 draw this way as shipped? The code is there; it has not run yet.
-  2. Can memory from the graphics driver be mapped into the guest? Vulkan needs it.
-  3. Can `gfxstream` save and restore a running app's pictures on that path? Milestone 7 depends on it.
-  4. Can the screen change its size while Android runs?
+  1. Can memory from the graphics driver be mapped into the guest? Vulkan needs it.
+  2. Can `gfxstream` save and restore a running app's pictures on that path? Milestone 7 depends on it.
+  3. Can the screen change its size while Android runs?
 
 ### 5. It works in the app
 
@@ -239,7 +243,6 @@ Milestones 1 to 3 are well understood. 4, 7 and 8 carry the risk. 6 is long.
 
 | Risk | What we do about it |
 |---|---|
-| Android's drawing through shared memory does not work with Google's image as shipped | The library's half is tested. The way back is the pipe, which Google's emulator uses |
 | Saving Android's pictures: Google's own emulator sometimes comes back with black ones | Test it in milestone 4. The way back is to save at the home screen, with no game open |
 | Laptops with two graphics cards: `gfxstream` and the app pick different ones | Choose the card once and tell both |
 | Windows 10 lacks newer hypervisor calls | Use only what version 20H2 has, or check at start and fall back |

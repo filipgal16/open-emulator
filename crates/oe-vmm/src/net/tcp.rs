@@ -125,6 +125,11 @@ impl<S: Stream> Connection<S> {
         self.again_at
     }
 
+    /// Whether something waits until Windows has room for it, or is connected.
+    pub fn wants_to_write(&self) -> bool {
+        !self.connected || !self.from_guest.is_empty()
+    }
+
     /// Takes a segment from the guest. The connection is over when this says no.
     pub fn receive(&mut self, segment: &Segment<'_>, now: Instant) -> bool {
         if segment.flags & RST != 0 {

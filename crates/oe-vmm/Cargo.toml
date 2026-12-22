@@ -20,8 +20,10 @@ mio = { workspace = true }
 oe-formats = { workspace = true }
 
 [dev-dependencies]
+crc32fast = { workspace = true }
 tempfile = { workspace = true }
 
 [target.'cfg(windows)'.dependencies]
+oe-gfxstream = { workspace = true }
 oe-whp = { workspace = true }
 oe-win = { workspace = true }

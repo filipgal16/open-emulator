@@ -11,6 +11,7 @@ pub mod pci;
 pub mod queue;
 pub mod rng;
 pub mod vsock;
+pub mod wifi;
 
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
 
@@ -40,6 +41,7 @@ pub enum Kind {
     Console,
     Random,
     Vsock,
+    Wifi,
 }
 
 impl Kind {
@@ -50,12 +52,14 @@ impl Kind {
             Self::Console => 3,
             Self::Random => 4,
             Self::Vsock => 19,
+            Self::Wifi => 29,
         }
     }
 
     fn class(self) -> u32 {
         match self {
             Self::Network => 0x02_0000,
+            Self::Wifi => 0x02_8000,
             Self::Disk => 0x01_0000,
             Self::Console => 0x07_8000,
             Self::Random => 0x10_0000,

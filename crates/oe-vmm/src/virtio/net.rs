@@ -122,7 +122,7 @@ impl Device for NetworkCard {
 
     fn attach(&mut self, bell: Arc<dyn Bell>) {
         // Without its thread there is no network, but there is still a machine.
-        self.router = self.find_names.take().and_then(|find_names| Router::new(MAC, find_names, bell).ok());
+        self.router = self.find_names.take().and_then(|find_names| Router::new(MAC, find_names, bell, None).ok());
     }
 
     fn start(&mut self, _: u64) {

@@ -90,10 +90,16 @@ pub fn bus_zero() -> Vec<u8> {
 }
 
 /// A range of addresses that a bridge hands on to the devices behind it.
-pub fn memory_window(start: u32, size: u32) -> Vec<u8> {
+pub fn memory_window(start: u64, size: u64) -> Vec<u8> {
     const MEMORY: u8 = 0;
     const WRITABLE: u8 = 1;
-    window(0x87, MEMORY, WRITABLE, [0, start, start + (size - 1), 0, size].map(u32::to_le_bytes).concat())
+    window(0x8A, MEMORY, WRITABLE, [0, start, start + (size - 1), 0, size].map(u64::to_le_bytes).concat())
+}
+
+/// The addresses at which a device has its registers.
+pub fn registers(start: u32, size: u32) -> Vec<u8> {
+    const WRITABLE: u8 = 1;
+    [&[0x86, 9, 0, WRITABLE][..], &start.to_le_bytes(), &size.to_le_bytes()].concat()
 }
 
 /// A range with fixed ends. The numbers are its granularity, first, last, offset and length.
@@ -104,11 +110,19 @@ fn window(tag: u8, kind: u8, kind_flags: u8, numbers: Vec<u8>) -> Vec<u8> {
     [&[tag][..], &((head.len() + numbers.len()) as u16).to_le_bytes(), &head, &numbers].concat()
 }
 
-/// An interrupt that comes as a short pulse.
-pub fn interrupt(number: u32) -> Vec<u8> {
+/// How an interrupt comes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Signal {
+    /// As a short pulse.
+    Pulse,
+    /// It lasts until the device has been served.
+    Level,
+}
+
+pub fn interrupt(number: u32, signal: Signal) -> Vec<u8> {
     const CONSUMER: u8 = 1;
-    const EDGE: u8 = 1 << 1;
-    [&[0x89, 6, 0, CONSUMER | EDGE, 1][..], &number.to_le_bytes()].concat()
+    let signal = if signal == Signal::Pulse { 1 << 1 } else { 0 };
+    [&[0x89, 6, 0, CONSUMER | signal, 1][..], &number.to_le_bytes()].concat()
 }
 
 #[cfg(test)]
@@ -129,6 +143,11 @@ mod tests {
         assert_eq!(integer(0x3F8), [0x0B, 0xF8, 0x03]);
         // WordBusNumber (, MinFixed, MaxFixed, , 0, 0, 0, 0, 1), as iasl writes it
         assert_eq!(bus_zero(), [0x88, 0x0D, 0, 2, 0x0C, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0]);
+        // Memory32Fixed (ReadWrite, 0xFEC10000, 0x2000)
+        assert_eq!(registers(0xFEC1_0000, 0x2000), [0x86, 9, 0, 1, 0, 0, 0xC1, 0xFE, 0, 0x20, 0, 0]);
+        // QWordMemory (, , MinFixed, MaxFixed, , ReadWrite, 0, 0x400000000, 0x7FFFFFFFF, 0, 0x400000000)
+        let window = memory_window(16 << 30, 16 << 30);
+        assert_eq!((window.len(), &window[..6], window[18], window[22..30].to_vec()), (46, &[0x8A, 0x2B, 0, 0, 0x0C, 1][..], 4, 0x7_FFFF_FFFFu64.to_le_bytes().to_vec()));
         // Name (_S5, Package () { 5 })
         assert_eq!(name("_S5", &list(&[integer(5)])), [0x08, b'_', b'S', b'5', b'_', 0x12, 4, 1, 0x0A, 5]);
         // Scope (\_SB) { Device (COM1) {} }
