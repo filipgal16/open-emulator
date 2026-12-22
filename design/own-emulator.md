@@ -56,10 +56,11 @@ We booted both of Google's images and listed what they talk to (`emulator-data/e
 So: **Android 14 first, `virtio` for everything that is used often, and one small goldfish pipe.**
 
 - `virtio` is a standard, and Google's next emulator (preview, for Android 17 images) moves to it too.
-- The pipe cannot be left out while the image is Google's. The sensor service opens it at every boot and
-  stops if nobody answers, and the picture memory asks for it for every buffer; Android does not reach
-  its home screen without either. It is a simple device: a program in Android opens a named channel, and
-  our side answers. We need the names `sensors` and `refcount` for the home screen, and the rest later.
+- The pipe cannot be left out while the image is Google's: every program that draws asks it for a number
+  (`GLProcessPipe`), and every buffer for a picture opens it (`refcount`). It is a simple device: a
+  program in Android opens a named channel, and our side answers.
+- Android 14's other services, the sensors among them, call us over `vsock` instead. The sensor service
+  stops if nobody answers.
 - Android 11 is what the app installs by default today, and the only one here with the Play Store. It has
   to run too, or be replaced, before Google's emulator can go (milestone 6).
 
@@ -95,7 +96,7 @@ interruption and its interrupt shadow along with the APIC.
  │ iced window                 │  control  │ machine: memory, processors, boot        │
  │ Android's picture           │◄─────────►│ PC parts: clock, serial port, interrupts │
  │ key mapping, macros, store  │ named pipe│ virtio: disk, net, vsock, input, sound   │
- │ oe-engine: AndroidEngine    │           │ virtio-gpu ─► gfxstream ─► graphics card │
+ │ oe-engine: AndroidEngine    │           │ drawing ─► gfxstream ─► graphics card    │
  └─────────────────────────────┘◄──────────┤                                          │
           shared texture                   └─────────────────┬────────────────────────┘
           adb on 127.0.0.1                    oe-whp: Windows Hypervisor Platform
@@ -121,7 +122,8 @@ interruption and its interrupt shadow along with the APIC.
   working unchanged.
 - **Input:** a touch screen with ten fingers and a keyboard, named as the emulator names them, so that
   Android's own settings files for them apply.
-- **Picture:** `virtio-gpu`, with `gfxstream` behind it. First copied once on the graphics card into a
+- **Picture:** Android writes its drawing commands into memory it shares with `gfxstream`, through
+  Google's shared-memory device, which we write. The picture is first copied once on the graphics card into a
   texture both processes can open; directly shared later. Changing the window's size should
   change the virtual screen itself. Google's image does not listen for that as shipped, so today's
   `wm size` and cropping stay until it does.
@@ -178,17 +180,20 @@ emulator until milestone 8.
 
 ### 4. It has a picture
 
-- **What:** the goldfish pipe with its `sensors` and `refcount` channels, and the shared memory device
-  beside it; `gfxstream` behind the picture; first through the copy that Google's emulator already put
+- **What:** the goldfish pipe, the shared-memory device and the fence device beside it; answers for the
+  sensor service; `gfxstream` behind the picture; first through the copy that Google's emulator already put
   on the development PC, then through our own build.
 - **Done when** Android reaches its home screen, `sys.boot_completed` is 1, the picture matches what
   Android itself captures, `adb install` installs an app, and Android downloads a 1 GB file.
-- **The biggest unknown in the plan.** The image's graphics library has the whole
-  `virtio-gpu` path in it (we looked), and a boot setting picks it
-  (`androidboot.hardware.gltransport`). Four questions to settle before building on it:
-  1. Does it draw through `virtio-gpu` as shipped, or do we send the drawing through the pipe, as
-     Google's emulator does with this image?
-  2. Can memory from the graphics driver be mapped into the guest?
+- **Settled on 22 December 2026, with the library alone and no Android yet:** drawing goes through
+  shared memory (`androidboot.hardware.gltransport=asg`), not through `virtio-gpu`: the image has no
+  picture memory for that. Both Android images contain the code for it. The library's plain C interface
+  serves it: a question and its answer take 17 µs, against 290 µs through the pipe, and a test picture
+  came out right in a window of ours. Three small functions are only on its C++ side (shared pixels,
+  fences, freeing a picture); our own build will export them.
+- **Still open:**
+  1. Does Android 14 draw this way as shipped? The code is there; it has not run yet.
+  2. Can memory from the graphics driver be mapped into the guest? Vulkan needs it.
   3. Can `gfxstream` save and restore a running app's pictures on that path? Milestone 7 depends on it.
   4. Can the screen change its size while Android runs?
 
@@ -234,7 +239,7 @@ Milestones 1 to 3 are well understood. 4, 7 and 8 carry the risk. 6 is long.
 
 | Risk | What we do about it |
 |---|---|
-| Graphics through `virtio-gpu` does not work with Google's image | Settle it at the start of milestone 4, before building anything on it |
+| Android's drawing through shared memory does not work with Google's image as shipped | The library's half is tested. The way back is the pipe, which Google's emulator uses |
 | Saving Android's pictures: Google's own emulator sometimes comes back with black ones | Test it in milestone 4. The way back is to save at the home screen, with no game open |
 | Laptops with two graphics cards: `gfxstream` and the app pick different ones | Choose the card once and tell both |
 | Windows 10 lacks newer hypervisor calls | Use only what version 20H2 has, or check at start and fall back |
