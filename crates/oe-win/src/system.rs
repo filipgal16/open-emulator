@@ -11,6 +11,8 @@ use std::time::Duration;
 
 use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, ERROR_CANCELLED, WAIT_OBJECT_0, WAIT_TIMEOUT};
 use windows_sys::Win32::Storage::FileSystem::{GetDiskFreeSpaceExW, GetShortPathNameW};
+use windows_sys::Win32::System::IO::DeviceIoControl;
+use windows_sys::Win32::System::Ioctl::FSCTL_SET_SPARSE;
 use windows_sys::Win32::System::Registry::{RegCloseKey, RegOpenKeyExW, HKEY, HKEY_LOCAL_MACHINE, KEY_READ};
 use windows_sys::Win32::System::Services::{
     CloseServiceHandle, OpenSCManagerW, OpenServiceW, QueryServiceStatus, SC_MANAGER_CONNECT, SERVICE_QUERY_STATUS,
@@ -51,6 +53,17 @@ fn short_path(path: &Path) -> Option<PathBuf> {
     let mut short = [0u16; 1024];
     let length = unsafe { GetShortPathNameW(long.as_ptr(), short.as_mut_ptr(), short.len() as u32) } as usize;
     (1..short.len()).contains(&length).then(|| PathBuf::from(OsString::from_wide(&short[..length])))
+}
+
+/// Lets a file have holes: stretches that were never written read as zeros and take no space.
+pub fn make_sparse(file: &std::fs::File) -> std::io::Result<()> {
+    use std::os::windows::io::AsRawHandle;
+    let mut returned = 0;
+    // SAFETY: the handle is open for the length of the call, which takes no buffers.
+    let done = unsafe {
+        DeviceIoControl(file.as_raw_handle(), FSCTL_SET_SPARSE, std::ptr::null(), 0, std::ptr::null_mut(), 0, &mut returned, std::ptr::null_mut())
+    };
+    if done == 0 { Err(std::io::Error::last_os_error()) } else { Ok(()) }
 }
 
 /// How many bytes this user can still write where `path` is, or will be: the folder itself need

@@ -18,6 +18,7 @@ pub mod gpt;
 pub mod initrd;
 pub mod iso9660;
 pub mod lp;
+pub mod mkfs;
 pub mod qemu_args;
 pub mod recipe;
 pub mod recipe_compat;

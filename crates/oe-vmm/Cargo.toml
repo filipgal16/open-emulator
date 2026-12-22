@@ -14,5 +14,13 @@ name = "oe_vmm"
 name = "open-vmm"
 path = "src/main.rs"
 
+[dependencies]
+getrandom = { workspace = true }
+oe-formats = { workspace = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }
+
 [target.'cfg(windows)'.dependencies]
 oe-whp = { workspace = true }
+oe-win = { workspace = true }

@@ -6,7 +6,7 @@
 use crate::aml;
 use crate::layout::{self, ACPI};
 use crate::memory::{GuestMemory, OutOfRange};
-use crate::power;
+use crate::{pci, power};
 
 /// Writes the tables and returns the address where the guest starts reading.
 pub fn write(memory: &GuestMemory, processors: u32) -> Result<u64, OutOfRange> {
@@ -123,8 +123,24 @@ fn devices() -> Vec<u8> {
         ]
         .concat(),
     );
+    let bridge = aml::device(
+        "PCI0",
+        &[
+            aml::name("_HID", &aml::eisa_id("PNP0A03")),
+            aml::name("_UID", &aml::integer(0)),
+            aml::name(
+                "_CRS",
+                &aml::resources(&[
+                    aml::bus_zero(),
+                    aml::ports(pci::PORTS, pci::PORTS_SIZE as u8),
+                    aml::memory_window(layout::DEVICES as u32, layout::DEVICES_SIZE as u32),
+                ]),
+            ),
+        ]
+        .concat(),
+    );
     let content = [
-        aml::scope("_SB", &serial),
+        aml::scope("_SB", &[serial, bridge].concat()),
         // What to write to switch the machine off.
         aml::name("_S5", &aml::list(&[aml::integer(u64::from(power::OFF))])),
     ];

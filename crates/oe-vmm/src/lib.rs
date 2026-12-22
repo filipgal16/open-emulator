@@ -18,15 +18,19 @@ pub static TRACE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool:
 
 pub mod acpi;
 pub mod aml;
+pub mod android;
 pub mod boot;
 pub mod bus;
 pub mod cli;
 pub mod clock;
 pub mod cpuid;
+pub mod disk;
 pub mod ioapic;
 pub mod layout;
 #[cfg(windows)]
 pub mod machine;
 pub mod memory;
+pub mod pci;
 pub mod power;
 pub mod serial;
+pub mod virtio;

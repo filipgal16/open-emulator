@@ -6,10 +6,15 @@ const USAGE: &str = "\
 Runs a virtual machine until it switches itself off.
 
 Usage: open-vmm --kernel <file> [options]
+       open-vmm --android <folder> --data <folder> [options]
 
+  --android <folder>   the Android system image to start, as Google ships it
+  --data <folder>      where this device keeps what it writes
+  --room <n>           how many GB the user has on a new device (default 6)
+  --log <file>         where Android's log goes
   --kernel <file>      the Linux kernel to start (a bzImage)
   --ramdisk <file>     the files it starts with (an initramfs)
-  --append <text>      the kernel's command line
+  --append <text>      the kernel's command line, or what to add to Android's
   --processors <n>     how many processors the machine has (default 4)
   --memory <n>         its memory in MB (default 2048)
   --trace              say what the guest asked for that this machine does not have
@@ -18,9 +23,13 @@ The machine's serial port is this window: what the guest writes appears here.
 ";
 
 /// What the command line asks for.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Options {
-    pub kernel: String,
+    pub android: Option<String>,
+    pub data: Option<String>,
+    pub room_gb: u64,
+    pub log: Option<String>,
+    pub kernel: Option<String>,
     pub ramdisk: Option<String>,
     pub append: String,
     pub processors: u32,
@@ -31,12 +40,16 @@ pub struct Options {
 impl Options {
     /// Reads the command line; the error is a sentence for the user.
     pub fn parse(arguments: Vec<String>) -> Result<Self, String> {
-        let mut options = Self { kernel: String::new(), ramdisk: None, append: String::new(), processors: 4, memory_mb: 2048, trace: false };
+        let mut options = Self { room_gb: 6, processors: 4, memory_mb: 2048, ..Self::default() };
         let mut arguments = arguments.into_iter();
         while let Some(option) = arguments.next() {
             let mut value = || arguments.next().ok_or_else(|| format!("{option} needs a value"));
             match option.as_str() {
-                "--kernel" => options.kernel = value()?,
+                "--android" => options.android = Some(value()?),
+                "--data" => options.data = Some(value()?),
+                "--room" => options.room_gb = number(&option, &value()?)?,
+                "--log" => options.log = Some(value()?),
+                "--kernel" => options.kernel = Some(value()?),
                 "--ramdisk" => options.ramdisk = Some(value()?),
                 "--append" => options.append = value()?,
                 "--processors" => options.processors = number(&option, &value()?)?,
@@ -45,7 +58,12 @@ impl Options {
                 _ => return Err(format!("there is no option {option}")),
             }
         }
-        if options.kernel.is_empty() { Err("--kernel is missing".to_string()) } else { Ok(options) }
+        match (&options.android, &options.kernel) {
+            (None, None) => Err("either --kernel or --android is needed".to_string()),
+            (Some(_), Some(_)) => Err("--android brings its own kernel".to_string()),
+            (Some(_), None) if options.data.is_none() => Err("--android needs --data".to_string()),
+            _ => Ok(options),
+        }
     }
 }
 
@@ -78,22 +96,46 @@ pub fn run(arguments: Vec<String>) -> ExitCode {
 
 #[cfg(windows)]
 fn start(options: &Options) -> Result<(), String> {
-    use std::io::Read;
+    use std::io::{Read, Write};
 
+    use crate::android::{self, Android, Ready};
     use crate::boot::Linux;
     use crate::bus::lock;
     use crate::machine::{Machine, Spec};
     use crate::power::Ending;
+    use crate::virtio::Device;
+    use crate::virtio::console::Console;
+    use crate::virtio::rng::Random;
 
     crate::TRACE.store(options.trace, std::sync::atomic::Ordering::Relaxed);
     let read = |path: &String| std::fs::read(path).map_err(|error| format!("cannot read {path}: {error}"));
-    let kernel = read(&options.kernel)?;
-    let ramdisk = options.ramdisk.as_ref().map(read).transpose()?.unwrap_or_default();
+    let Ready { kernel, ramdisk, command_line, disks: mut devices } = match (&options.android, &options.data) {
+        (Some(image), Some(data)) => {
+            let android = Android { image: image.into(), data: data.into(), room: options.room_gb << 30 };
+            let mut ready = android.prepare().map_err(|error| error.to_string())?;
+            ready.command_line = format!("{} {}", ready.command_line, options.append);
+            let log: Box<dyn Write + Send> = match &options.log {
+                Some(path) => Box::new(std::fs::File::create(path).map_err(|error| format!("cannot write {path}: {error}"))?),
+                None => Box::new(std::io::sink()),
+            };
+            let console: Box<dyn Device> = Box::new(Console::new(vec![Box::new(std::io::sink()), log]));
+            ready.disks.push((android::FREE_SLOT, console));
+            ready
+        }
+        _ => Ready {
+            kernel: options.kernel.as_ref().map(read).transpose()?.unwrap_or_default(),
+            ramdisk: options.ramdisk.as_ref().map(read).transpose()?.unwrap_or_default(),
+            command_line: options.append.clone(),
+            disks: Vec::new(),
+        },
+    };
+    devices.push((android::FREE_SLOT + 1, Box::new(Random)));
     let machine = Machine::new(Spec {
         processors: options.processors,
         memory: options.memory_mb.saturating_mul(1 << 20),
-        linux: Linux { kernel: &kernel, ramdisk: &ramdisk, command_line: &options.append },
+        linux: Linux { kernel: &kernel, ramdisk: &ramdisk, command_line: &command_line },
         serial: Box::new(std::io::stdout()),
+        devices,
     })
     .map_err(|error| error.to_string())?;
 
@@ -129,9 +171,11 @@ mod tests {
     #[test]
     fn options_and_their_mistakes() {
         let options = parse("--kernel bzImage --processors 2 --memory 512 --append quiet").unwrap();
-        assert_eq!((options.kernel.as_str(), options.processors, options.memory_mb), ("bzImage", 2, 512));
+        assert_eq!((options.kernel.as_deref(), options.processors, options.memory_mb), (Some("bzImage"), 2, 512));
         assert_eq!((options.append.as_str(), options.ramdisk), ("quiet", None));
-        assert_eq!(parse("--memory 512").unwrap_err(), "--kernel is missing");
+        assert_eq!(parse("--memory 512").unwrap_err(), "either --kernel or --android is needed");
+        assert_eq!(parse("--android image").unwrap_err(), "--android needs --data");
+        assert_eq!(parse("--android image --kernel k").unwrap_err(), "--android brings its own kernel");
         assert_eq!(parse("--kernel").unwrap_err(), "--kernel needs a value");
         assert_eq!(parse("--kernel k --memory lots").unwrap_err(), "--memory needs a number, not \"lots\"");
         assert_eq!(parse("--cpus 2").unwrap_err(), "there is no option --cpus");
