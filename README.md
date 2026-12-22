@@ -419,6 +419,7 @@ crates/
                     queue, the Core API and its event stream
   oe-ui/            the iced GUI; builds open-emulator.exe
   oe-whp/           the Windows Hypervisor Platform behind a safe interface
+  oe-gfxstream/     Google's graphics library behind a safe interface
   oe-vmm/           our own virtual PC, not used by the app yet; builds open-vmm
 xtask/              cargo xtask: dist, rom-build, rom-check, wallpaper, icon, bench, ...
 packaging/windows/  installer.nsi, the NSIS installer script

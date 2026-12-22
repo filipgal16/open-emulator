@@ -1,8 +1,8 @@
 //! The virtual PC that Android runs in.
 //!
 //! `design/own-emulator.md` is the plan this follows. Everything here is plain Rust that never calls
-//! the operating system, so it is tested on any machine, except [`machine`]: that part joins the pieces
-//! to the hypervisor (`oe-whp`) and exists only on Windows.
+//! the operating system, so it is tested on any machine. The exceptions exist only on Windows: [`machine`]
+//! joins the pieces to the hypervisor (`oe-whp`), and [`renderer`] to the graphics card (`oe-gfxstream`).
 
 /// Tells the developer about something the guest tried that this machine does not have.
 macro_rules! trace {
@@ -26,6 +26,7 @@ pub mod cli;
 pub mod clock;
 pub mod cpuid;
 pub mod disk;
+pub mod goldfish;
 pub mod ioapic;
 pub mod layout;
 #[cfg(windows)]
@@ -34,5 +35,8 @@ pub mod memory;
 pub mod net;
 pub mod pci;
 pub mod power;
+#[cfg(windows)]
+pub mod renderer;
 pub mod serial;
+pub mod services;
 pub mod virtio;

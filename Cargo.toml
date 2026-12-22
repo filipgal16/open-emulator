@@ -13,6 +13,7 @@ publish = false
 oe-formats = { path = "crates/oe-formats" }
 oe-win = { path = "crates/oe-win" }
 oe-whp = { path = "crates/oe-whp" }
+oe-gfxstream = { path = "crates/oe-gfxstream" }
 oe-engine = { path = "crates/oe-engine" }
 oe-core = { path = "crates/oe-core" }
 oe-store = { path = "crates/oe-store" }
@@ -32,6 +33,7 @@ windows-sys = { version = "0.61", features = [
     "Win32_System_Diagnostics_ToolHelp",
     "Win32_System_IO",
     "Win32_System_Ioctl",
+    "Win32_System_Memory",
     "Win32_System_Registry",
     "Win32_System_Services",
     "Win32_System_SystemInformation",

@@ -10,11 +10,17 @@ use oe_whp::{Access, Config, Delivery, Doorbell, Event, Interrupt, LongMode, Out
 use crate::boot::{self, Linux};
 use crate::bus::{Bus, Shared, lock};
 use crate::clock::Clock;
+use crate::goldfish::battery::{self, Battery};
+use crate::goldfish::fences::{self, Fences, Timelines};
+use crate::goldfish::pipe::{self, Pipe};
+use crate::goldfish::shared::{self, Area, SharedMemory, Stage};
+use crate::goldfish::{Renderer, Sides};
 use crate::ioapic::{IoApic, Message, Processors, Wire};
 use crate::memory::{GuestMemory, OutOfRange, PAGE};
 use crate::pci::{self, PciBus};
 use crate::power::{self, Ending, PowerPorts, Switch};
 use crate::serial::Serial;
+use crate::services::Directory;
 use crate::virtio::pci::{Transport, Worker};
 use crate::virtio::{self, Bell};
 use crate::{acpi, cpuid, layout};
@@ -80,6 +86,14 @@ pub struct Spec<'a> {
     pub serial: Box<dyn Write + Send>,
     /// The devices on the PCI bus, each with its place there: 1 to 31.
     pub devices: Vec<(u8, Box<dyn virtio::Device>)>,
+    /// For a guest that draws.
+    pub graphics: Option<Graphics>,
+}
+
+/// Who draws for the guest, and the services that its programs reach through pipes.
+pub struct Graphics {
+    pub renderer: Arc<dyn Renderer>,
+    pub services: Directory,
 }
 
 /// Everything around the processors.
@@ -140,8 +154,24 @@ impl Outside for Board {
     }
 }
 
-/// Hands the interrupts of the devices to the hypervisor.
+/// Hands on to the hypervisor what the devices want from it.
 struct ToPartition(Arc<Partition>);
+
+impl Stage for ToPartition {
+    unsafe fn show(&self, host: *mut u8, address: u64, size: u64) -> bool {
+        // SAFETY: as the caller promises.
+        let shown = unsafe { self.0.map(host, address, size, Access::ReadWriteExecute) };
+        if let Err(error) = &shown {
+            eprintln!("open-vmm: no shared memory: {error}");
+        }
+        shown.is_ok()
+    }
+
+    fn hide(&self, address: u64, size: u64) {
+        // Only what is shown is hidden, so this cannot fail.
+        let _ = self.0.unmap(address, size);
+    }
+}
 
 impl Processors for ToPartition {
     fn interrupt(&self, message: Message) {
@@ -200,14 +230,18 @@ impl Machine {
 
         let interrupts: Arc<dyn Processors> = Arc::new(ToPartition(Arc::clone(&partition)));
         let io_apic = Arc::new(Mutex::new(IoApic::new(interrupts.clone())));
-        let wire = Wire::new(Arc::clone(&io_apic), layout::SERIAL_INTERRUPT);
-        let serial = Arc::new(Mutex::new(Serial::new(spec.serial, Box::new(move |up| wire.set(up)))));
+        let line = |number| {
+            let wire = Wire::new(Arc::clone(&io_apic), number);
+            Box::new(move |up| wire.set(up))
+        };
+        let serial = Arc::new(Mutex::new(Serial::new(spec.serial, line(layout::SERIAL_INTERRUPT))));
         let switch = Switch::default();
         let mut ports = Bus::default();
         ports.add(u64::from(layout::SERIAL_PORT), 8, serial.clone());
         ports.add(u64::from(layout::POWER_PORT), u64::from(power::PORTS), Arc::new(Mutex::new(PowerPorts(switch.clone()))));
         let mut devices = Bus::default();
         devices.add(layout::IO_APIC, layout::IO_APIC_SIZE, io_apic.clone());
+        devices.add(layout::BATTERY, battery::SIZE, Arc::new(Mutex::new(Battery)));
 
         let mut bus = PciBus::default();
         let mut workers = Vec::new();
@@ -225,10 +259,25 @@ impl Machine {
             bus.add(slot, transport);
             workers.push(worker);
         }
+        let area = spec.graphics.map(|Graphics { renderer, services }| {
+            let start = memory.end().next_multiple_of(shared::AREA_SIZE);
+            let area = Arc::new(Area::new(start, Arc::new(ToPartition(Arc::clone(&partition)))));
+            let timelines = Arc::new(Timelines::new(line(layout::FENCES_INTERRUPT)));
+            renderer.connect(Arc::new(Sides { area: area.clone(), timelines: timelines.clone() }));
+            let pipe = Pipe::new(memory.clone(), services, line(layout::PIPE_INTERRUPT));
+            devices.add(layout::PIPE, pipe::SIZE, Arc::new(Mutex::new(pipe)));
+            let fences = Fences::new(memory.clone(), renderer.clone(), timelines);
+            devices.add(layout::FENCES, fences::SIZE, Arc::new(Mutex::new(fences)));
+            let address = layout::DEVICES + u64::from(layout::SHARED_MEMORY_SLOT) * u64::from(virtio::pci::SIZE);
+            let shared = Arc::new(Mutex::new(SharedMemory::new(address as u32, memory.clone(), area, renderer)));
+            devices.add(address, u64::from(shared::REGISTERS_SIZE), shared.clone());
+            bus.add(layout::SHARED_MEMORY_SLOT, shared);
+            start
+        });
         ports.add(u64::from(pci::PORTS), u64::from(pci::PORTS_SIZE), Arc::new(Mutex::new(bus)));
 
         memory.write(layout::FIRMWARE_START, &power::FIRMWARE)?;
-        let tables = acpi::write(&memory, spec.processors)?;
+        let tables = acpi::write(&memory, spec.processors, area)?;
         let entry = spec.linux.load(&memory, tables)?;
         let mut processors = (0..spec.processors).map(|index| partition.processor(index)).collect::<Result<Vec<_>, _>>()?;
         let (first, others) = processors.split_first_mut().expect("at least one processor");

@@ -8,6 +8,7 @@
 
 pub mod packet;
 pub mod tcp;
+pub mod wifi;
 
 use std::collections::{HashMap, VecDeque};
 use std::io::{Error, ErrorKind, Read, Result, Write};
@@ -29,7 +30,7 @@ pub const GUEST: Ipv4Addr = Ipv4Addr::new(10, 0, 2, 15);
 pub const ROUTER: Ipv4Addr = Ipv4Addr::new(10, 0, 2, 2);
 pub const NAME_SERVER: Ipv4Addr = Ipv4Addr::new(10, 0, 2, 3);
 const MASK: Ipv4Addr = Ipv4Addr::new(255, 255, 255, 0);
-const ROUTER_MAC: Mac = [0x52, 0x55, 10, 0, 2, 2];
+pub const ROUTER_MAC: Mac = [0x52, 0x55, 10, 0, 2, 2];
 
 /// How long a UDP port of the guest's stays open without traffic, and how many there may be.
 const UDP_PATIENCE: Duration = Duration::from_secs(120);
@@ -61,6 +62,8 @@ struct Outside {
     /// Windows has said something about it. Before that, only this tells whether it is connected: Windows
     /// already knows an address for the other side.
     has_news: bool,
+    /// What Windows is to tell about.
+    interest: Interest,
 }
 
 impl Read for Outside {
@@ -119,7 +122,7 @@ const TICK: Duration = Duration::from_millis(250);
 const WAKER: Token = Token(0);
 
 impl Watcher {
-    fn new(bell: Arc<dyn Bell>) -> Result<Self> {
+    fn new(bell: Arc<dyn Bell>, rhythm: Option<Duration>) -> Result<Self> {
         let mut poll = Poll::new()?;
         let registry = poll.registry().try_clone()?;
         let waker = Arc::new(Waker::new(&registry, WAKER)?);
@@ -129,12 +132,12 @@ impl Watcher {
             let mut events = Events::with_capacity(256);
             while !watched.over.load(Ordering::Acquire) {
                 let ticking = watched.ticking.load(Ordering::Acquire);
-                match poll.poll(&mut events, ticking.then_some(TICK)) {
+                match poll.poll(&mut events, ticking.then_some(TICK).or(rhythm)) {
                     Err(error) if error.kind() != ErrorKind::Interrupted => return,
                     _ => {}
                 }
                 let news: Vec<_> = events.iter().map(|event| event.token()).filter(|token| *token != WAKER).collect();
-                if ticking || !news.is_empty() {
+                if ticking || rhythm.is_some() || !news.is_empty() {
                     lock(&watched.ready).extend(news);
                     bell.ring();
                 }
@@ -187,10 +190,10 @@ pub struct Router {
 
 impl Router {
     /// `find_names` tells which server the guest's questions for names go to. `bell` rings when Windows has
-    /// something for the guest.
-    pub fn new(guest_mac: Mac, find_names: NameServer, bell: Arc<dyn Bell>) -> Result<Self> {
+    /// something for the guest, and at least once per `rhythm` if there is one.
+    pub fn new(guest_mac: Mac, find_names: NameServer, bell: Arc<dyn Bell>, rhythm: Option<Duration>) -> Result<Self> {
         Ok(Self {
-            watcher: Watcher::new(bell)?,
+            watcher: Watcher::new(bell, rhythm)?,
             guest_mac,
             find_names,
             names: None,
@@ -352,11 +355,11 @@ impl Router {
 
     fn connect(&mut self, to: SocketAddr) -> Result<(Token, Outside)> {
         let mut stream = TcpStream::connect(to)?;
-        let token = self.token();
-        self.watcher.registry.register(&mut stream, token, Interest::READABLE | Interest::WRITABLE)?;
+        let (token, interest) = (self.token(), Interest::READABLE | Interest::WRITABLE);
+        self.watcher.registry.register(&mut stream, token, interest)?;
         // The guest decides what goes into one packet.
         let _ = stream.set_nodelay(true);
-        Ok((token, Outside { stream, has_news: false }))
+        Ok((token, Outside { stream, has_news: false, interest }))
     }
 
     fn forget(&mut self, way: Way, token: Token) {
@@ -506,6 +509,14 @@ impl Router {
             let mut link = ToCard { card, guest_mac: self.guest_mac, from: *way.1.ip(), cut, room: true };
             let next = connection.work(&mut link, &mut self.buffer, now);
             room = link.room;
+            // Whoever asks for room to write hears of it after every look for something to read. There always is
+            // some on a quiet connection, so this would never end.
+            let write = connection.wants_to_write().then_some(Interest::WRITABLE);
+            let interest = write.map_or(Interest::READABLE, |write| write | Interest::READABLE);
+            let outside = &mut connection.stream;
+            if outside.interest != interest && self.watcher.registry.reregister(&mut outside.stream, token, interest).is_ok() {
+                outside.interest = interest;
+            }
             match next {
                 // Behind the others, so that all have their turn. Once is enough.
                 Next::Again if !self.busy.contains(&way) => self.busy.push_back(way),
@@ -622,7 +633,7 @@ mod tests {
     impl Test {
         fn new(names: Option<Ipv4Addr>) -> Self {
             let bell: Arc<dyn Bell> = Arc::new(PlainBell::default());
-            Self { router: Router::new(MAC, Box::new(move || names), bell.clone()).unwrap(), bell }
+            Self { router: Router::new(MAC, Box::new(move || names), bell.clone(), None).unwrap(), bell }
         }
 
         /// Sends a packet and returns the first one that comes back.
@@ -687,6 +698,66 @@ mod tests {
             assert_eq!((ip.from, packet::number16(ip.content, 0), packet::number16(ip.content, 2)), (to, port, 5000));
             assert_eq!(&ip.content[packet::UDP..], [9; 3000]);
         }
+    }
+
+    #[test]
+    fn a_connection_where_nothing_happens_is_quiet() {
+        #[derive(Default)]
+        struct Count(std::sync::atomic::AtomicU32);
+        impl Bell for Count {
+            fn ring(&self) {
+                self.0.fetch_add(1, Ordering::Relaxed);
+            }
+
+            fn wait(&self) {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        }
+        let server = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let port = server.local_addr().unwrap().port();
+        let bell = Arc::new(Count::default());
+        let mut router = Router::new(MAC, Box::new(|| None), bell.clone(), None).unwrap();
+        let send = |router: &mut Router, sequence: u32, flags: u8, data: &[u8]| {
+            let segment = Segment { from: 5000, to: port, window: 1000, sequence, acknowledged: 2, flags, data, ..Segment::default() };
+            let heads = packet::heads(ROUTER_MAC, MAC, GUEST, ROUTER, packet::TCP_PROTOCOL, segment.head().len() + data.len());
+            router.receive(&[heads, segment.head(), data.to_vec()].concat(), Instant::now());
+            router.work(&mut Guest::default(), Instant::now());
+        };
+        let waits = |router: &Router| router.connections.values().any(|(_, connection)| connection.wants_to_write());
+        let rest = |router: &mut Router| {
+            let before = bell.0.load(Ordering::Relaxed);
+            for _ in 0..100 {
+                bell.wait();
+                router.work(&mut Guest::default(), Instant::now());
+            }
+            let rings = bell.0.load(Ordering::Relaxed) - before;
+            assert!(rings < 10, "it rang {rings} times");
+        };
+
+        send(&mut router, 10, SYN, b"");
+        let (mut stream, _) = server.accept().unwrap();
+        while waits(&router) {
+            bell.wait();
+            router.work(&mut Guest::default(), Instant::now());
+        }
+        send(&mut router, 11, ACK, b"");
+        rest(&mut router);
+
+        // The other side does not read, until Windows takes no more.
+        let mut sent = 0;
+        while !waits(&router) {
+            send(&mut router, 11 + sent as u32, ACK, &[7; 50_000]);
+            sent += 50_000;
+        }
+        rest(&mut router);
+        let reader = std::thread::spawn(move || stream.read_exact(&mut vec![0; sent]).map(|()| stream));
+        while !reader.is_finished() {
+            bell.wait();
+            router.work(&mut Guest::default(), Instant::now());
+        }
+        assert!(!waits(&router));
+        rest(&mut router);
+        drop(reader.join().unwrap().unwrap());
     }
 
     #[test]

@@ -65,6 +65,16 @@ impl Config {
         self.writable[offset..offset + 4].copy_from_slice(&(!(size - 1)).to_le_bytes());
     }
 
+    /// Gives the device a range that may lie above 4 GB. It takes the place of two others.
+    pub fn wide_range(&mut self, index: usize, address: u64, size: u64) {
+        assert!(size.is_power_of_two() && address.is_multiple_of(size));
+        /// The address has 64 bits, and there is plain memory behind it.
+        const WIDE_MEMORY: u64 = 0b1100;
+        let offset = FIRST_RANGE + 4 * index;
+        self.put(offset, &(address | WIDE_MEMORY).to_le_bytes());
+        self.writable[offset..offset + 8].copy_from_slice(&(!(size - 1)).to_le_bytes());
+    }
+
     /// Adds a capability: its number, then `body`. Returns where the body starts.
     pub fn capability(&mut self, number: u8, body: &[u8]) -> u8 {
         let at = self.next_capability;
@@ -199,6 +209,7 @@ mod tests {
         let identity = Identity { vendor: 0x1AF4, device: 0x1042, subsystem: 2, revision: 1, class: 0x01_0000 };
         let mut config = Config::new(identity);
         config.range(0, 0xC000_0000, 0x8000);
+        config.wide_range(1, 16 << 30, 16 << 30);
         assert_eq!(config.capability(0x09, &[0xAA; 14]), 0x42);
         config.capability(0x11, &[0xBB; 10]);
         let mut bus = PciBus::default();
@@ -214,6 +225,13 @@ mod tests {
         assert_eq!(read(&mut bus, 3, 0x10), 0xFFFF_8000);
         bus.write(4, &0xC000_0000u32.to_le_bytes());
         assert_eq!(read(&mut bus, 3, 0x10), 0xC000_0000);
+        // The other range is larger than 4 GB: its size shows in the upper half only.
+        assert_eq!((read(&mut bus, 3, 0x14), read(&mut bus, 3, 0x18)), (0xC, 4));
+        for half in [0x14, 0x18] {
+            read(&mut bus, 3, half);
+            bus.write(4, &u32::MAX.to_le_bytes());
+        }
+        assert_eq!((read(&mut bus, 3, 0x14), read(&mut bus, 3, 0x18)), (0xC, 0xFFFF_FFFC));
         // The capabilities are linked, and the last one ends the list.
         assert_eq!(read(&mut bus, 3, 0x34) & 0xFF, 0x40);
         assert_eq!(read(&mut bus, 3, 0x40) & 0xFFFF, 0x5009);

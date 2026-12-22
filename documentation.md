@@ -38,8 +38,8 @@ Three layers:
 2. **The Android runtime** (`crates/oe-engine`, `oe-win`, `oe-formats`, and the data in `android/`),
    which is Google's SDK emulator driven natively on Windows, with our own ROM built from Google's stock
    image.
-3. **`open-vmm`** (`crates/oe-vmm`, `oe-whp`): our own virtual PC, meant to replace Google's emulator.
-   It starts Android 14 up to the point where it needs a display.
+3. **`open-vmm`** (`crates/oe-vmm`, `oe-whp`, `oe-gfxstream`): our own virtual PC, meant to replace
+   Google's emulator. Android 14 runs on it, with picture and network.
 
 The app was an Electron/TypeScript program that drove the emulator through WSL until version 0.2.
 Version 0.3.0 is a rewrite in Rust. The WSL engine was dropped; only the native Windows engine
@@ -482,13 +482,19 @@ use it yet.
   interrupt controller, clock, serial port, PCI bus and the `virtio` devices on it. Only its `machine`
   module needs the hypervisor. `android` gets one of Google's images ready: it makes the partitions Android
   writes to, and passes on the settings.
+- **`crates/oe-gfxstream`** is Google's `gfxstream`, the library that turns Android's drawing commands into
+  OpenGL calls on the PC, behind a safe interface.
 
 It starts Google's Android 14 image, with a shell of Android's on the serial port, which is the window you
 start it from:
 
 ```bash
-cargo run --release -p oe-vmm -- --android <image folder> --data <folder for this device> --log log.txt
+cargo run --release -p oe-vmm -- --android <image folder> --data <folder for this device> --log log.txt \
+    --memory 4096 --graphics <Google's emulator's folder>
 ```
+
+Without `--graphics` Android has no display, and stops where it needs one. The library comes from the copy
+of Google's emulator that is on the PC, until we build our own.
 
 or any Linux kernel:
 
@@ -501,16 +507,30 @@ With `--adb-port 5555`, adb finds Android by itself and calls it `emulator-5554`
 reach that port, but every one of them does: Google's images for developers do not ask adb for its key,
 in Google's emulator either. For an image that asks, pass yours with `--adb-key adbkey.pub`.
 
-Android's network is made up by the program itself, in `net`: a router that is also this PC (10.0.2.2, so
-Android reaches programs that listen on `localhost`) and a name server (10.0.2.3) that passes questions on
-to the PC's own. Behind it are ordinary connections of the program.
+**Picture.** Android's drawing library writes its commands into memory that it shares with `gfxstream`
+(`goldfish::shared`); fences (`goldfish::fences`) tell it when a picture is done. `gfxstream` draws on the
+PC's graphics card and hands every finished picture back (`oe-gfxstream`'s `screen`). With
+`--pictures <name>` they go into shared memory of that name, where another program finds the newest one
+(`oe_win::pictures`).
+
+**Network.** Android is on a Wi-Fi called `AndroidWifi`. Its radio exists in memory only: Google's images
+have a driver for that, which sends every frame to us (`virtio::wifi`), and we play the access point
+(`net::wifi`). Behind it is a router that is also this PC (10.0.2.2, so Android reaches programs that listen
+on `localhost`) and a name server (10.0.2.3) that passes questions on to the PC's own. From there on they are
+ordinary connections of the program (`net`).
+
+**Services.** On a phone, some of Android's programs talk to hardware. In Google's images they call the
+emulator by name, through sockets or pipes: for the sensors, the settings, the camera and more. `services`
+answers them.
 
 `open-vmm --help` lists the options. `--trace` says what the guest asked for that the machine does not
 have, which is where to look when a guest stops.
 
-`cargo test -p oe-vmm` starts both: that kernel with a small program of ours, and Android twice. It looks
-for the image in `../emulator-data/sdk`, or takes the kernel that `OPEN_VMM_KERNEL` names and the image
-folder that `OPEN_VMM_IMAGE` names, and skips itself where there is no image or no hypervisor.
+`cargo test -p oe-vmm` starts both: that kernel with a small program of ours, and Android three times. It
+also compares our picture with the one Android takes of itself. It looks for the image and the library in
+`../emulator-data/sdk`, or takes the kernel that `OPEN_VMM_KERNEL` names and the folders that
+`OPEN_VMM_IMAGE` and `OPEN_VMM_GRAPHICS` name, and skips itself where one is missing or there is no
+hypervisor.
 
 ---
 
@@ -622,6 +642,7 @@ crates/
                             macros, the Core API
   oe-ui/                    the iced GUI -> open-emulator.exe
   oe-whp/                   every call to the Windows Hypervisor Platform
+  oe-gfxstream/             every call to Google's graphics library
   oe-vmm/                   open-vmm: our own virtual PC
 xtask/                      cargo xtask commands
 packaging/windows/          installer.nsi

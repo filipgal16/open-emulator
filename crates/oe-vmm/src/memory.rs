@@ -3,7 +3,7 @@
 //! The guest's processors change it while we read it. So no Rust reference ever points into it: data is
 //! copied in and out, and the words that both sides use to signal each other are atomic.
 
-use std::alloc::{Layout, alloc_zeroed, dealloc, handle_alloc_error};
+use std::alloc::{Layout, alloc_zeroed, dealloc};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU16, Ordering};
 
@@ -35,17 +35,40 @@ pub struct Region {
     offset: u64,
 }
 
-struct Allocation {
+/// Whole pages of this process that a guest may see and change. They start as zeros.
+pub struct Pages {
     start: *mut u8,
     layout: Layout,
 }
 
-// SAFETY: the allocation is only ever used through the copying and atomic operations below.
-unsafe impl Send for Allocation {}
+// SAFETY: nobody gets a reference into the pages, only the address of the first.
+unsafe impl Send for Pages {}
 // SAFETY: as above.
-unsafe impl Sync for Allocation {}
+unsafe impl Sync for Pages {}
 
-impl Drop for Allocation {
+impl Pages {
+    /// None if this PC does not have that much to give.
+    ///
+    /// # Panics
+    /// If `size` is zero or not a number of whole pages.
+    pub fn new(size: u64) -> Option<Self> {
+        assert!(size != 0 && size.is_multiple_of(PAGE), "memory for a guest comes in whole pages");
+        let layout = Layout::from_size_align(usize::try_from(size).ok()?, PAGE as usize).ok()?;
+        // SAFETY: the size is not zero. Windows and Linux hand out pages only when they are touched.
+        let start = unsafe { alloc_zeroed(layout) };
+        (!start.is_null()).then_some(Self { start, layout })
+    }
+
+    pub fn start(&self) -> *mut u8 {
+        self.start
+    }
+
+    pub fn size(&self) -> u64 {
+        self.layout.size() as u64
+    }
+}
+
+impl Drop for Pages {
     fn drop(&mut self) {
         // SAFETY: allocated with this layout, and nobody has it any more.
         unsafe { dealloc(self.start, self.layout) };
@@ -55,7 +78,7 @@ impl Drop for Allocation {
 /// The guest's memory. Clones are the same memory.
 #[derive(Clone)]
 pub struct GuestMemory {
-    allocation: Arc<Allocation>,
+    pages: Arc<Pages>,
     regions: Arc<[Region]>,
 }
 
@@ -63,34 +86,30 @@ impl GuestMemory {
     /// `size` bytes of zeros, with a gap below 4 GB where the devices are.
     ///
     /// # Panics
-    /// If `size` is zero or not a number of whole pages.
+    /// If `size` is zero or not a number of whole pages, or this PC does not have that much.
     pub fn new(size: u64) -> Self {
-        assert!(size != 0 && size.is_multiple_of(PAGE), "guest memory comes in whole pages");
-        let layout = usize::try_from(size)
-            .ok()
-            .and_then(|size| Layout::from_size_align(size, PAGE as usize).ok())
-            .expect("guest memory fits this process");
-        // SAFETY: the size is not zero. Windows and Linux hand out pages only when they are touched.
-        let start = unsafe { alloc_zeroed(layout) };
-        if start.is_null() {
-            handle_alloc_error(layout);
-        }
+        let pages = Pages::new(size).expect("enough memory for the guest");
         let below = size.min(layout::DEVICES);
         let mut regions = vec![Region { address: 0, size: below, offset: 0 }];
         if size > below {
             regions.push(Region { address: layout::ABOVE_DEVICES, size: size - below, offset: below });
         }
-        Self { allocation: Arc::new(Allocation { start, layout }), regions: regions.into() }
+        Self { pages: Arc::new(pages), regions: regions.into() }
     }
 
     pub fn regions(&self) -> &[Region] {
         &self.regions
     }
 
+    /// Where the last address with memory ends.
+    pub fn end(&self) -> u64 {
+        self.regions.last().map_or(0, |region| region.address + region.size)
+    }
+
     /// Where a region lies in this process, for the hypervisor.
     pub fn host(&self, region: &Region) -> *mut u8 {
-        // SAFETY: regions lie within the allocation.
-        unsafe { self.allocation.start.add(region.offset as usize) }
+        // SAFETY: regions lie within the pages.
+        unsafe { self.pages.start.add(region.offset as usize) }
     }
 
     /// Where `size` bytes at a guest address lie in this process.

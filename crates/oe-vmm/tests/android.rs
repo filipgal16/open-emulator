@@ -1,22 +1,31 @@
-//! Boots Google's Android 14 image, unmodified, twice, types into its shell, and calls its adb.
+//! Boots Google's Android 14 image, unmodified, types into its shell, calls its adb, and looks at its screen.
 //!
-//! The test needs the Windows Hypervisor Platform and the image. Where either is missing it says so and
-//! passes: CI has neither. `OPEN_VMM_IMAGE` names another image folder.
+//! The tests need the Windows Hypervisor Platform, the image, and for the screen the graphics library of Google's
+//! emulator. Where one is missing they say so and pass: CI has none. `OPEN_VMM_IMAGE` and `OPEN_VMM_GRAPHICS` name
+//! other folders.
 #![cfg(all(windows, target_arch = "x86_64"))]
 
+use std::ffi::OsStr;
 use std::io::{Read, Write};
 use std::net::{Ipv4Addr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, channel};
+use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
+
+use oe_win::pictures::Viewer;
+
+/// A folder with this file in it: the one that `variable` names, or one beside the repository.
+fn folder(variable: &str, beside: &str, file: &str) -> Result<PathBuf, String> {
+    let beside = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../emulator-data/sdk").join(beside);
+    let path = std::env::var_os(variable).map_or(beside, PathBuf::from);
+    if path.join(file).exists() { Ok(path) } else { Err(format!("no {file} in {}", path.display())) }
+}
 
 fn image() -> Result<PathBuf, String> {
     oe_whp::availability().map_err(|error| error.to_string())?;
-    let beside = "../../../emulator-data/sdk/system-images/android-34/google_apis/x86_64";
-    let path = std::env::var_os("OPEN_VMM_IMAGE")
-        .map_or_else(|| Path::new(env!("CARGO_MANIFEST_DIR")).join(beside), PathBuf::from);
-    if path.join("system.img").exists() { Ok(path) } else { Err(format!("no Android image in {}", path.display())) }
+    folder("OPEN_VMM_IMAGE", "system-images/android-34/google_apis/x86_64", "system.img")
 }
 
 /// A machine whose serial port is ours. It ends with the test.
@@ -25,7 +34,11 @@ struct Android {
     output: Receiver<Vec<u8>>,
     text: String,
     adb_port: u16,
+    /// Each of them takes gigabytes of memory, so there is one at a time.
+    _turn: MutexGuard<'static, ()>,
 }
+
+static TURN: Mutex<()> = Mutex::new(());
 
 impl Drop for Android {
     fn drop(&mut self) {
@@ -35,12 +48,14 @@ impl Drop for Android {
 }
 
 impl Android {
-    fn start(image: &Path, data: &Path) -> Self {
+    fn start(image: &Path, data: &Path, more: &[&OsStr]) -> Self {
+        let turn = TURN.lock().unwrap_or_else(PoisonError::into_inner);
         // A port that is free now. Nobody else is likely to take it in the next moment.
         let adb_port = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap().local_addr().unwrap().port();
         let mut program = Command::new(env!("CARGO_BIN_EXE_open-vmm"))
             .args(["--adb-port", &adb_port.to_string(), "--room", "2", "--android"])
             .args([image, Path::new("--data"), data])
+            .args(more)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .spawn()
@@ -55,7 +70,7 @@ impl Android {
                 }
             }
         });
-        Self { program, output, text: String::new(), adb_port }
+        Self { program, output, text: String::new(), adb_port, _turn: turn }
     }
 
     fn wait_for(&mut self, words: &str) {
@@ -104,7 +119,7 @@ fn android_starts_and_keeps_what_it_writes() {
     // `init` starts this one after it has mounted everything.
     const STARTED: &str = "starting service 'zygote'";
 
-    let mut android = Android::start(&image, data.path());
+    let mut android = Android::start(&image, data.path(), &[]);
     android.wait_for(STARTED);
     let check: Vec<_> = android.text.lines().filter(|line| line.contains("e2fsck: ")).collect();
     assert!(check.iter().any(|line| line.contains("/dev/block/vdc: 12/")), "Android checked the new partition: {check:?}");
@@ -115,12 +130,12 @@ fn android_starts_and_keeps_what_it_writes() {
     // Nobody asks Android to stop: this is a power cut.
     drop(android);
 
-    let mut android = Android::start(&image, data.path());
+    let mut android = Android::start(&image, data.path(), &[]);
     android.wait_for(STARTED);
     android.type_line("cat /data/local/tmp/note");
     android.wait_for("kept-42");
-    android.type_line("grep -q eth0: /proc/net/dev && echo card-$((40+2))");
-    android.wait_for("card-42");
+    android.type_line("until grep -q wlan0: /proc/net/dev; do sleep 1; done; echo radio-$((40+2))");
+    android.wait_for("radio-42");
     // adb starts at about the same time. Until then nobody answers.
     let end = Instant::now() + Duration::from_secs(30);
     let answer = loop {
@@ -131,4 +146,39 @@ fn android_starts_and_keeps_what_it_writes() {
     };
     // This image lets everybody in (`ro.adb.secure` is 0). Another would ask who we are.
     assert!(matches!(answer.as_deref(), Some("CNXN" | "AUTH")), "adb answers: {answer:?}");
+}
+
+#[test]
+fn we_see_what_android_shows() {
+    let folders = image().and_then(|image| Ok((image, folder("OPEN_VMM_GRAPHICS", "emulator", "lib64/libgfxstream_backend.dll")?)));
+    let (image, graphics) = match folders {
+        Ok(folders) => folders,
+        Err(reason) => return eprintln!("skipped: {reason}"),
+    };
+    let data = tempfile::tempdir().unwrap();
+    let name = format!("open-vmm-test-{}", std::process::id());
+    let more = ["--memory", "3072", "--pictures", &name, "--graphics"].map(OsStr::new);
+    let mut android = Android::start(&image, data.path(), &[&more[..], &[graphics.as_os_str()]].concat());
+    android.wait_for("starting service 'zygote'");
+    android.type_line("until [ \"$(getprop sys.boot_completed)\" = 1 ]; do sleep 1; done; echo started-$((40+2))");
+    android.wait_for("started-42");
+
+    let mut screen = Viewer::open(&name).unwrap();
+    let mut sum = None;
+    // Android goes on starting, so the picture may change between our look and Android's own.
+    let same = (0..40).any(|attempt| {
+        std::thread::sleep(Duration::from_millis(500));
+        if let Some(picture) = screen.next(Duration::ZERO) {
+            assert_eq!((picture.width, picture.height), (1080, 1920));
+            let empty = picture.pixels.iter().all(|byte| *byte == picture.pixels[0]);
+            sum = (!empty).then(|| crc32fast::hash(picture.pixels));
+        }
+        let Some(sum) = sum else { return false };
+        // The first 16 bytes tell the size.
+        let test = format!("[ \"$(screencap | tail -c +17 | cksum -HNLP)\" = {sum:08x} ]");
+        android.type_line(&format!("{test} && echo yes-$(({attempt}+0)). || echo no-$(({attempt}+0))."));
+        android.wait_for(&format!("-{attempt}."));
+        android.text.contains(&format!("yes-{attempt}."))
+    });
+    assert!(same, "our picture is the one that Android takes of itself\n{}", android.text);
 }
