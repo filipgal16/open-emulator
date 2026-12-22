@@ -1,7 +1,7 @@
 name: CI
 
-# Every push and pull request: the whole test suite on Windows, where the app runs, and the VMM on
-# Linux, the one place its KVM backend compiles.
+# Every push and pull request: the whole test suite on Windows, where the app runs, and the virtual
+# PC's devices on Linux too, to keep them free of anything that is Windows'.
 on:
   push:
     branches: ['**']
@@ -22,5 +22,4 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
-      # The KVM tests skip themselves where /dev/kvm is not available to the runner.
       - run: cargo test -p oe-vmm

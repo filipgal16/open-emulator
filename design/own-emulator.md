@@ -147,13 +147,14 @@ servers. crosvm has the right devices, but its Windows support is not tested in 
 Each one ends in something that can be run, is pushed on its own, and leaves the app on Google's
 emulator until milestone 8.
 
-### 1. The machine boots Linux
+### 1. The machine boots Linux (done, 22 December 2026)
 
 - **What:** `oe-whp`; guest memory; processors on their own threads; serial port, interrupt
   controller, timers, clock; ACPI; loading a kernel and ramdisk.
 - **Done when** Google's unmodified Android 14 kernel boots on four processors, finds all of them,
   keeps the right time, and starts a program of ours that prints to the serial port and turns the
   machine off.
+- **Result:** it does, with one to sixteen processors, 60 starts out of 60, about a second each.
 
 ### 2. Android starts
 

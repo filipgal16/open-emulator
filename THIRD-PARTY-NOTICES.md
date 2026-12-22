@@ -481,7 +481,6 @@ Total: 582 crates, 33 distinct licence expressions.
 - idna_adapter 1.2.2
 - indexmap 2.14.2
 - kurbo 0.11.3
-- kvm-ioctls 0.22.1
 - linebender_resource_handle 0.1.1
 - multiversion_no_op 1.0.0
 - no_std_io2 0.9.4
@@ -569,7 +568,6 @@ Total: 582 crates, 33 distinct licence expressions.
 - gl_generator 0.14.0
 - glutin_wgl_sys 0.6.1
 - khronos_api 3.1.0
-- kvm-bindings 0.12.1
 - openssl 0.10.82
 - spirv 0.3.0+sdk-1.3.268.0
 - sync_wrapper 1.0.2
@@ -610,7 +608,6 @@ Total: 582 crates, 33 distinct licence expressions.
 - subtle 2.6.1
 - tiny-skia 0.11.4
 - tiny-skia-path 0.11.4
-- vmm-sys-util 0.14.0
 
 ## Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT
 
