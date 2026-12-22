@@ -38,8 +38,8 @@ Three layers:
 2. **The Android runtime** (`crates/oe-engine`, `oe-win`, `oe-formats`, and the data in `android/`),
    which is Google's SDK emulator driven natively on Windows, with our own ROM built from Google's stock
    image.
-3. **`open-vmm`** (`crates/oe-vmm`): a minimal VMM, the long-term backend. It cannot boot Android
-   yet.
+3. **`open-vmm`** (`crates/oe-vmm`, `oe-whp`): our own virtual PC, meant to replace Google's emulator.
+   It boots Android's kernel, not yet Android.
 
 The app was an Electron/TypeScript program that drove the emulator through WSL until version 0.2.
 Version 0.3.0 is a rewrite in Rust. The WSL engine was dropped; only the native Windows engine
@@ -362,8 +362,8 @@ not proven.
   against F-Droid's, updates against `latest.yml`.
 - **Secrets are sealed with DPAPI** and never written as plain text.
 - **Elevation is explicit.** The only elevated action is the Defender exclusion, started by the user.
-- **Pure crates stay pure.** `oe-formats` and `oe-vmm` call no Win32 API and can be tested anywhere;
-  every Win32 call is in `oe-win`.
+- **Pure crates stay pure.** `oe-formats` and the devices of `oe-vmm` call no Win32 API and can be tested
+  anywhere; every Win32 call is in `oe-win`, and every hypervisor call in `oe-whp`.
 
 ---
 
@@ -472,24 +472,28 @@ checks a built ROM against its recipe. `cargo xtask wallpaper <out>` renders the
 
 ## open-vmm
 
-`crates/oe-vmm` is a small VMM, the original step 1 of the project and the intended long-term
-replacement for the SDK emulator. Binary: `open-vmm`.
+`open-vmm` is our own virtual PC, being built to replace Google's emulator.
+[`design/own-emulator.md`](design/own-emulator.md) is the plan and says how far it is. The app does not
+use it yet.
 
-| Backend | When used | How it works |
-|---|---|---|
-| **soft** | everywhere | An x86 real-mode software interpreter |
-| **kvm** | Linux with `/dev/kvm` | Linux KVM: hardware virtualization (Intel VT-x / AMD-V) |
+- **`crates/oe-whp`** is the Windows Hypervisor Platform behind a safe interface: a partition, its memory
+  and its processors.
+- **`crates/oe-vmm`** is the machine: guest memory, starting a Linux kernel without firmware, ACPI tables,
+  interrupt controller, clock, serial port. Only its `machine` module needs the hypervisor.
 
-It allocates guest memory, loads a flat guest binary, runs until the guest executes `HLT`, and
-emulates a serial port (`COM1`, `0x3f8`) so the guest can print. The guest assembler is part of the
-crate, and test guests live under `crates/oe-vmm/testdata`. [`design/own-emulator.md`](design/own-emulator.md)
-is the plan for turning it into the machine that replaces Google's emulator.
+It boots the unmodified kernel of Google's Android 14 image in about a second:
 
 ```bash
-cargo test -p oe-vmm
+cargo run -p oe-vmm -- --kernel <image folder>/kernel-ranchu \
+    --append "8250.nr_uarts=1 console=ttyS0 panic=-1"
 ```
 
-It **cannot boot Android yet**; that needs long mode plus virtio/goldfish devices.
+`open-vmm --help` lists the options. `--trace` says what the guest asked for that the machine does not
+have, which is where to look when a guest stops.
+
+`cargo test -p oe-vmm` boots that kernel too, with a small program of ours in place of Android. It looks
+for the image in `../emulator-data/sdk`, or takes the kernel that `OPEN_VMM_KERNEL` names, and skips
+itself where there is no kernel or no hypervisor.
 
 ---
 
@@ -600,7 +604,8 @@ crates/
   oe-core/                  setup runner, settings, account, updater, input queue, key mapping,
                             macros, the Core API
   oe-ui/                    the iced GUI -> open-emulator.exe
-  oe-vmm/                   open-vmm: interpreter, KVM backend, guest assembler
+  oe-whp/                   every call to the Windows Hypervisor Platform
+  oe-vmm/                   open-vmm: our own virtual PC
 xtask/                      cargo xtask commands
 packaging/windows/          installer.nsi
 android/                    data the app reads
@@ -621,10 +626,11 @@ design/                     design notes: ROM, 60 fps display, shell, roadmap
 
 ```bash
 cargo test --workspace
-cargo test -p oe-vmm        # also what CI runs on Linux, where the KVM backend compiles
+cargo test -p oe-vmm        # also what CI runs on Linux, without the part that runs a machine
 ```
 
-The suite does not need an emulator, a guest or elevation. CI (`.github/workflows/ci.yml`) runs the
+The suite does not need an emulator, a guest or elevation. (`oe-vmm` boots a real kernel where it finds
+one; see [open-vmm](#open-vmm).) CI (`.github/workflows/ci.yml`) runs the
 whole workspace on Windows and `oe-vmm` on Linux for every push and pull request. Set
 `OPEN_EMULATOR_USER_DATA` to a scratch folder to keep a manual run away from your real data.
 

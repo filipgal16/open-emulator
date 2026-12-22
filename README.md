@@ -323,7 +323,9 @@ cargo xtask dist                    # release build + installer + latest.yml in 
 `cargo xtask dist --stage-only`, which builds only the folder the installer would be made from.
 [`PACKAGING.md`](PACKAGING.md) has the details.
 
-`oe-vmm` also builds and tests on Linux, where its KVM backend runs: `cargo test -p oe-vmm`.
+`oe-vmm`, the virtual PC that is to replace Google's emulator
+([the plan](design/own-emulator.md)), also builds and tests on Linux, except the part that runs a
+machine: `cargo test -p oe-vmm`.
 
 ### Developer tasks
 
@@ -416,7 +418,8 @@ crates/
   oe-core/          first-run setup, settings, account, updater, key mapping, macros and the input
                     queue, the Core API and its event stream
   oe-ui/            the iced GUI; builds open-emulator.exe
-  oe-vmm/           x86 real-mode interpreter and a KVM backend (Linux); builds open-vmm
+  oe-whp/           the Windows Hypervisor Platform behind a safe interface
+  oe-vmm/           our own virtual PC, not used by the app yet; builds open-vmm
 xtask/              cargo xtask: dist, rom-build, rom-check, wallpaper, icon, bench, ...
 packaging/windows/  installer.nsi, the NSIS installer script
 android/            data the app reads: profiles/, devices/, config/avd_config.ini, apps/

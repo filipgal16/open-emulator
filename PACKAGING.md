@@ -125,7 +125,7 @@ Both release files matter:
 Running the workflow by hand (**Actions → Release → Run workflow**) builds without publishing.
 
 `.github/workflows/ci.yml` runs on pushes and pull requests: `cargo test --workspace` on Windows and
-`cargo test -p oe-vmm` on Linux, where the KVM backend is compiled.
+`cargo test -p oe-vmm` on Linux, which keeps the virtual PC's devices free of Windows calls.
 
 The README links to `releases/latest` rather than to a file, because the file name carries the
 version and changes every release.

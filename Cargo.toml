@@ -12,9 +12,11 @@ publish = false
 [workspace.dependencies]
 oe-formats = { path = "crates/oe-formats" }
 oe-win = { path = "crates/oe-win" }
+oe-whp = { path = "crates/oe-whp" }
 oe-engine = { path = "crates/oe-engine" }
 oe-core = { path = "crates/oe-core" }
 oe-store = { path = "crates/oe-store" }
+oe-vmm = { path = "crates/oe-vmm" }
 
 crc32fast = "1.5"
 flate2 = "1.1"

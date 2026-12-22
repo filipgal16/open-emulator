@@ -71,6 +71,6 @@ from emulator start, and the gRPC display delivers 60 frames a second at 720×12
 ## Engine note
 
 Android still runs on the Android Emulator QEMU (`ranchu`) machine model until
-`open-vmm` grows long-mode + virtio/goldfish devices. The control plane and AVD
+`open-vmm` can take its place ([the plan](../design/own-emulator.md)). The control plane and AVD
 assets are structured so that backend can be swapped later without rewriting
 APK install / launch / adb workflows.
