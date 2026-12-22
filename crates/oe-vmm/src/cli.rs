@@ -12,6 +12,8 @@ Usage: open-vmm --kernel <file> [options]
   --data <folder>      where this device keeps what it writes
   --room <n>           how many GB the user has on a new device (default 6)
   --log <file>         where Android's log goes
+  --adb-port <n>       offer Android to every adb on this PC, on this port
+  --adb-key <file>     your adb's public key (adbkey.pub), for images that ask who is calling
   --kernel <file>      the Linux kernel to start (a bzImage)
   --ramdisk <file>     the files it starts with (an initramfs)
   --append <text>      the kernel's command line, or what to add to Android's
@@ -29,6 +31,8 @@ pub struct Options {
     pub data: Option<String>,
     pub room_gb: u64,
     pub log: Option<String>,
+    pub adb_port: Option<u16>,
+    pub adb_key: Option<String>,
     pub kernel: Option<String>,
     pub ramdisk: Option<String>,
     pub append: String,
@@ -49,6 +53,8 @@ impl Options {
                 "--data" => options.data = Some(value()?),
                 "--room" => options.room_gb = number(&option, &value()?)?,
                 "--log" => options.log = Some(value()?),
+                "--adb-port" => options.adb_port = Some(number(&option, &value()?)?),
+                "--adb-key" => options.adb_key = Some(value()?),
                 "--kernel" => options.kernel = Some(value()?),
                 "--ramdisk" => options.ramdisk = Some(value()?),
                 "--append" => options.append = value()?,
@@ -98,6 +104,7 @@ pub fn run(arguments: Vec<String>) -> ExitCode {
 fn start(options: &Options) -> Result<(), String> {
     use std::io::{Read, Write};
 
+    use crate::adb;
     use crate::android::{self, Android, Ready};
     use crate::boot::Linux;
     use crate::bus::lock;
@@ -105,13 +112,16 @@ fn start(options: &Options) -> Result<(), String> {
     use crate::power::Ending;
     use crate::virtio::Device;
     use crate::virtio::console::Console;
+    use crate::virtio::net::NetworkCard;
     use crate::virtio::rng::Random;
+    use crate::virtio::vsock::Vsock;
 
     crate::TRACE.store(options.trace, std::sync::atomic::Ordering::Relaxed);
     let read = |path: &String| std::fs::read(path).map_err(|error| format!("cannot read {path}: {error}"));
     let Ready { kernel, ramdisk, command_line, disks: mut devices } = match (&options.android, &options.data) {
         (Some(image), Some(data)) => {
-            let android = Android { image: image.into(), data: data.into(), room: options.room_gb << 30 };
+            let adb_key = options.adb_key.as_ref().map(read).transpose()?.map(|key| String::from_utf8_lossy(&key).into_owned());
+            let android = Android { image: image.into(), data: data.into(), room: options.room_gb << 30, adb_key };
             let mut ready = android.prepare().map_err(|error| error.to_string())?;
             ready.command_line = format!("{} {}", ready.command_line, options.append);
             let log: Box<dyn Write + Send> = match &options.log {
@@ -120,6 +130,13 @@ fn start(options: &Options) -> Result<(), String> {
             };
             let console: Box<dyn Device> = Box::new(Console::new(vec![Box::new(std::io::sink()), log]));
             ready.disks.push((android::FREE_SLOT, console));
+            let (vsock, caller) = Vsock::new();
+            ready.disks.push((android::FREE_SLOT + 2, Box::new(vsock)));
+            let card = NetworkCard::new(Box::new(oe_win::system::name_server));
+            ready.disks.push((android::FREE_SLOT + 3, Box::new(card)));
+            if let Some(port) = options.adb_port {
+                adb::offer(port, caller).map_err(|error| format!("cannot listen on port {port}: {error}"))?;
+            }
             ready
         }
         _ => Ready {

@@ -497,6 +497,14 @@ cargo run -p oe-vmm -- --kernel <image folder>/kernel-ranchu \
     --append "8250.nr_uarts=1 console=ttyS0 panic=-1"
 ```
 
+With `--adb-port 5555`, adb finds Android by itself and calls it `emulator-5554`. Only programs on this PC
+reach that port, but every one of them does: Google's images for developers do not ask adb for its key,
+in Google's emulator either. For an image that asks, pass yours with `--adb-key adbkey.pub`.
+
+Android's network is made up by the program itself, in `net`: a router that is also this PC (10.0.2.2, so
+Android reaches programs that listen on `localhost`) and a name server (10.0.2.3) that passes questions on
+to the PC's own. Behind it are ordinary connections of the program.
+
 `open-vmm --help` lists the options. `--trace` says what the guest asked for that the machine does not
 have, which is where to look when a guest stops.
 

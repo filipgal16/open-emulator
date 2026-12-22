@@ -10,6 +10,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, ERROR_CANCELLED, WAIT_OBJECT_0, WAIT_TIMEOUT};
+use windows_sys::Win32::NetworkManagement::IpHelper::{FIXED_INFO_W2KSP1, GetNetworkParams};
 use windows_sys::Win32::Storage::FileSystem::{GetDiskFreeSpaceExW, GetShortPathNameW};
 use windows_sys::Win32::System::IO::DeviceIoControl;
 use windows_sys::Win32::System::Ioctl::FSCTL_SET_SPARSE;
@@ -53,6 +54,26 @@ fn short_path(path: &Path) -> Option<PathBuf> {
     let mut short = [0u16; 1024];
     let length = unsafe { GetShortPathNameW(long.as_ptr(), short.as_mut_ptr(), short.len() as u32) } as usize;
     (1..short.len()).contains(&length).then(|| PathBuf::from(OsString::from_wide(&short[..length])))
+}
+
+/// The name server this PC asks first, if it has one that is reached over IPv4.
+pub fn name_server() -> Option<std::net::Ipv4Addr> {
+    let mut size = 0;
+    // SAFETY: without a buffer, the call only says how large one has to be.
+    unsafe { GetNetworkParams(std::ptr::null_mut(), &mut size) };
+    // In units of eight bytes, so that the structure at its start is aligned.
+    let mut buffer = vec![0u64; (size as usize).div_ceil(8)];
+    if size_of_val(&buffer[..]) < size_of::<FIXED_INFO_W2KSP1>() {
+        return None;
+    }
+    // SAFETY: the buffer is at least as large as `size` says.
+    if unsafe { GetNetworkParams(buffer.as_mut_ptr().cast(), &mut size) } != 0 {
+        return None;
+    }
+    // SAFETY: Windows has filled the buffer, which starts with this structure and is aligned for it.
+    let info = unsafe { &*buffer.as_ptr().cast::<FIXED_INFO_W2KSP1>() };
+    let text: Vec<u8> = info.DnsServerList.IpAddress.String.iter().map(|c| *c as u8).take_while(|c| *c != 0).collect();
+    std::str::from_utf8(&text).ok()?.parse().ok().filter(|address: &std::net::Ipv4Addr| !address.is_unspecified())
 }
 
 /// Lets a file have holes: stretches that were never written read as zeros and take no space.

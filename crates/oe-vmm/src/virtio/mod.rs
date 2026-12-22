@@ -6,9 +6,11 @@
 
 pub mod blk;
 pub mod console;
+pub mod net;
 pub mod pci;
 pub mod queue;
 pub mod rng;
+pub mod vsock;
 
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
 
@@ -33,25 +35,31 @@ impl Settings for Vec<u8> {
 /// The kinds of device.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Kind {
+    Network,
     Disk,
     Console,
     Random,
+    Vsock,
 }
 
 impl Kind {
     fn number(self) -> u16 {
         match self {
+            Self::Network => 1,
             Self::Disk => 2,
             Self::Console => 3,
             Self::Random => 4,
+            Self::Vsock => 19,
         }
     }
 
     fn class(self) -> u32 {
         match self {
+            Self::Network => 0x02_0000,
             Self::Disk => 0x01_0000,
             Self::Console => 0x07_8000,
             Self::Random => 0x10_0000,
+            Self::Vsock => 0x07_8000,
         }
     }
 }
@@ -64,6 +72,8 @@ pub trait Device: Send {
     /// The length of each of its queues, at most.
     fn queues(&self) -> Vec<u16>;
     fn settings(&self) -> Arc<dyn Settings>;
+    /// Gives the device the bell that wakes its thread, for work that comes from outside the guest.
+    fn attach(&mut self, _bell: Arc<dyn Bell>) {}
     /// The guest has set the device up, with these features. Also after a reset.
     fn start(&mut self, _features: u64) {}
     /// Does everything there is to do in the queues. Called after every ring of the bell; a ring may

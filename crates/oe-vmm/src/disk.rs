@@ -33,7 +33,10 @@ impl Image {
             const SHARE_READ: u32 = 1;
             options.share_mode(SHARE_READ);
         }
-        Self::from(options.open(path)?, false)
+        let file = options.open(path)?;
+        #[cfg(not(windows))]
+        file.try_lock()?;
+        Self::from(file, false)
     }
 
     fn from(file: File, read_only: bool) -> Result<Self> {

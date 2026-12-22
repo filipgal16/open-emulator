@@ -1,10 +1,11 @@
-//! Boots Google's Android 14 image, unmodified, twice, and types into its shell.
+//! Boots Google's Android 14 image, unmodified, twice, types into its shell, and calls its adb.
 //!
 //! The test needs the Windows Hypervisor Platform and the image. Where either is missing it says so and
 //! passes: CI has neither. `OPEN_VMM_IMAGE` names another image folder.
 #![cfg(all(windows, target_arch = "x86_64"))]
 
 use std::io::{Read, Write};
+use std::net::{Ipv4Addr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, channel};
@@ -23,6 +24,7 @@ struct Android {
     program: Child,
     output: Receiver<Vec<u8>>,
     text: String,
+    adb_port: u16,
 }
 
 impl Drop for Android {
@@ -34,8 +36,10 @@ impl Drop for Android {
 
 impl Android {
     fn start(image: &Path, data: &Path) -> Self {
+        // A port that is free now. Nobody else is likely to take it in the next moment.
+        let adb_port = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap().local_addr().unwrap().port();
         let mut program = Command::new(env!("CARGO_BIN_EXE_open-vmm"))
-            .args(["--room", "2", "--android"])
+            .args(["--adb-port", &adb_port.to_string(), "--room", "2", "--android"])
             .args([image, Path::new("--data"), data])
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -51,7 +55,7 @@ impl Android {
                 }
             }
         });
-        Self { program, output, text: String::new() }
+        Self { program, output, text: String::new(), adb_port }
     }
 
     fn wait_for(&mut self, words: &str) {
@@ -74,6 +78,20 @@ impl Android {
             std::thread::sleep(Duration::from_millis(5));
         }
     }
+}
+
+/// Says hello to Android's adb and returns the name of its answer. adb's messages begin with a name, two
+/// numbers, the size and sum of what follows, and the name again with all bits turned.
+fn call_adb(port: u16) -> Option<String> {
+    let mut stream = TcpStream::connect((Ipv4Addr::LOCALHOST, port)).ok()?;
+    stream.set_read_timeout(Some(Duration::from_secs(10))).ok()?;
+    let (name, hello) = (u32::from_le_bytes(*b"CNXN"), b"host::\0");
+    let sum: u32 = hello.iter().map(|byte| u32::from(*byte)).sum();
+    let head = [name, 0x0100_0001, 1 << 20, hello.len() as u32, sum, !name].map(u32::to_le_bytes).concat();
+    stream.write_all(&[&head[..], hello].concat()).ok()?;
+    let mut answer = [0; 24];
+    stream.read_exact(&mut answer).ok()?;
+    Some(String::from_utf8_lossy(&answer[..4]).into_owned())
 }
 
 #[test]
@@ -101,4 +119,16 @@ fn android_starts_and_keeps_what_it_writes() {
     android.wait_for(STARTED);
     android.type_line("cat /data/local/tmp/note");
     android.wait_for("kept-42");
+    android.type_line("grep -q eth0: /proc/net/dev && echo card-$((40+2))");
+    android.wait_for("card-42");
+    // adb starts at about the same time. Until then nobody answers.
+    let end = Instant::now() + Duration::from_secs(30);
+    let answer = loop {
+        match call_adb(android.adb_port) {
+            None if Instant::now() < end => std::thread::sleep(Duration::from_millis(200)),
+            answer => break answer,
+        }
+    };
+    // This image lets everybody in (`ro.adb.secure` is 0). Another would ask who we are.
+    assert!(matches!(answer.as_deref(), Some("CNXN" | "AUTH")), "adb answers: {answer:?}");
 }

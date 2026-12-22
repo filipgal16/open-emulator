@@ -16,6 +16,7 @@ path = "src/main.rs"
 
 [dependencies]
 getrandom = { workspace = true }
+mio = { workspace = true }
 oe-formats = { workspace = true }
 
 [dev-dependencies]

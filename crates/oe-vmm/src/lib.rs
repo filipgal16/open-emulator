@@ -17,6 +17,7 @@ macro_rules! trace {
 pub static TRACE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 pub mod acpi;
+pub mod adb;
 pub mod aml;
 pub mod android;
 pub mod boot;
@@ -30,6 +31,7 @@ pub mod layout;
 #[cfg(windows)]
 pub mod machine;
 pub mod memory;
+pub mod net;
 pub mod pci;
 pub mod power;
 pub mod serial;
