@@ -202,11 +202,23 @@ impl Queue {
 
     /// Hands a request back.
     pub fn push(&mut self, chain: Chain) {
+        self.push_all([chain]);
+    }
+
+    /// Hands several back at once: the guest sees either none of them or all.
+    pub fn push_all(&mut self, chains: impl IntoIterator<Item = Chain>) {
+        for chain in chains {
+            self.enter(&chain);
+        }
+        let _ = self.memory.store_u16(self.place.used + 2, self.next_used);
+    }
+
+    fn enter(&mut self, chain: &Chain) {
         let entry = [u32::from(chain.head), chain.written].map(u32::to_le_bytes).concat();
         let at = self.used_entry(self.next_used % self.place.size);
         self.next_used = self.next_used.wrapping_add(1);
         // It fails only if the queue itself lies outside memory, and then nobody waits for it.
-        let _ = self.memory.write(at, &entry).and_then(|()| self.memory.store_u16(self.place.used + 2, self.next_used));
+        let _ = self.memory.write(at, &entry);
     }
 
     /// Tells the guest about what was handed back, if it wants to know.

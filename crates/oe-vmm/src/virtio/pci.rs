@@ -159,12 +159,13 @@ impl Worker {
 impl Transport {
     /// Puts a device on the bus at `address`. The two halves are the registers and the thread.
     pub fn new(
-        device: Box<dyn Device>,
+        mut device: Box<dyn Device>,
         address: u32,
         memory: GuestMemory,
         processors: Arc<dyn Processors>,
         bell: Arc<dyn Bell>,
     ) -> (Self, Worker) {
+        device.attach(bell.clone());
         let kind = device.kind();
         let mut config = Config::new(Identity {
             vendor: 0x1AF4,

@@ -16,7 +16,6 @@ oe-whp = { path = "crates/oe-whp" }
 oe-engine = { path = "crates/oe-engine" }
 oe-core = { path = "crates/oe-core" }
 oe-store = { path = "crates/oe-store" }
-oe-vmm = { path = "crates/oe-vmm" }
 
 crc32fast = "1.5"
 flate2 = "1.1"
@@ -26,6 +25,7 @@ windows-sys = { version = "0.61", features = [
     "Win32_Foundation",
     "Win32_Graphics_Dwm",
     "Win32_Graphics_Gdi",
+    "Win32_NetworkManagement_IpHelper",
     "Win32_Security",
     "Win32_Security_Cryptography",
     "Win32_Storage_FileSystem",
@@ -42,6 +42,7 @@ windows-sys = { version = "0.61", features = [
 num-bigint = "0.5"
 png = "0.18"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "process", "io-util", "time", "sync", "fs", "net"] }
+mio = { version = "1", features = ["os-poll", "net"] }
 raw-window-handle = "0.6"
 reqwest = { version = "0.13", default-features = false, features = ["native-tls", "http2", "system-proxy", "charset"] }
 bytes = "1"

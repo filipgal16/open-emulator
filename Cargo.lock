@@ -2567,6 +2567,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "20521a903f02b0a573cd6840e9d0a5a0cc043d361fe924092cd70f8556cc9c4a"
 dependencies = [
  "libc",
+ "log",
  "wasi",
  "windows-sys 0.61.2",
 ]
@@ -3177,6 +3178,7 @@ name = "oe-vmm"
 version = "0.5.1"
 dependencies = [
  "getrandom 0.4.3",
+ "mio",
  "oe-formats",
  "oe-whp",
  "oe-win",

@@ -135,7 +135,7 @@ interruption and its interrupt shadow along with the APIC.
 | Hypervisor layer, boot, PC parts, PCI, virtio | Write | Small, and the heart of it. Microsoft's OpenVMM (MIT) and Google's crosvm (BSD-3) are the references to read |
 | Android's drawing commands | `gfxstream`, Apache-2.0, built by us | Years of work, and it is what the image speaks |
 | OpenGL and Vulkan on Windows | The PC's drivers, ANGLE (BSD-3) as a fallback | ANGLE through Vulkan: its Direct3D 11 half stops at OpenGL ES 3.0, and we need 3.1. Untested here |
-| Network translator | OpenVMM's `consomme` (MIT), or write | `libslirp` would bring an LGPL library with it |
+| Network translator | Write (done: `net` in `oe-vmm`) | `libslirp` would bring an LGPL library with it |
 | QEMU, VirtualBox, Google's emulator | Read how they behave, copy nothing | GPL |
 
 Taking a whole VMM instead was considered. OpenVMM has no graphics, touch or sound and is aimed at
@@ -166,12 +166,15 @@ emulator until milestone 8.
 - **Result:** it does, also when the restart is a power cut. The display service starts after 5.4
   seconds and stops there for want of a display. The user's partition writes 217 MB/s, encrypted.
 
-### 3. We can talk to it
+### 3. We can talk to it (done, 22 December 2026)
 
 - **What:** `virtio` vsock and the bridge to adb; `virtio` network and the translator.
 - **Done when** `adb shell` and `adb push` work, and a transfer over the network device runs at no less
   than 50 MB/s. (Installing an app has to wait: Android starts its package manager only once it has a
   display.)
+- **Result:** adb answers 6.4 seconds after the start, pushes 172 MB/s and pulls 356 MB/s. Over the
+  network device, Android takes 430 MB/s from this PC and sends it 700 MB/s. Not there yet: IPv6, and
+  what Android itself needs before it says it is online (its Wi-Fi or its modem).
 
 ### 4. It has a picture
 

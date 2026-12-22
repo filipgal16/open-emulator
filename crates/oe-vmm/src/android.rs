@@ -21,6 +21,8 @@ pub struct Android {
     pub data: PathBuf,
     /// How much room the user has on a new device, in bytes. It is rounded up to a multiple of 128 MB.
     pub room: u64,
+    /// The public key of the user's adb, as `adbkey.pub` has it, for an image that asks who is calling.
+    pub adb_key: Option<String>,
 }
 
 /// What the machine needs to start Android.
@@ -75,6 +77,10 @@ impl Android {
         let mut settings: Vec<(String, String)> =
             SETTINGS.iter().map(|(name, value)| ((*name).to_string(), (*value).to_string())).collect();
         settings.extend(checksums(&read(&self.image.join("VerifiedBootParams.textproto")).unwrap_or_default()));
+        // The first word is the key. The second says whose it is, which is none of Android's business.
+        if let Some(key) = self.adb_key.as_deref().and_then(|key| key.split_whitespace().next()) {
+            settings.push(("androidboot.qemu.adb.pubkey".to_string(), key.to_string()));
+        }
         let mut ramdisk = read(&self.image.join("ramdisk.img"))?;
         append_settings(&mut ramdisk, &settings);
 
@@ -185,7 +191,7 @@ mod tests {
         for name in ["kernel-ranchu", "ramdisk.img", "system.img", "vendor.img", "encryptionkey.img"] {
             std::fs::write(image.join(name), [1; 1024]).unwrap();
         }
-        let android = Android { image, data: folder.path().join("device"), room: 1 };
+        let android = Android { image, data: folder.path().join("device"), room: 1, adb_key: None };
         let ready = android.prepare().unwrap();
         assert_eq!(ready.disks.iter().map(|disk| disk.0).collect::<Vec<_>>(), [3, 4, 5, 6, 7]);
         assert!(android.prepare().is_err(), "another machine has these disks");

@@ -1,0 +1,760 @@
+//! The guest's way into the network, without a driver on Windows.
+//!
+//! The guest sees a small network: itself, a router that is also this PC, and a name server. There is
+//! nothing behind it. We take the guest's packets apart and do what they ask for through ordinary
+//! connections of this program, so Windows' firewall and VPNs treat Android like any other program.
+//!
+//! Only IPv4, as the guest is told. What nobody needs is thrown away: broadcasts, and packets in pieces.
+
+pub mod packet;
+pub mod tcp;
+
+use std::collections::{HashMap, VecDeque};
+use std::io::{Error, ErrorKind, Read, Result, Write};
+use std::net::{Ipv4Addr, Shutdown, SocketAddr, SocketAddrV4};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use mio::net::{TcpStream, UdpSocket};
+use mio::{Events, Interest, Poll, Registry, Token, Waker};
+
+use crate::bus::lock;
+use crate::virtio::Bell;
+use packet::{Ip, Mac, Segment};
+use tcp::{Connection, Link, Next};
+
+/// Who is who in the guest's network. These are the addresses every Android emulator uses.
+pub const GUEST: Ipv4Addr = Ipv4Addr::new(10, 0, 2, 15);
+pub const ROUTER: Ipv4Addr = Ipv4Addr::new(10, 0, 2, 2);
+pub const NAME_SERVER: Ipv4Addr = Ipv4Addr::new(10, 0, 2, 3);
+const MASK: Ipv4Addr = Ipv4Addr::new(255, 255, 255, 0);
+const ROUTER_MAC: Mac = [0x52, 0x55, 10, 0, 2, 2];
+
+/// How long a UDP port of the guest's stays open without traffic, and how many there may be.
+const UDP_PATIENCE: Duration = Duration::from_secs(120);
+const UDP_MOST: usize = 512;
+/// Answers that wait for room in the guest. More are thrown away, as a router does.
+const ANSWERS_MOST: usize = 1024;
+
+/// How the packets reach the guest.
+pub trait Card {
+    /// Sends a packet: its heads, and its data in two pieces. `cut` is the size of the pieces that the
+    /// guest's own network stack would have made of a large TCP segment. Says no when there is no room.
+    fn send(&mut self, heads: &[u8], data: [&[u8]; 2], cut: Option<u16>) -> bool;
+}
+
+/// Where a TCP connection goes from which port of the guest's.
+type Way = (u16, SocketAddrV4);
+
+struct UdpPort {
+    socket: UdpSocket,
+    token: Token,
+    used: Instant,
+    /// The guest has asked the name server from this port.
+    asks_names: bool,
+}
+
+/// A connection of Windows that may still be on its way.
+struct Outside {
+    stream: TcpStream,
+    /// Windows has said something about it. Before that, only this tells whether it is connected: Windows
+    /// already knows an address for the other side.
+    has_news: bool,
+}
+
+impl Read for Outside {
+    fn read(&mut self, buffer: &mut [u8]) -> Result<usize> {
+        self.stream.read(buffer)
+    }
+}
+
+impl Write for Outside {
+    fn write(&mut self, data: &[u8]) -> Result<usize> {
+        self.stream.write(data)
+    }
+
+    fn flush(&mut self) -> Result<()> {
+        self.stream.flush()
+    }
+}
+
+impl tcp::Stream for Outside {
+    fn is_connected(&mut self) -> Result<bool> {
+        if !self.has_news {
+            return Ok(false);
+        }
+        if let Some(error) = self.stream.take_error()? {
+            return Err(error);
+        }
+        match self.stream.peer_addr() {
+            Ok(_) => Ok(true),
+            Err(error) if error.kind() == ErrorKind::NotConnected => Ok(false),
+            Err(error) => Err(error),
+        }
+    }
+
+    fn shutdown(&mut self, how: Shutdown) -> Result<()> {
+        self.stream.shutdown(how)
+    }
+}
+
+/// Waits for all connections of Windows on one thread, and rings the device's bell when something
+/// happens on one.
+struct Watcher {
+    registry: Registry,
+    waker: Arc<Waker>,
+    shared: Arc<Watched>,
+}
+
+#[derive(Default)]
+struct Watched {
+    ready: Mutex<Vec<Token>>,
+    /// Ring now and then even if nothing happens, because something is to be sent again.
+    ticking: AtomicBool,
+    over: AtomicBool,
+}
+
+const TICK: Duration = Duration::from_millis(250);
+const WAKER: Token = Token(0);
+
+impl Watcher {
+    fn new(bell: Arc<dyn Bell>) -> Result<Self> {
+        let mut poll = Poll::new()?;
+        let registry = poll.registry().try_clone()?;
+        let waker = Arc::new(Waker::new(&registry, WAKER)?);
+        let shared = Arc::new(Watched::default());
+        let watched = shared.clone();
+        std::thread::Builder::new().name("network".to_string()).spawn(move || {
+            let mut events = Events::with_capacity(256);
+            while !watched.over.load(Ordering::Acquire) {
+                let ticking = watched.ticking.load(Ordering::Acquire);
+                match poll.poll(&mut events, ticking.then_some(TICK)) {
+                    Err(error) if error.kind() != ErrorKind::Interrupted => return,
+                    _ => {}
+                }
+                let news: Vec<_> = events.iter().map(|event| event.token()).filter(|token| *token != WAKER).collect();
+                if ticking || !news.is_empty() {
+                    lock(&watched.ready).extend(news);
+                    bell.ring();
+                }
+            }
+        })?;
+        Ok(Self { registry, waker, shared })
+    }
+
+    fn tick(&self, ticking: bool) {
+        if self.shared.ticking.swap(ticking, Ordering::AcqRel) != ticking && ticking {
+            // It waits without a limit so far.
+            let _ = self.waker.wake();
+        }
+    }
+}
+
+impl Drop for Watcher {
+    fn drop(&mut self) {
+        self.shared.over.store(true, Ordering::Release);
+        let _ = self.waker.wake();
+    }
+}
+
+/// Tells which name server this PC uses.
+pub type NameServer = Box<dyn FnMut() -> Option<Ipv4Addr> + Send>;
+
+/// How long an answer to that holds. A laptop moves from one network to another.
+const NAMES_PATIENCE: Duration = Duration::from_secs(10);
+
+/// The router of the guest's network.
+pub struct Router {
+    watcher: Watcher,
+    guest_mac: Mac,
+    find_names: NameServer,
+    /// The name server of this PC, and when we asked for it.
+    names: Option<Ipv4Addr>,
+    asked_names: Option<Instant>,
+    next_token: usize,
+    connections: HashMap<Way, (Token, Connection<Outside>)>,
+    ways: HashMap<Token, Way>,
+    udp: HashMap<u16, UdpPort>,
+    udp_ports: HashMap<Token, u16>,
+    /// Ports of the guest's that Windows has something for.
+    unread: Vec<u16>,
+    /// Connections that have something to do.
+    busy: VecDeque<Way>,
+    answers: VecDeque<Vec<u8>>,
+    buffer: Vec<u8>,
+}
+
+impl Router {
+    /// `find_names` tells which server the guest's questions for names go to. `bell` rings when Windows has
+    /// something for the guest.
+    pub fn new(guest_mac: Mac, find_names: NameServer, bell: Arc<dyn Bell>) -> Result<Self> {
+        Ok(Self {
+            watcher: Watcher::new(bell)?,
+            guest_mac,
+            find_names,
+            names: None,
+            asked_names: None,
+            next_token: 1,
+            connections: HashMap::new(),
+            ways: HashMap::new(),
+            udp: HashMap::new(),
+            udp_ports: HashMap::new(),
+            unread: Vec::new(),
+            busy: VecDeque::new(),
+            answers: VecDeque::new(),
+            buffer: vec![0; 1 << 16],
+        })
+    }
+
+    /// Forgets everything, because the guest has started again.
+    pub fn reset(&mut self) {
+        self.connections.clear();
+        self.ways.clear();
+        self.udp.clear();
+        self.udp_ports.clear();
+        self.unread.clear();
+        self.busy.clear();
+        self.answers.clear();
+    }
+
+    fn token(&mut self) -> Token {
+        let token = Token(self.next_token);
+        self.next_token += 1;
+        token
+    }
+
+    /// Where an address of the guest's network is in reality.
+    fn real(&mut self, address: Ipv4Addr, now: Instant) -> Option<Ipv4Addr> {
+        match address {
+            ROUTER => Some(Ipv4Addr::LOCALHOST),
+            NAME_SERVER => {
+                if self.asked_names.is_none_or(|asked| now.duration_since(asked) >= NAMES_PATIENCE) {
+                    self.names = (self.find_names)();
+                    self.asked_names = Some(now);
+                }
+                self.names
+            }
+            _ if address.is_broadcast() || address.is_multicast() || address.is_unspecified() || address.is_loopback() => None,
+            // The rest of the guest's own network is empty.
+            _ if address.to_bits() & MASK.to_bits() == ROUTER.to_bits() & MASK.to_bits() => None,
+            _ => Some(address),
+        }
+    }
+
+    fn answer(&mut self, packet: Vec<u8>) {
+        if self.answers.len() < ANSWERS_MOST {
+            self.answers.push_back(packet);
+        }
+    }
+
+    /// Takes a packet from the guest.
+    pub fn receive(&mut self, packet: &[u8], now: Instant) {
+        if packet.len() < packet::ETHERNET {
+            return;
+        }
+        let content = &packet[packet::ETHERNET..];
+        match packet::number16(packet, 12) {
+            packet::IS_ARP => self.receive_arp(content),
+            packet::IS_IP => {
+                let Some(ip) = Ip::parse(content) else { return };
+                match ip.protocol {
+                    packet::TCP_PROTOCOL => self.receive_tcp(&ip, now),
+                    packet::UDP_PROTOCOL => self.receive_udp(&ip, now),
+                    packet::ICMP_PROTOCOL => self.receive_icmp(&ip),
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// "Who has this address?" We do, whichever it is, except the guest's own: it asks for that to see
+    /// whether anybody else has it.
+    fn receive_arp(&mut self, question: &[u8]) {
+        const ETHERNET_AND_IP_QUESTION: [u8; 8] = [0, 1, 8, 0, 6, 4, 0, 1];
+        if question.len() < 28 || question[..8] != ETHERNET_AND_IP_QUESTION || packet::address(question, 24) == GUEST {
+            return;
+        }
+        let answer = [
+            &question[8..14],
+            &ROUTER_MAC,
+            &packet::IS_ARP.to_be_bytes(),
+            &[0, 1, 8, 0, 6, 4, 0, 2],
+            &ROUTER_MAC,
+            &question[24..28],
+            &question[8..18],
+        ];
+        self.answer(answer.concat());
+    }
+
+    /// Answers a ping to the router. Pings to anywhere else would need special rights on Windows.
+    fn receive_icmp(&mut self, ip: &Ip<'_>) {
+        const PING: u8 = 8;
+        if ip.content.len() < 8 || ip.content[0] != PING || ![ROUTER, NAME_SERVER].contains(&ip.to) {
+            return;
+        }
+        let mut echo = ip.content.to_vec();
+        echo[..4].fill(0);
+        let check = packet::checksum(&echo);
+        echo[2..4].copy_from_slice(&check.to_be_bytes());
+        let heads = packet::heads(self.guest_mac, ROUTER_MAC, ip.to, ip.from, packet::ICMP_PROTOCOL, echo.len());
+        self.answer([heads, echo].concat());
+    }
+
+    fn receive_tcp(&mut self, ip: &Ip<'_>, now: Instant) {
+        let Some(segment) = Segment::parse(ip.content) else { return };
+        let way = (segment.from, SocketAddrV4::new(ip.to, segment.to));
+        let is_first = segment.flags & (packet::SYN | packet::ACK) == packet::SYN;
+        if is_first
+            && let Some((token, connection)) = self.connections.get(&way)
+            && !connection.began_with(&segment)
+        {
+            // The guest has forgotten the old connection and uses its port again.
+            self.forget(way, *token);
+        }
+        if let Some((token, connection)) = self.connections.get_mut(&way) {
+            if connection.receive(&segment, now) {
+                self.busy.push_back(way);
+            } else {
+                let token = *token;
+                self.forget(way, token);
+            }
+            return;
+        }
+        if is_first
+            && let Some(real) = self.real(ip.to, now)
+            && let Ok((token, stream)) = self.connect(SocketAddr::from((real, segment.to)))
+        {
+            // Numbers that others cannot guess matter on a real network. This one is in memory.
+            self.connections.insert(way, (token, Connection::new(stream, &segment, 1)));
+            self.ways.insert(token, way);
+            self.busy.push_back(way);
+        } else if segment.flags & packet::RST == 0 {
+            // Nobody there.
+            let count = segment.data.len() as u32 + u32::from(segment.flags & (packet::SYN | packet::FIN) != 0);
+            let refusal = Segment {
+                from: segment.to,
+                to: segment.from,
+                sequence: segment.acknowledged,
+                acknowledged: segment.sequence.wrapping_add(count),
+                flags: packet::RST | packet::ACK,
+                ..Segment::default()
+            };
+            let mut head = refusal.head();
+            let start = packet::pseudo_sum(ip.to, ip.from, packet::TCP_PROTOCOL, head.len());
+            let check = !packet::sum(&head, u32::from(start)) as u16;
+            head[16..18].copy_from_slice(&check.to_be_bytes());
+            let heads = packet::heads(self.guest_mac, ROUTER_MAC, ip.to, ip.from, packet::TCP_PROTOCOL, head.len());
+            self.answer([heads, head].concat());
+        }
+    }
+
+    fn connect(&mut self, to: SocketAddr) -> Result<(Token, Outside)> {
+        let mut stream = TcpStream::connect(to)?;
+        let token = self.token();
+        self.watcher.registry.register(&mut stream, token, Interest::READABLE | Interest::WRITABLE)?;
+        // The guest decides what goes into one packet.
+        let _ = stream.set_nodelay(true);
+        Ok((token, Outside { stream, has_news: false }))
+    }
+
+    fn forget(&mut self, way: Way, token: Token) {
+        self.ways.remove(&token);
+        if let Some((_, mut connection)) = self.connections.remove(&way) {
+            let _ = self.watcher.registry.deregister(&mut connection.stream.stream);
+        }
+    }
+
+    fn receive_udp(&mut self, ip: &Ip<'_>, now: Instant) {
+        if ip.content.len() < packet::UDP {
+            return;
+        }
+        let (from, to) = (packet::number16(ip.content, 0), packet::number16(ip.content, 2));
+        let size = usize::from(packet::number16(ip.content, 4));
+        let Some(data) = ip.content.get(packet::UDP..size) else { return };
+        const DHCP: u16 = 67;
+        if to == DHCP {
+            if let Some(offer) = dhcp_answer(data) {
+                let heads = self.udp_heads(ROUTER, GUEST, DHCP, 68, offer.len());
+                self.answer([heads, offer].concat());
+            }
+            return;
+        }
+        let Some(real) = self.real(ip.to, now) else { return };
+        if let Ok(port) = self.udp_port(from, now) {
+            port.used = now;
+            port.asks_names |= ip.to == NAME_SERVER;
+            // A full buffer or an unreachable network loses packets here as on any other way.
+            let _ = port.socket.send_to(data, (real, to).into());
+        }
+    }
+
+    /// The port of Windows that stands for one of the guest's. Whoever it has written to can answer.
+    fn udp_port(&mut self, guest_port: u16, now: Instant) -> Result<&mut UdpPort> {
+        if !self.udp.contains_key(&guest_port) {
+            if self.udp.len() >= UDP_MOST {
+                self.close_idle_udp(now);
+            }
+            if self.udp.len() >= UDP_MOST {
+                return Err(ErrorKind::QuotaExceeded.into());
+            }
+            let mut socket = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0).into())?;
+            let token = self.token();
+            self.watcher.registry.register(&mut socket, token, Interest::READABLE)?;
+            self.udp_ports.insert(token, guest_port);
+            self.udp.insert(guest_port, UdpPort { socket, token, used: now, asks_names: false });
+        }
+        self.udp.get_mut(&guest_port).ok_or_else(|| Error::from(ErrorKind::NotFound))
+    }
+
+    fn close_idle_udp(&mut self, now: Instant) {
+        let (registry, tokens) = (&self.watcher.registry, &mut self.udp_ports);
+        self.udp.retain(|_, port| {
+            let keep = now.duration_since(port.used) < UDP_PATIENCE;
+            if !keep {
+                let _ = registry.deregister(&mut port.socket);
+                tokens.remove(&port.token);
+            }
+            keep
+        });
+    }
+
+    fn udp_heads(&self, from: Ipv4Addr, to: Ipv4Addr, from_port: u16, to_port: u16, size: usize) -> Vec<u8> {
+        let size = packet::UDP + size;
+        let mut heads = packet::heads(self.guest_mac, ROUTER_MAC, from, to, packet::UDP_PROTOCOL, size);
+        for number in [from_port, to_port, size as u16, 0] {
+            // The last one is the checksum: zero says that there is none.
+            heads.extend_from_slice(&number.to_be_bytes());
+        }
+        heads
+    }
+
+    /// Takes what others wrote to a UDP port of the guest's. Says no when there is no room for all of it.
+    /// Then this has to be called again, because Windows speaks up only once until a port is empty.
+    fn fetch_udp(&mut self, guest_port: u16, now: Instant) -> bool {
+        while self.answers.len() < ANSWERS_MOST {
+            let Some(port) = self.udp.get_mut(&guest_port) else { return true };
+            let (size, from) = match port.socket.recv_from(&mut self.buffer) {
+                Ok((size, SocketAddr::V4(from))) => (size, from),
+                // Windows reports here that an earlier packet found nobody.
+                Err(error) if error.kind() == ErrorKind::ConnectionReset => continue,
+                Err(error) if error.kind() == ErrorKind::WouldBlock => return true,
+                _ => {
+                    // The port is broken. The guest's next packet opens a new one.
+                    if let Some(mut port) = self.udp.remove(&guest_port) {
+                        let _ = self.watcher.registry.deregister(&mut port.socket);
+                        self.udp_ports.remove(&port.token);
+                    }
+                    return true;
+                }
+            };
+            port.used = now;
+            let known = match *from.ip() {
+                address if port.asks_names && Some(address) == self.names => NAME_SERVER,
+                Ipv4Addr::LOCALHOST => ROUTER,
+                address => address,
+            };
+            let mut packet = self.udp_heads(known, GUEST, from.port(), guest_port, size);
+            packet.extend_from_slice(&self.buffer[..size]);
+            self.answers.push_back(packet);
+        }
+        false
+    }
+
+    /// Does everything there is to do. Called after packets have come from the guest, and after a ring of
+    /// the bell.
+    pub fn work(&mut self, card: &mut impl Card, now: Instant) {
+        let news = std::mem::take(&mut *lock(&self.watcher.shared.ready));
+        for token in news {
+            if let Some(way) = self.ways.get(&token) {
+                self.busy.push_back(*way);
+                if let Some((_, connection)) = self.connections.get_mut(way) {
+                    connection.stream.has_news = true;
+                }
+            } else if let Some(port) = self.udp_ports.get(&token) {
+                self.unread.push(*port);
+            }
+        }
+        for (way, (_, connection)) in &self.connections {
+            if connection.again_at().is_some_and(|at| at <= now) {
+                self.busy.push_back(*way);
+            }
+        }
+
+        let mut room = true;
+        loop {
+            for port in std::mem::take(&mut self.unread) {
+                if !self.fetch_udp(port, now) {
+                    self.unread.push(port);
+                }
+            }
+            while room && let Some(packet) = self.answers.front() {
+                room = card.send(packet, [&[], &[]], None);
+                if room {
+                    self.answers.pop_front();
+                }
+            }
+            if !room || self.unread.is_empty() {
+                break;
+            }
+        }
+        while room && let Some(way) = self.busy.pop_front() {
+            let Some((token, connection)) = self.connections.get_mut(&way) else { continue };
+            let token = *token;
+            let cut = connection.largest();
+            let mut link = ToCard { card, guest_mac: self.guest_mac, from: *way.1.ip(), cut, room: true };
+            let next = connection.work(&mut link, &mut self.buffer, now);
+            room = link.room;
+            match next {
+                // Behind the others, so that all have their turn. Once is enough.
+                Next::Again if !self.busy.contains(&way) => self.busy.push_back(way),
+                Next::Again | Next::Keep => {}
+                Next::Forget => self.forget(way, token),
+            }
+        }
+        let waiting = self.connections.values().any(|(_, connection)| connection.again_at().is_some());
+        self.watcher.tick(waiting);
+    }
+}
+
+/// Puts the outer heads on a connection's segments.
+struct ToCard<'a, C> {
+    card: &'a mut C,
+    guest_mac: Mac,
+    from: Ipv4Addr,
+    cut: u16,
+    room: bool,
+}
+
+impl<C: Card> Link for ToCard<'_, C> {
+    fn send(&mut self, segment: &Segment<'_>, data: [&[u8]; 2]) -> bool {
+        let mut head = segment.head();
+        let size = data[0].len() + data[1].len();
+        // The guest's network card finishes this sum over the rest.
+        let start = packet::pseudo_sum(self.from, GUEST, packet::TCP_PROTOCOL, head.len() + size);
+        head[16..18].copy_from_slice(&start.to_be_bytes());
+        let mut heads =
+            packet::heads(self.guest_mac, ROUTER_MAC, self.from, GUEST, packet::TCP_PROTOCOL, head.len() + size);
+        heads.extend_from_slice(&head);
+        self.room = self.card.send(&heads, data, Some(self.cut));
+        self.room
+    }
+}
+
+/// Answers the guest's question for its address: always the same one.
+fn dhcp_answer(question: &[u8]) -> Option<Vec<u8>> {
+    const OPTIONS: usize = 240;
+    const MARK: [u8; 4] = [99, 130, 83, 99];
+    if question.len() < OPTIONS || question[0] != 1 || question[236..240] != MARK {
+        return None;
+    }
+    let mut options = &question[OPTIONS..];
+    let mut kind = None;
+    while let [code, rest @ ..] = options {
+        options = match (code, rest) {
+            (0, _) => rest,
+            (255, _) => break,
+            (_, [size, content @ ..]) if content.len() >= usize::from(*size) => {
+                if (*code, *size) == (53, 1) {
+                    kind = Some(content[0]);
+                }
+                &content[usize::from(*size)..]
+            }
+            _ => break,
+        };
+    }
+    const DISCOVER: u8 = 1;
+    const OFFER: u8 = 2;
+    const REQUEST: u8 = 3;
+    const GRANTED: u8 = 5;
+    let answer_kind = match kind? {
+        DISCOVER => OFFER,
+        REQUEST => GRANTED,
+        _ => return None,
+    };
+    let mut answer = question[..OPTIONS].to_vec();
+    answer[0] = 2;
+    answer[16..20].copy_from_slice(&GUEST.octets());
+    answer[20..24].copy_from_slice(&ROUTER.octets());
+    // No names of servers or files.
+    answer[44..236].fill(0);
+    answer.extend_from_slice(&[53, 1, answer_kind]);
+    const DAY: u32 = 86400;
+    let facts: [(u8, [u8; 4]); 5] =
+        [(54, ROUTER.octets()), (51, DAY.to_be_bytes()), (1, MASK.octets()), (3, ROUTER.octets()), (6, NAME_SERVER.octets())];
+    for (code, value) in facts {
+        answer.extend_from_slice(&[code, 4]);
+        answer.extend_from_slice(&value);
+    }
+    answer.push(255);
+    // Old clients expect at least this much.
+    answer.resize(answer.len().max(300), 0);
+    Some(answer)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::net::TcpListener;
+
+    use super::*;
+    use crate::virtio::PlainBell;
+    use packet::{ACK, SYN};
+
+    const MAC: Mac = [2; 6];
+
+    /// Every packet that reached the guest, whole.
+    #[derive(Default)]
+    struct Guest(Vec<Vec<u8>>);
+
+    impl Card for Guest {
+        fn send(&mut self, heads: &[u8], data: [&[u8]; 2], _: Option<u16>) -> bool {
+            self.0.push([heads, data[0], data[1]].concat());
+            true
+        }
+    }
+
+    struct Test {
+        router: Router,
+        bell: Arc<dyn Bell>,
+    }
+
+    impl Test {
+        fn new(names: Option<Ipv4Addr>) -> Self {
+            let bell: Arc<dyn Bell> = Arc::new(PlainBell::default());
+            Self { router: Router::new(MAC, Box::new(move || names), bell.clone()).unwrap(), bell }
+        }
+
+        /// Sends a packet and returns the first one that comes back.
+        fn ask(&mut self, packet: &[u8]) -> Vec<u8> {
+            self.router.receive(packet, Instant::now());
+            self.next()
+        }
+
+        fn next(&mut self) -> Vec<u8> {
+            loop {
+                let mut guest = Guest::default();
+                self.router.work(&mut guest, Instant::now());
+                if let Some(packet) = guest.0.into_iter().next() {
+                    return packet;
+                }
+                self.bell.wait();
+            }
+        }
+    }
+
+    fn udp(to: Ipv4Addr, port: u16, data: &[u8]) -> Vec<u8> {
+        let size = packet::UDP + data.len();
+        let mut packet = packet::heads(ROUTER_MAC, MAC, GUEST, to, packet::UDP_PROTOCOL, size);
+        [5000, port, size as u16, 0].iter().for_each(|number: &u16| packet.extend(number.to_be_bytes()));
+        [packet, data.to_vec()].concat()
+    }
+
+    #[test]
+    fn the_guest_finds_its_place_in_the_network() {
+        let mut test = Test::new(None);
+        let question = |address: Ipv4Addr| {
+            [&[0xFF; 6][..], &MAC, &packet::IS_ARP.to_be_bytes(), &[0, 1, 8, 0, 6, 4, 0, 1], &MAC, &GUEST.octets(), &[0; 6], &address.octets()].concat()
+        };
+        test.router.receive(&question(GUEST), Instant::now());
+        let answer = test.ask(&question(ROUTER));
+        assert_eq!((&answer[..6], &answer[22..28], &answer[28..32]), (&MAC[..], &ROUTER_MAC[..], &ROUTER.octets()[..]));
+
+        let mut discover = vec![0; 240];
+        discover[0] = 1;
+        discover[236..240].copy_from_slice(&[99, 130, 83, 99]);
+        discover.extend([12, 2, b'h', b'i', 53, 1, 1, 255]);
+        let answer = test.ask(&udp(Ipv4Addr::BROADCAST, 67, &discover));
+        let ip = Ip::parse(&answer[packet::ETHERNET..]).unwrap();
+        let offer = &ip.content[packet::UDP..];
+        assert_eq!((packet::address(offer, 16), &offer[240..243]), (GUEST, &[53, 1, 2][..]));
+    }
+
+    #[test]
+    fn udp_reaches_this_pc_and_the_name_server() {
+        let server = std::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let port = server.local_addr().unwrap().port();
+        // This PC plays the name server too, so the answers come from there.
+        for (names, to) in [(None, ROUTER), (Some(Ipv4Addr::LOCALHOST), NAME_SERVER)] {
+            let mut test = Test::new(names);
+            test.router.receive(&udp(to, port, b"question"), Instant::now());
+            let mut data = [0; 100];
+            let (size, from) = server.recv_from(&mut data).unwrap();
+            assert_eq!(&data[..size], b"question");
+            server.send_to(&[9; 3000], from).unwrap();
+            let answer = test.next();
+            let ip = Ip::parse(&answer[packet::ETHERNET..]).unwrap();
+            assert_eq!((ip.from, packet::number16(ip.content, 0), packet::number16(ip.content, 2)), (to, port, 5000));
+            assert_eq!(&ip.content[packet::UDP..], [9; 3000]);
+        }
+    }
+
+    #[test]
+    fn many_answers_wait_for_a_guest_without_room() {
+        struct Full;
+        impl Card for Full {
+            fn send(&mut self, _: &[u8], _: [&[u8]; 2], _: Option<u16>) -> bool {
+                false
+            }
+        }
+        let server = std::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let mut test = Test::new(None);
+        test.router.receive(&udp(ROUTER, server.local_addr().unwrap().port(), b"?"), Instant::now());
+        let (_, from) = server.recv_from(&mut [0; 10]).unwrap();
+        // The guest has no room, and its queue here is full but for one place.
+        test.router.answers.extend(vec![vec![]; ANSWERS_MOST - 1]);
+        for number in 0..3 {
+            server.send_to(&[number], from).unwrap();
+        }
+        while test.router.unread.is_empty() {
+            test.bell.wait();
+            test.router.work(&mut Full, Instant::now());
+        }
+        let mut guest = Guest::default();
+        test.router.work(&mut guest, Instant::now());
+        let last: Vec<_> = guest.0.iter().filter_map(|packet| packet.last()).copied().collect();
+        assert_eq!(last, [0, 1, 2]);
+        // And Windows still tells about what comes next.
+        server.send_to(&[3], from).unwrap();
+        assert_eq!(test.next().last(), Some(&3));
+    }
+
+    #[test]
+    fn tcp_reaches_this_pc() {
+        let server = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let port = server.local_addr().unwrap().port();
+        let mut test = Test::new(None);
+        let segment = |segment: Segment<'_>| {
+            let bytes = [Segment { from: 5000, to: port, window: 1000, ..segment }.head(), segment.data.to_vec()].concat();
+            [packet::heads(ROUTER_MAC, MAC, GUEST, ROUTER, packet::TCP_PROTOCOL, bytes.len()), bytes].concat()
+        };
+        let answer = test.ask(&segment(Segment { sequence: 10, flags: SYN, ..Segment::default() }));
+        let read = |answer: &[u8]| {
+            let ip = Ip::parse(&answer[packet::ETHERNET..]).unwrap();
+            assert_eq!((ip.from, ip.to), (ROUTER, GUEST));
+            let segment = Segment::parse(ip.content).unwrap();
+            (segment.flags, segment.sequence, segment.acknowledged, segment.data.to_vec())
+        };
+        let (flags, start, acknowledged, _) = read(&answer);
+        assert_eq!((flags, acknowledged), (SYN | ACK, 11));
+        let (mut stream, _) = server.accept().unwrap();
+        test.ask(&segment(Segment { sequence: 11, acknowledged: start + 1, flags: ACK, data: b"hello", ..Segment::default() }));
+        let mut data = [0; 5];
+        stream.read_exact(&mut data).unwrap();
+        assert_eq!(&data, b"hello");
+        stream.write_all(b"welcome").unwrap();
+        assert_eq!(read(&test.next()).3, b"welcome");
+
+        // Where nobody listens. Windows tries for two seconds before it gives up.
+        drop(server);
+        let answer = test.ask(&segment(Segment { sequence: 30, flags: SYN, ..Segment::default() }));
+        assert_eq!(read(&answer).0, packet::RST | ACK, "{:?}", read(&answer));
+
+        // A segment of a connection nobody knows.
+        let answer = test.ask(&{
+            let bytes = Segment { from: 1, to: 2, sequence: 7, acknowledged: 70, flags: ACK, ..Segment::default() }.head();
+            [packet::heads(ROUTER_MAC, MAC, GUEST, ROUTER, packet::TCP_PROTOCOL, bytes.len()), bytes].concat()
+        });
+        assert_eq!(read(&answer), (packet::RST | ACK, 70, 7, vec![]));
+    }
+}
