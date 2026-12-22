@@ -482,7 +482,8 @@ replacement for the SDK emulator. Binary: `open-vmm`.
 
 It allocates guest memory, loads a flat guest binary, runs until the guest executes `HLT`, and
 emulates a serial port (`COM1`, `0x3f8`) so the guest can print. The guest assembler is part of the
-crate, and test guests live under `crates/oe-vmm/testdata`.
+crate, and test guests live under `crates/oe-vmm/testdata`. [`design/own-emulator.md`](design/own-emulator.md)
+is the plan for turning it into the machine that replaces Google's emulator.
 
 ```bash
 cargo test -p oe-vmm
@@ -532,10 +533,10 @@ licences are permissive or offer a permissive choice; the list is in
 [`THIRD-PARTY-NOTICES.md`](THIRD-PARTY-NOTICES.md).
 
 **The problem is what the app downloads on first run.** The runtime is Google's SDK emulator and
-Google's system images, and the Android SDK Terms §3.3 forbid combining "any part of the SDK" with
-other software or distributing software incorporating it. You do not redistribute it: each user
-downloads it from Google, after agreeing to Google's licence in the app. But the clause is broad, and
-it is the one thing standing between this and a product you can sell without worrying.
+Google's system images, and their licence allows them "solely to develop
+applications" (3.1) and forbids modifying them (3.4). You do not redistribute them: each user
+downloads them from Google, after agreeing to Google's licence in the app. But a product for playing
+games is not app development, and that stands between this and a product you can sell without worrying.
 
 BlueStacks, LDPlayer and Genymotion all ship Google Play under **GMS certification agreements with
 Google**. That is a commercial negotiation, not something that can be coded around.
@@ -543,12 +544,13 @@ Google**. That is a commercial negotiation, not something that can be coded arou
 | What you'd sell | Verdict |
 |---|---|
 | The app alone | **Yes**: your code plus permissively licensed crates |
-| App + `fast` or `openemu`, user's machine fetches Google's SDK | **Grey area**: you distribute nothing of Google's, but §3.3 is broad |
+| App + `fast` or `openemu`, user's machine fetches Google's SDK | **Grey area**: you distribute nothing of Google's, but its licence is for developing apps |
 | `openemu-compat` | **Unresolved**: a modified copy of a Google image, built on the user's machine |
 | Anything with `full` or `play` | **No**, not without a Google agreement; those carry GMS |
 
 The route out, in increasing effort: replace the VMM (crosvm is BSD-3-Clause; upstream QEMU is
-GPL-2.0 and sellable with a source offer; `open-vmm` is the stated goal), then replace the system
+GPL-2.0 and sellable with a source offer; `open-vmm` is the chosen way, planned in
+[`design/own-emulator.md`](design/own-emulator.md)), then replace the system
 image (AOSP or Android-x86), then replace Play (microG, your own F-Droid repo, or a GMS agreement).
 
 The repo has no licence file, which means all rights reserved. Decide deliberately, and if the repo

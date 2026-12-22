@@ -18,19 +18,23 @@ a few data files from `android/`, and the licence files. There is no bundled bro
 codec library or JavaScript runtime.
 
 **The problem is not in the installer; it is what the app downloads on first run.** The Android
-runtime is Google's SDK emulator and Google's system images, and the Android SDK Terms say
-(§3.3):
+runtime is Google's SDK emulator and Google's system images, and the licence they come under
+(`android-sdk-license`, the one the app shows) says:
 
-> you may not: (a) copy (except for backup purposes), modify, adapt, redistribute, decompile,
-> reverse engineer, disassemble, or create derivative works of the SDK or any part of the SDK; or
-> (b) … **combine any part of the SDK with other software, or distribute any software or device
-> incorporating a part of the SDK**.
+> 3.1 … Google grants you a … license to use the SDK **solely to develop applications for compatible
+> implementations of Android**.
+>
+> 3.4 … you may not copy (except for backup purposes), **modify**, adapt, redistribute, decompile,
+> reverse engineer, disassemble, or create derivative works of the SDK or any part of the SDK.
 
-The product's whole runtime is "the SDK combined with other software". You do not redistribute it:
-each user downloads it from Google, after reading Google's licence in the app and agreeing to it,
-which is the arrangement every Android tooling vendor relies on. (Up to 0.5.0 the app downloaded it
-without showing the licence.) But "combine any part of the SDK with other software" is broad, and it
-is the single clause that stands between this and a product you can sell without worrying.
+You do not redistribute it: each user downloads it from Google, after reading Google's licence in the
+app and agreeing to it, which is the arrangement every Android tooling vendor relies on. (Up to 0.5.0
+the app downloaded it without showing the licence.) But a product for playing games is not "to develop
+applications", and a ROM built from Google's image is a modified one. Those two clauses stand between
+this and a product you can sell without worrying.
+
+(Until 22 December 2026 this page quoted another clause, against combining the SDK "with other
+software". It is in Google's licence for previews, which nothing the app downloads comes under.)
 
 **The three emulators that ship Google Play legally (BlueStacks, LDPlayer, Genymotion) all hold
 GMS certification agreements with Google.** That is a commercial negotiation, not something that
@@ -77,7 +81,7 @@ Measured from the licence manifests in the fetched SDK (`emulator/NOTICE.csv`):
 - **The desktop app on its own**: yes, unambiguously. It is your code plus permissively licensed Rust crates.
 - **The shell + the `fast` (AOSP) profile, with the user's machine fetching Google's SDK**; this
   is the grey area. Legally you distribute nothing of Google's; practically your product does not
-  function without it, and §3.3 is written broadly.
+  function without it, and §3.1 allows it for developing apps only.
 - **Anything with `full` or `play`**: no, not commercially, without a Google agreement. Those
   images carry GMS.
 
@@ -94,7 +98,7 @@ entirely and leave you with an Apache-2.0/BSD stack you own outright.
 |---|---|---|
 | **crosvm** | **BSD-3-Clause** | Google's own VMM, written in Rust, and the thing that actually runs Android on ChromeOS (ARCVM). Permissive, so no source-offer obligation. Best fit. |
 | **Upstream QEMU** | GPL-2.0 | Sellable (invoking it as a separate process does not make your app a derivative), but you must offer QEMU's source if you ship its binaries. |
-| **`open-vmm`** (`crates/oe-vmm`) | yours | The stated long-term goal. A real-mode interpreter and a Linux KVM backend today; it needs long mode + virtio/goldfish before it can boot Android. |
+| **`open-vmm`** (`crates/oe-vmm`) | yours | The chosen way: [`design/own-emulator.md`](design/own-emulator.md) is the plan. |
 
 The repo is already structured for this: the app drives the guest through one engine interface in
 `oe-engine`, so the backend can be swapped without touching the store, the account, or the UI.

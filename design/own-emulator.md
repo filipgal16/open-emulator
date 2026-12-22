@@ -1,0 +1,255 @@
+# Our own emulator: the plan
+
+Today Android runs in Google's emulator, and our app shows its picture. This is the plan for
+replacing it with one of our own, written from the ground up in this repository.
+
+Written 22 December 2026, from research into each part and from measurements on the development PC
+(Ryzen 7 6800H, RTX 3060, Windows 11).
+
+## What "ours" means
+
+An emulator is two things: the **machine** (a virtual PC) and the **Android** that runs in it.
+
+- **The machine is ours, all of it.** The virtual processor loop, memory, disks, network, touch
+  screen, sound and snapshots are our Rust code in `crates/oe-vmm` and `crates/oe-whp`.
+- **Two things under it are not worth rewriting.** Windows runs the virtual processor (the Windows
+  Hypervisor Platform, as today). Google's open-source `gfxstream` (Apache-2.0) turns Android's
+  drawing commands into the PC's; it is what Google's own emulator uses, and we build it ourselves.
+- **Android stays Google's image at first**, the one the app already downloads and builds our ROM
+  from. Our own Android, built from source, is a separate step that comes last (milestone 9).
+
+## What it gives
+
+- **Nothing of Google's emulator to download, agree to or work around.** An engine we may ship in our
+  installer, brand and sell.
+- **Faults we can fix.** The snapshot that loses an interrupt, the limit of six cores, the window that
+  cannot change its size: each one is a workaround in our code today.
+- **Android's picture as part of our window.** Today every frame is copied out of the graphics card,
+  through a network socket and back: up to 885 MB a second at 60 frames. Ours stays on the card.
+
+## What it does not give
+
+- **ARM games still need a translator.** Google's is in the Google APIs image, and stays there. No open
+  one exists: AOSP's `berberis` translates RISC-V only. The one on sale is Intel's (Bridge Technology).
+- **Google Play still needs Google's image,** or an agreement with Google.
+- **It will not be faster than Google's emulator for a long time.** Both use the same Windows
+  hypervisor. The gain is in starts, input and picture, and only once milestones 4 to 7 are done.
+
+---
+
+## What we know
+
+### Which Android it runs first: 14, not 11
+
+We booted both of Google's images and listed what they talk to (`emulator-data/engine-lab/census`).
+
+| | Android 14 (`google_apis`) | Android 11 (`default`) |
+|---|---|---|
+| Kernel | 6.1.23, Android's common kernel; drivers are modules | 5.4.86, the same kind |
+| Disk, network, touch, keyboard, random numbers | Standard `virtio` | Standard `virtio` |
+| Sound | `virtio-snd` | An Intel HD Audio card |
+| Picture | Google's own "goldfish" pipe by default. The image also holds a `virtio-gpu` driver and a graphics library that can draw through it | The same, with an older library |
+| Sensors, battery, phone, clipboard, camera | Goldfish devices | Goldfish devices |
+| How it takes its settings | `androidboot.*`, appended to the ramdisk ("bootconfig") | Kernel command line |
+| Runs ARM apps | 64-bit ones (`libndk_translation`); no 32-bit apps of any kind | No |
+
+So: **Android 14 first, `virtio` for everything that is used often, and one small goldfish pipe.**
+
+- `virtio` is a standard, and Google's next emulator (preview, for Android 17 images) moves to it too.
+- The pipe cannot be left out while the image is Google's. The sensor service opens it at every boot and
+  stops if nobody answers, and the picture memory asks for it for every buffer; Android does not reach
+  its home screen without either. It is a simple device: a program in Android opens a named channel, and
+  our side answers. We need the names `sensors` and `refcount` for the home screen, and the rest later.
+- Android 11 is what the app installs by default today, and the only one here with the Play Store. It has
+  to run too, or be replaced, before Google's emulator can go (milestone 6).
+
+### What an exit costs
+
+Whenever Android touches a device, the processor leaves the guest and wakes our program. Measured here:
+
+| | |
+|---|---|
+| Android reads or writes a device register, and our code answers | about 20 µs |
+| Android rings a "doorbell" that Windows handles by itself | about 3 µs |
+
+At 60 frames a second a frame has 16.7 ms, so a few hundred register accesses per frame would eat it.
+Three rules follow:
+
+1. Every device that is used often is `virtio`, which works through shared memory.
+2. "Look, there is work" goes through a doorbell, never through a register.
+3. Interrupt controllers and timers that run all the time stay inside Windows (its virtual APIC).
+
+### Why snapshots hang today
+
+Google's emulator saves the interrupt controller but not the interrupt that is on its way into the
+processor. We save both together: stop every processor first, then save its pending event, its pending
+interruption and its interrupt shadow along with the APIC.
+
+---
+
+## The design
+
+```text
+ open-emulator.exe  (the app)              open-vmm.exe  (one per Android)
+ ┌─────────────────────────────┐           ┌──────────────────────────────────────────┐
+ │ iced window                 │  control  │ machine: memory, processors, boot        │
+ │ Android's picture           │◄─────────►│ PC parts: clock, serial port, interrupts │
+ │ key mapping, macros, store  │ named pipe│ virtio: disk, net, vsock, input, sound   │
+ │ oe-engine: AndroidEngine    │           │ virtio-gpu ─► gfxstream ─► graphics card │
+ └─────────────────────────────┘◄──────────┤                                          │
+          shared texture                   └─────────────────┬────────────────────────┘
+          adb on 127.0.0.1                    oe-whp: Windows Hypervisor Platform
+```
+
+- **Its own process.** As today, closing the app leaves Android running, and a crash of one does not
+  take the other with it. More than one Android means more than one process.
+- **`oe-whp`**, new: safe Rust over the Windows Hypervisor Platform, and nothing else. It is the second
+  crate allowed to call Windows directly, after `oe-win`.
+- **`oe-vmm`**, rebuilt: the machine and its devices. The devices are plain Rust with no Windows in
+  them, so CI tests them on Windows and Linux without a hypervisor. The old contents (a toy 16-bit
+  interpreter, a KVM backend and their C-style command line) go.
+- **Boot:** straight into the kernel, no BIOS. We write the ACPI tables, the memory map and the boot
+  settings that Google's emulator writes today.
+- **Time:** we answer as a KVM host does, so the kernel reads its clock from a shared page (`kvmclock`)
+  instead of measuring it. Its frequency is then exact and reading it costs no exit.
+- **Disks:** Google's images stay read-only. What Android writes goes to an overlay file of ours, a
+  sparse file with a map of which blocks it holds.
+- **Network:** a translator in our process, with no driver to install.
+- **adb:** over `vsock`, offered on an odd local port from 5555 to 5585. adb looks there by itself and
+  names it after the port below (5555 is `emulator-5554`), so the store, installs and settings keep
+  working unchanged.
+- **Input:** a touch screen with ten fingers and a keyboard, named as the emulator names them, so that
+  Android's own settings files for them apply.
+- **Picture:** `virtio-gpu`, with `gfxstream` behind it. First copied once on the graphics card into a
+  texture both processes can open; directly shared later. Changing the window's size should
+  change the virtual screen itself. Google's image does not listen for that as shipped, so today's
+  `wm size` and cropping stay until it does.
+- **Snapshots:** memory is a file from the start, so saving writes only the rest, and starting maps
+  the file and reads pages as Android touches them.
+
+### What we write and what we take
+
+| Part | Choice | Why |
+|---|---|---|
+| Hypervisor layer, boot, PC parts, PCI, virtio | Write | Small, and the heart of it. Microsoft's OpenVMM (MIT) and Google's crosvm (BSD-3) are the references to read |
+| Android's drawing commands | `gfxstream`, Apache-2.0, built by us | Years of work, and it is what the image speaks |
+| OpenGL and Vulkan on Windows | The PC's drivers, ANGLE (BSD-3) as a fallback | ANGLE through Vulkan: its Direct3D 11 half stops at OpenGL ES 3.0, and we need 3.1. Untested here |
+| Network translator | OpenVMM's `consomme` (MIT), or write | `libslirp` would bring an LGPL library with it |
+| QEMU, VirtualBox, Google's emulator | Read how they behave, copy nothing | GPL |
+
+Taking a whole VMM instead was considered. OpenVMM has no graphics, touch or sound and is aimed at
+servers. crosvm has the right devices, but its Windows support is not tested in public.
+
+---
+
+## Milestones
+
+Each one ends in something that can be run, is pushed on its own, and leaves the app on Google's
+emulator until milestone 8.
+
+### 1. The machine boots Linux
+
+- **What:** `oe-whp`; guest memory; processors on their own threads; serial port, interrupt
+  controller, timers, clock; ACPI; loading a kernel and ramdisk.
+- **Done when** Google's unmodified Android 14 kernel boots on four processors, finds all of them,
+  keeps the right time, and starts a program of ours that prints to the serial port and turns the
+  machine off.
+
+### 2. Android starts
+
+- **What:** PCI with message interrupts; `virtio` disk, console, random numbers; the overlay file;
+  Android's boot settings.
+- **Done when** Android 14's own `init` mounts its partitions and starts its services, from the image
+  as Google ships it, and what it writes is still there after a restart.
+
+### 3. We can talk to it
+
+- **What:** `virtio` vsock and the bridge to adb; `virtio` network and the translator.
+- **Done when** `adb shell` and `adb push` work, and a transfer over the network device runs at no less
+  than 50 MB/s. (Installing an app has to wait: Android starts its package manager only once it has a
+  display.)
+
+### 4. It has a picture
+
+- **What:** the goldfish pipe with its `sensors` and `refcount` channels, and the shared memory device
+  beside it; `gfxstream` behind the picture; first through the copy that Google's emulator already put
+  on the development PC, then through our own build.
+- **Done when** Android reaches its home screen, `sys.boot_completed` is 1, the picture matches what
+  Android itself captures, `adb install` installs an app, and Android downloads a 1 GB file.
+- **The biggest unknown in the plan.** The image's graphics library has the whole
+  `virtio-gpu` path in it (we looked), and a boot setting picks it
+  (`androidboot.hardware.gltransport`). Four questions to settle before building on it:
+  1. Does it draw through `virtio-gpu` as shipped, or do we send the drawing through the pipe, as
+     Google's emulator does with this image?
+  2. Can memory from the graphics driver be mapped into the guest?
+  3. Can `gfxstream` save and restore a running app's pictures on that path? Milestone 7 depends on it.
+  4. Can the screen change its size while Android runs?
+
+### 5. It works in the app
+
+- **What:** a second `AndroidEngine` behind a setting; picture, touch and keys over our own channel;
+  the window's size.
+- **Done when** key mapping, macros, the store and installs work on it, and a touch shows on screen
+  within 50 ms.
+
+### 6. It is complete
+
+- **What:** sound; the pipe's other channels: battery, rotation sensor, clipboard with Windows, phone
+  and location stubs. Then Android 11: its Intel sound card, its older pipe, its settings on the command
+  line; or, if the owner decides so, Android 14 in its place and a way to carry people's data over.
+- **Done when** a list of twenty popular apps and games behaves as on Google's emulator, and every
+  Android version the app offers runs on ours.
+
+### 7. It starts at once
+
+- **What:** saving and restoring everything; the first boot done during setup.
+- **Done when** a start from the saved state takes 5 s or less, and 1,000 saves under load come back
+  without one hang.
+
+### 8. It is fast, and it is the default
+
+- **What:** doorbells everywhere, frames shared without a copy, tuning against real games.
+- **Done when** an ARM Unity game holds 60 frames a second as it does on Google's emulator, on an
+  Intel, an AMD and an NVIDIA graphics card. Then new installs get our engine and the emulator is no
+  longer downloaded. The old one stays selectable for one release.
+
+### 9. The Android is ours too
+
+- **What:** Track B of the openemu OS plan (branch `claude/openemu-os-phase1`): our image from
+  Android's source, for this machine. Needs a rented Linux machine (400 GB of disk, 64 GB of memory).
+- **Done when** the app runs with nothing downloaded from Google.
+
+Milestones 1 to 3 are well understood. 4, 7 and 8 carry the risk. 6 is long.
+
+---
+
+## Risks
+
+| Risk | What we do about it |
+|---|---|
+| Graphics through `virtio-gpu` does not work with Google's image | Settle it at the start of milestone 4, before building anything on it |
+| Saving Android's pictures: Google's own emulator sometimes comes back with black ones | Test it in milestone 4. The way back is to save at the home screen, with no game open |
+| Laptops with two graphics cards: `gfxstream` and the app pick different ones | Choose the card once and tell both |
+| Windows 10 lacks newer hypervisor calls | Use only what version 20H2 has, or check at start and fall back |
+| Games that refuse emulators | No worse than today. The device identities carry over |
+| Antivirus programs distrust a new, unsigned hypervisor program | Same answer as for the app: a signing certificate |
+| It takes over everything else | Google's emulator stays the default until milestone 8, and every milestone is usable alone |
+
+## How it is tested
+
+- **Devices** have unit tests with no hypervisor. They run in CI on Windows and Linux.
+- **The machine** has tests that boot a small guest and the real kernel. They need the hypervisor and
+  Google's image, so they skip themselves where either is missing, and run on the development PC.
+- **Every later milestone** adds its own measurement to `cargo xtask bench`, next to the numbers of
+  Google's emulator on the same PC.
+
+## Decisions that are not engineering's
+
+1. **ARM games in a product that is sold.** Ask Intel what Bridge Technology costs and whether it runs
+   on AMD. It decides whether milestone 9 can carry ARM games.
+2. **Google's image under our engine.** The licence allows its use "solely to develop applications"
+   (3.1) and forbids modifying it (3.4). That question exists today and this plan does not remove it
+   before milestone 9. Ask a lawyer before selling.
+3. **Android 11 or 14 as the default** (milestone 6). 14 needs fewer devices from us and runs ARM apps,
+   but has no 32-bit apps and, in the image we use, no Play Store.
+4. **The Linux machine for milestone 9.**
