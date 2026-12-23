@@ -28,7 +28,10 @@ const NOTHING: u32 = 0;
 /// The guest's driver has room for this many before it has to look at them.
 const AT_ONCE: usize = 64;
 
-/// The timelines that have moved and which the guest does not know of yet.
+/// How many timelines can have news at once, far more than Android has waiting.
+const MOVED_MOST: usize = 4096;
+
+/// The timelines that have moved and which the guest does not know of yet, each once, with all its steps.
 pub struct Timelines {
     line: Box<dyn Fn(bool) + Send + Sync>,
     moved: Mutex<VecDeque<(u64, u32)>>,
@@ -42,7 +45,12 @@ impl Timelines {
 
     pub fn advance(&self, timeline: u64, steps: u32) {
         let mut moved = lock(&self.moved);
-        moved.push_back((timeline, steps));
+        if let Some((_, waiting)) = moved.iter_mut().find(|(known, _)| *known == timeline) {
+            *waiting = waiting.saturating_add(steps);
+        } else if moved.len() < MOVED_MOST {
+            // Only a guest that makes timelines up fills the list. It is the one that misses the news.
+            moved.push_back((timeline, steps));
+        }
         (self.line)(true);
     }
 }
@@ -157,10 +165,23 @@ mod tests {
         assert!(!up.load(Ordering::Relaxed));
         assert_eq!(fetch(), (0, NOTHING as u8, 0));
         // More than the guest has room for: the rest comes with the next interrupt.
-        (0..AT_ONCE + 3).for_each(|_| timelines.advance(1, 1));
+        (0..AT_ONCE as u64 + 3).for_each(|timeline| timelines.advance(timeline, 1));
         assert_eq!((0..100).take_while(|_| fetch().1 != NOTHING as u8).count(), AT_ONCE);
         assert!(up.load(Ordering::Relaxed));
         assert_eq!((0..100).take_while(|_| fetch().1 != NOTHING as u8).count(), 3);
         assert!(!up.load(Ordering::Relaxed));
+    }
+
+    #[test]
+    fn news_that_nobody_fetches_adds_up_and_has_an_end() {
+        let timelines = Timelines::new(Box::new(|_| {}));
+        timelines.advance(7, 1);
+        timelines.advance(8, 1);
+        timelines.advance(7, 2);
+        assert_eq!(*lock(&timelines.moved), [(7, 3), (8, 1)]);
+        timelines.advance(8, u32::MAX);
+        assert_eq!(lock(&timelines.moved)[1], (8, u32::MAX));
+        (0..2 * MOVED_MOST as u64).for_each(|timeline| timelines.advance(timeline, 1));
+        assert_eq!(lock(&timelines.moved).len(), MOVED_MOST);
     }
 }
