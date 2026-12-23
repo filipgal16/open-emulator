@@ -19,6 +19,7 @@ Usage: open-vmm --kernel <file> [options]
   --density <n>        how many of its points make an inch (default 420)
   --pictures <name>    show its pictures to another program, through shared memory of this name
   --control <name>     take touches, keys and questions from other programs, through a named pipe
+  --sound              play Android's sound on this PC
   --kernel <file>      the Linux kernel to start (a bzImage)
   --ramdisk <file>     the files it starts with (an initramfs)
   --append <text>      the kernel's command line, or what to add to Android's
@@ -43,6 +44,7 @@ pub struct Options {
     pub density: u32,
     pub pictures: Option<String>,
     pub control: Option<String>,
+    pub sound: bool,
     pub kernel: Option<String>,
     pub ramdisk: Option<String>,
     pub append: String,
@@ -71,6 +73,7 @@ impl Options {
                 "--density" => options.density = number(&option, &value()?)?,
                 "--pictures" => options.pictures = Some(value()?),
                 "--control" => options.control = Some(value()?),
+                "--sound" => options.sound = true,
                 "--kernel" => options.kernel = Some(value()?),
                 "--ramdisk" => options.ramdisk = Some(value()?),
                 "--append" => options.append = value()?,
@@ -147,6 +150,7 @@ fn start(options: &Options) -> Result<(), String> {
     use crate::virtio::console::Console;
     use crate::virtio::input;
     use crate::virtio::rng::Random;
+    use crate::virtio::sound::{Sound, Speaker};
     use crate::virtio::vsock::Vsock;
     use crate::virtio::wifi::{self, Wifi};
 
@@ -198,6 +202,8 @@ fn start(options: &Options) -> Result<(), String> {
                 ready.disks.push((android::FREE_SLOT + 5, Box::new(keyboard)));
                 hands = Some((Arc::new(Mutex::new(touch)), Arc::new(keys)));
             }
+            let speaker = options.sound.then(|| Box::new(PcSpeaker::default()) as Box<dyn Speaker>);
+            ready.disks.push((android::FREE_SLOT + 6, Box::new(Sound::new(speaker))));
             if let Some(port) = options.adb_port {
                 adb::offer(port, caller).map_err(|error| format!("cannot listen on port {port}: {error}"))?;
             }
@@ -273,6 +279,38 @@ impl<W: std::io::Write> std::io::Write for Limited<W> {
 
     fn flush(&mut self) -> std::io::Result<()> {
         self.output.flush()
+/// The sound device's way to what this PC plays on.
+#[cfg(windows)]
+#[derive(Default)]
+struct PcSpeaker {
+    bell: Option<std::sync::Arc<dyn crate::virtio::Bell>>,
+    player: Option<oe_win::sound::Player>,
+}
+
+#[cfg(windows)]
+impl crate::virtio::sound::Speaker for PcSpeaker {
+    fn attach(&mut self, bell: std::sync::Arc<dyn crate::virtio::Bell>) {
+        self.bell = Some(bell);
+    }
+
+    fn open(&mut self, format: crate::virtio::sound::Format) -> std::io::Result<()> {
+        let bell = self.bell.clone().ok_or(std::io::ErrorKind::NotConnected)?;
+        self.player = Some(oe_win::sound::Player::open(format.rate, format.channels, move || bell.ring())?);
+        Ok(())
+    }
+
+    fn play(&mut self, samples: &[u8]) {
+        if let Some(player) = &self.player {
+            player.play(samples);
+        }
+    }
+
+    fn waiting(&self) -> Option<usize> {
+        self.player.as_ref()?.waiting()
+    }
+
+    fn close(&mut self) {
+        self.player = None;
     }
 }
 
@@ -314,6 +352,7 @@ mod tests {
         assert_eq!(parse("--kernel k --memory lots").unwrap_err(), "--memory needs a number, not \"lots\"");
         assert_eq!(parse("--cpus 2").unwrap_err(), "there is no option --cpus");
         assert_eq!(parse("--kernel k --screen 720x1280").unwrap().screen, (720, 1280));
+        assert!(parse("--kernel k --sound").unwrap().sound);
         for size in ["720", "0x5", "8193x1", "axb"] {
             assert_eq!(parse(&format!("--screen {size}")).unwrap_err(), format!("--screen needs a size like 1080x1920, not {size:?}"));
         }

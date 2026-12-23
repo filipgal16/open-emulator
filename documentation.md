@@ -531,6 +531,11 @@ app's side.
 emulator by name, through sockets or pipes: for the sensors, the settings, the camera and more. `services`
 answers them.
 
+**Sound.** Android plays and records through a `virtio` sound card (`virtio::sound`). It gets each buffer
+of samples back only when that has been played, and this sets its pace. With `--sound` they are played on
+the PC's default device (`oe_win::sound`); without it, a clock takes as long over them as a speaker would.
+The microphone hears only silence.
+
 `open-vmm --help` lists the options. `--trace` says what the guest asked for that the machine does not
 have, which is where to look when a guest stops.
 

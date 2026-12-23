@@ -11,6 +11,7 @@ pub mod net;
 pub mod pci;
 pub mod queue;
 pub mod rng;
+pub mod sound;
 pub mod vsock;
 pub mod wifi;
 
@@ -44,6 +45,7 @@ pub enum Kind {
     Input,
     Vsock,
     Wifi,
+    Sound,
 }
 
 impl Kind {
@@ -56,6 +58,7 @@ impl Kind {
             Self::Input => 18,
             Self::Vsock => 19,
             Self::Wifi => 29,
+            Self::Sound => 25,
         }
     }
 
@@ -68,6 +71,7 @@ impl Kind {
             Self::Random => 0x10_0000,
             Self::Input => 0x09_8000,
             Self::Vsock => 0x07_8000,
+            Self::Sound => 0x04_0100,
         }
     }
 }
@@ -84,6 +88,8 @@ pub trait Device: Send {
     fn attach(&mut self, _bell: Arc<dyn Bell>) {}
     /// The guest has set the device up, with these features. Also after a reset.
     fn start(&mut self, _features: u64) {}
+    /// The guest has reset the device, or not set it up yet: whatever runs for it has to end.
+    fn stop(&mut self) {}
     /// Does everything there is to do in the queues. Called after every ring of the bell; a ring may
     /// come without work.
     fn work(&mut self, queues: &mut [Queue]);

@@ -148,6 +148,8 @@ impl Worker {
                 self.device.start(started.features);
             }
             self.device.work(&mut started.queues);
+        } else {
+            self.device.stop();
         }
     }
 
@@ -290,6 +292,8 @@ impl Transport {
         if status == 0 {
             // Reset. Taking the lock waits until the device's thread has let go of the queues.
             *lock(&self.active) = None;
+            // For the device to end what it runs.
+            self.bell.ring();
             self.status = 0;
             self.accepted = 0;
             self.settings_vector = NO_VECTOR;
