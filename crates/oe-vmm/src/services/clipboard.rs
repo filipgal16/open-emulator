@@ -4,8 +4,8 @@
 //! side sends a message when something is copied there: the length of the text as a number of four bytes, the
 //! lowest first, and then the text in UTF-8. Nothing is ever answered.
 //!
-//! What came from one side is not sent back to it: we keep the text that both sides have, and pass on only what
-//! differs from it.
+//! What came from one side is not sent back to it: we keep the text that both sides have, and do not pass it to
+//! the side that it came from.
 
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
@@ -25,6 +25,8 @@ pub struct Clipboard {
 struct State {
     /// What was copied last, if it is a text that both sides are to have.
     text: Option<String>,
+    /// It came from the PC, so the PC has it for sure. What Android copied may not have arrived there.
+    from_pc: bool,
     /// Android has not been given it yet.
     unsent: bool,
     /// Android's channel: how many there have been, so that only the newest is used, and how to wake its carrier.
@@ -48,7 +50,7 @@ impl Clipboard {
             return;
         }
         state.unsent = text.is_some();
-        state.text = text;
+        (state.text, state.from_pc) = (text, true);
         if state.unsent
             && let Some(wake) = &state.wake
         {
@@ -61,6 +63,8 @@ impl Clipboard {
         let mut state = self.state();
         state.channels += 1;
         (state.wake, state.heard, state.skip) = (None, Vec::new(), 0);
+        // The new one has been given nothing yet: Android may have started again.
+        state.unsent = state.text.is_some();
         Box::new(Channel { clipboard: self.clone(), number: state.channels })
     }
 
@@ -71,14 +75,16 @@ impl Clipboard {
     fn copied_in_android(&self, state: &mut State, text: Option<String>) {
         // Android sends an empty text when its clipboard is emptied or gets something that is not text. The PC
         // keeps what it has then.
-        let text = text.filter(|text| !text.is_empty());
-        if state.text == text {
+        // Line ends as they come back from the PC, so that the two compare equal.
+        let text = text.filter(|text| !text.is_empty()).map(|text| text.replace("\r\n", "\n"));
+        if state.from_pc && state.text == text {
             return;
         }
+        // The same text from Android again is put again: the PC's clipboard may have been busy the last time.
         if let Some(text) = &text {
             (self.put)(text);
         }
-        (state.text, state.unsent) = (text, false);
+        (state.text, state.from_pc, state.unsent) = (text, false, false);
     }
 }
 
@@ -223,6 +229,34 @@ mod tests {
         assert_eq!(*put.lock().unwrap(), ["a"; 4]);
         clipboard.copied_on_pc(Some("y".repeat(TEXT_MOST)));
         assert_eq!(said(&mut channel).len(), 4 + TEXT_MOST);
+    }
+
+    #[test]
+    fn what_android_copies_again_is_put_again() {
+        let (clipboard, put) = pc();
+        let mut channel = clipboard.channel();
+        assert!(hear(&mut channel, &message("a")));
+        assert!(hear(&mut channel, &message("a")));
+        assert_eq!(*put.lock().unwrap(), ["a", "a"]);
+    }
+
+    #[test]
+    fn line_ends_alone_make_no_new_text() {
+        let (clipboard, put) = pc();
+        let mut channel = clipboard.channel();
+        assert!(hear(&mut channel, &message("a\r\nb")));
+        clipboard.copied_on_pc(copy("a\nb"));
+        assert!(said(&mut channel).is_empty());
+        assert_eq!(*put.lock().unwrap(), ["a\nb"]);
+    }
+
+    #[test]
+    fn a_new_channel_is_given_the_shared_text() {
+        let (clipboard, _) = pc();
+        let mut first = clipboard.channel();
+        clipboard.copied_on_pc(copy("text"));
+        assert_eq!(said(&mut first), message("text"));
+        assert_eq!(said(&mut clipboard.channel()), message("text"));
     }
 
     #[test]
