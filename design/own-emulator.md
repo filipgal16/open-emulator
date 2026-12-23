@@ -184,7 +184,7 @@ emulator until milestone 8.
   on the development PC, then through our own build.
 - **Done when** Android reaches its home screen, `sys.boot_completed` is 1, the picture matches what
   Android itself captures, `adb install` installs an app, and Android downloads a 1 GB file.
-- **Result:** all of it. The home screen is there after 21 seconds, 47 on the very first start, with OpenGL
+- **Result:** all of it. The home screen is there after 21 seconds, 50 on the very first start, with OpenGL
   ES 3.1 on the PC's own graphics card. Our picture is the one Android takes of itself, to the last bit. Android is
   online: the image joins a Wi-Fi by itself if there is one, so we play the access point. 1 GB came in at
   64 MB/s and undamaged. At rest it all takes a tenth of one processor.
