@@ -2,7 +2,7 @@
 //!
 //! We call the guest: a [`Caller`] joins a network connection on Windows' side to a port in the guest. That
 //! is how adb reaches Android. And the guest calls us: its programs reach our [services](crate::services) on
-//! one port, by name.
+//! one port, by name. A service may also speak unasked; it then rings our bell.
 //!
 //! A connection to Windows has a thread that reads from there and one that writes. The device's own thread
 //! never waits for Windows, so one stuck connection does not hold up the others. What is under way is
@@ -268,7 +268,11 @@ impl Vsock {
         let ports = Ports { ours: packet.to_port, guests: packet.from_port };
         let ours = packet.to == HOST && packet.kind == STREAM;
         if ours && packet.operation == operation::CALL && ports.ours == SERVICES && self.connections.len() < CALLS_MOST {
-            let mut connection = Connection::new(Peer::Service(Reception::new(self.services.clone())));
+            let mut reception = Reception::new(self.services.clone());
+            if let Some(bell) = self.bell.get().cloned() {
+                reception.attach(Arc::new(move || bell.ring()));
+            }
+            let mut connection = Connection::new(Peer::Service(reception));
             (connection.room, connection.used) = (packet.room, packet.used);
             self.connections.insert(ports, connection);
             self.tell(ports, operation::ACCEPT, 0);
@@ -317,9 +321,12 @@ impl Vsock {
                             Peer::Service(service) => {
                                 let mut answer = Vec::new();
                                 let goes_on = service.hear(&data, &mut answer);
+                                // A long message that the service said unasked may be waiting: that is no fault
+                                // of the guest's, so only what it asks for counts.
+                                let unread_fits = answer.is_empty() || connection.rest.len() + answer.len() <= UNREAD_MOST;
                                 connection.rest.extend(answer);
                                 connection.passed_on.fetch_add(size, Ordering::AcqRel);
-                                goes_on && connection.rest.len() <= UNREAD_MOST
+                                goes_on && unread_fits
                             }
                         }
                 }
@@ -368,17 +375,24 @@ impl Vsock {
         let mut closed = None;
         for (ports, connection) in &mut self.connections {
             if connection.rest.is_empty() {
-                let Peer::Windows(Stream { incoming: Some(incoming), .. }) = &connection.peer else { continue };
-                match incoming.try_recv() {
-                    Ok(data) => connection.rest = data.into(),
-                    Err(TryRecvError::Empty) => continue,
-                    Err(TryRecvError::Disconnected) => {
-                        closed = Some(*ports);
-                        break;
+                match &mut connection.peer {
+                    Peer::Service(service) => {
+                        let mut message = Vec::new();
+                        service.say(&mut message);
+                        connection.rest = message.into();
                     }
+                    Peer::Windows(Stream { incoming: Some(incoming), .. }) => match incoming.try_recv() {
+                        Ok(data) => connection.rest = data.into(),
+                        Err(TryRecvError::Empty) => {}
+                        Err(TryRecvError::Disconnected) => {
+                            closed = Some(*ports);
+                            break;
+                        }
+                    },
+                    Peer::Windows(_) => {}
                 }
             }
-            if connection.credit() == 0 {
+            if connection.rest.is_empty() || connection.credit() == 0 {
                 continue;
             }
             let Some(mut chain) = queue.pop() else { return false };
@@ -521,6 +535,7 @@ mod tests {
     use std::net::{Ipv4Addr, TcpListener};
 
     use super::*;
+    use crate::services::clipboard::{Clipboard, TEXT_MOST};
     use crate::virtio::PlainBell;
     use crate::virtio::queue::tests::{Driver, queue};
 
@@ -702,6 +717,38 @@ mod tests {
         guest.send(Head { flags: BOTH_WAYS, ..to_us(9, operation::SHUTDOWN) }, &[]);
         assert_eq!(guest.receive().0.operation, operation::RESET);
         assert!(guest.device.connections.is_empty());
+    }
+
+    #[test]
+    fn a_service_speaks_unasked() {
+        let clipboard = Clipboard::new(|_| {});
+        let theirs = clipboard.clone();
+        let (mut device, _) = Vsock::new(Arc::new(move |_| Some(theirs.channel())));
+        let bell: Arc<dyn Bell> = Arc::new(PlainBell::default());
+        device.attach(bell.clone());
+        let (queues, drivers) = (0..3).map(|_| queue(false)).unzip();
+        let mut guest = Guest { device, queues, drivers, bell };
+        let hello = Head { from: GUEST, to: HOST, from_port: 9, to_port: SERVICES, kind: STREAM, ..Head::default() };
+        let to_us = |operation| Head { operation, ..hello };
+        guest.send(to_us(operation::CALL), &[]);
+        assert_eq!(guest.receive().0.operation, operation::ACCEPT);
+        guest.send(to_us(operation::DATA), b"pipe:clipboard\0");
+
+        // Another thread copies, and the device is woken without the guest doing anything.
+        guest.bell.ring();
+        guest.bell.wait();
+        std::thread::scope(|scope| {
+            scope.spawn(|| clipboard.copied_on_pc(Some("x".repeat(TEXT_MOST))));
+        });
+        guest.bell.wait();
+        // The guest has no room yet. It may still talk, and what waits for it does not count against it.
+        guest.device.work(&mut guest.queues);
+        guest.send(to_us(operation::DATA), b"\x02\0\0\0hi");
+        clipboard.copied_on_pc(Some("later".to_string()));
+        guest.send(Head { room: 8, ..to_us(operation::ROOM) }, &[]);
+        let (packet, data) = guest.receive();
+        assert_eq!((packet.operation, &data[..]), (operation::DATA, &b"\0\0\x10\0xxxx"[..]));
+        assert_eq!(guest.device.connections.values().next().unwrap().rest.len(), TEXT_MOST - 4, "one message");
     }
 
     #[test]

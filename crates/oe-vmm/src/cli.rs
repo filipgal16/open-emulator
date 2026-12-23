@@ -14,6 +14,7 @@ Usage: open-vmm --kernel <file> [options]
   --log <file>         where Android's log goes
   --adb-port <n>       offer Android to every adb on this PC, on this port
   --adb-key <file>     your adb's public key (adbkey.pub), for images that ask who is calling
+  --clipboard          share the clipboard with this PC
   --graphics <folder>  draw, with the graphics library of Google's emulator in this folder
   --screen <w>x<h>     the size of Android's screen (default 1080x1920)
   --density <n>        how many of its points make an inch (default 420)
@@ -39,6 +40,7 @@ pub struct Options {
     pub log: Option<String>,
     pub adb_port: Option<u16>,
     pub adb_key: Option<String>,
+    pub clipboard: bool,
     pub graphics: Option<String>,
     pub screen: (u32, u32),
     pub density: u32,
@@ -68,6 +70,7 @@ impl Options {
                 "--log" => options.log = Some(value()?),
                 "--adb-port" => options.adb_port = Some(number(&option, &value()?)?),
                 "--adb-key" => options.adb_key = Some(value()?),
+                "--clipboard" => options.clipboard = true,
                 "--graphics" => options.graphics = Some(value()?),
                 "--screen" => options.screen = size(&option, &value()?)?,
                 "--density" => options.density = number(&option, &value()?)?,
@@ -130,7 +133,7 @@ pub fn run(arguments: Vec<String>) -> ExitCode {
 #[cfg(windows)]
 fn start(options: &Options) -> Result<(), String> {
     use std::io::{Read, Write};
-    use std::sync::{Arc, Mutex};
+    use std::sync::{Arc, Mutex, OnceLock};
     use std::time::Instant;
 
     use oe_win::pictures::Maker;
@@ -145,7 +148,7 @@ fn start(options: &Options) -> Result<(), String> {
     use crate::machine::{Graphics, Machine, Spec};
     use crate::power::Ending;
     use crate::renderer::Gfxstream;
-    use crate::services;
+    use crate::services::{self, clipboard::Clipboard};
     use crate::virtio::Device;
     use crate::virtio::console::Console;
     use crate::virtio::input;
@@ -188,7 +191,21 @@ fn start(options: &Options) -> Result<(), String> {
             };
             let mut properties = screen.map(|screen| screen.properties()).unwrap_or_default();
             properties.push(("net.wifi_mac_prefix".to_string(), wifi::RADIO.to_string()));
-            let services = services::directory(renderer.clone(), properties, move || {
+            // Without --clipboard nothing ever comes from the PC's side, and what Android copies goes nowhere.
+            let windows = Arc::new(OnceLock::<oe_win::clipboard::Watcher>::new());
+            let put = windows.clone();
+            let clipboard = Clipboard::new(move |text| {
+                if let Some(windows) = put.get() {
+                    windows.put(text);
+                }
+            });
+            if options.clipboard {
+                let theirs = clipboard.clone();
+                let watcher = oe_win::clipboard::watch(move |text| theirs.copied_on_pc(text))
+                    .map_err(|error| format!("cannot share the clipboard: {error}"))?;
+                let _ = windows.set(watcher);
+            }
+            let services = services::directory(renderer.clone(), properties, clipboard, move || {
                 eprintln!("open-vmm: Android has started after {:.1} s", start.elapsed().as_secs_f32());
             });
             graphics = renderer.map(|renderer| Graphics { renderer, services: services.clone() });
@@ -353,6 +370,7 @@ mod tests {
         assert_eq!(parse("--cpus 2").unwrap_err(), "there is no option --cpus");
         assert_eq!(parse("--kernel k --screen 720x1280").unwrap().screen, (720, 1280));
         assert!(parse("--kernel k --sound").unwrap().sound);
+        assert!(!options.clipboard && parse("--kernel k --clipboard").unwrap().clipboard);
         for size in ["720", "0x5", "8193x1", "axb"] {
             assert_eq!(parse(&format!("--screen {size}")).unwrap_err(), format!("--screen needs a size like 1080x1920, not {size:?}"));
         }

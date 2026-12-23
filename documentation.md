@@ -514,6 +514,11 @@ PC's graphics card and hands every finished picture back (`oe-gfxstream`'s `scre
 `--pictures <name>` they go into shared memory of that name, where another program finds the newest one
 (`oe_win::pictures`).
 
+**Clipboard.** With `--clipboard`, a text that is copied on one side can be pasted on the other, up to 1 MB.
+Android's own `system_server` calls us for this (`services::clipboard`), because we start it with
+`ro.boot.qemu`. On Windows' side a hidden window is told of changes (`oe_win::clipboard`). What a password
+manager marks as private stays on the PC. Without the option, the PC's clipboard is neither read nor changed.
+
 **Network.** Android is on a Wi-Fi called `AndroidWifi`. Its radio exists in memory only: Google's images
 have a driver for that, which sends every frame to us (`virtio::wifi`), and we play the access point
 (`net::wifi`). Behind it is a router that is also this PC (10.0.2.2, so Android reaches programs that listen
