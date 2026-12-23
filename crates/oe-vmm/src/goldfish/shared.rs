@@ -23,6 +23,12 @@ pub const AREA_SIZE: u64 = 16 << 30;
 /// How much memory Android's own drawing may take. A buffer for a phone's screen is about 10 MB.
 const MEMORY_MOST: u64 = 2 << 30;
 
+// The guest may not make us keep count of more than this, far more than Android ever asks for.
+const BLOCKS_MOST: usize = 16384;
+const USERS_MOST: usize = 4096;
+/// Each of these has a channel, with memory and a thread of the renderer's.
+const DRAWING_MOST: usize = 1024;
+
 /// Makes memory of this process appear in the guest while it runs, and disappear again.
 pub trait Stage: Send + Sync {
     /// Shows `size` bytes at `host` to the guest, at `address`. False if that cannot be done.
@@ -42,7 +48,8 @@ pub struct Area {
     stage: Arc<dyn Stage>,
     blocks: Mutex<Blocks>,
     /// What the renderer sees when it asks for pixels that are gone: the program that sent them may have
-    /// ended since. Larger than any picture.
+    /// ended since, which is no reason to stop. So it is real memory, more than a screen's picture needs. A
+    /// renderer that runs past its end, or past the end of a block, meets [`Pages`]' empty addresses.
     nothing: Pages,
 }
 
@@ -75,6 +82,9 @@ impl Area {
     fn take(&self, size: u64) -> Option<(u64, u64)> {
         let size = size.checked_next_multiple_of(PAGE).filter(|size| (PAGE..=AREA_SIZE).contains(size))?;
         let mut blocks = lock(&self.blocks);
+        if blocks.taken.len() >= BLOCKS_MOST {
+            return None;
+        }
         let mut offset = 0;
         for (start, block) in &blocks.taken {
             if start - offset >= size {
@@ -281,7 +291,14 @@ impl SharedMemory {
             }
             command::FREE_BLOCK if self.area.free(self.wide(BLOCK_OFFSET)) => 0,
             command::OPEN => {
+                if self.users.len() >= USERS_MOST {
+                    return NO_MEMORY;
+                }
+                // After the largest number they start again, where an old one may still be in use.
                 self.last_handle = self.last_handle.wrapping_add(1);
+                while self.users.contains_key(&self.last_handle) {
+                    self.last_handle = self.last_handle.wrapping_add(1);
+                }
                 self.registers[HANDLE] = self.last_handle;
                 self.users.insert(self.last_handle, User { page: 0, purpose: Purpose::Unknown });
                 0
@@ -311,13 +328,21 @@ impl SharedMemory {
         }
     }
 
+    /// How many programs have a channel for drawing.
+    fn drawing(&self) -> usize {
+        self.users.values().filter(|user| matches!(user.purpose, Purpose::Drawing(Some(_)))).count()
+    }
+
     /// Answers the message that a program has left on its page: an address, a size, and what it wants.
     fn answer(&mut self, handle: u32) {
-        let Some(user) = self.users.get_mut(&handle) else { return };
-        let Ok(message) = self.memory.read_array::<24>(user.page) else { return };
+        let Some(page) = self.users.get(&handle).map(|user| user.page) else { return };
+        let Ok(message) = self.memory.read_array::<24>(page) else { return };
         let number = |at: usize| u64::from_le_bytes(message[at..at + 8].try_into().expect("eight bytes"));
         let (address, size, what) = (number(0), number(8), number(16));
         let block = address.wrapping_sub(self.area.start);
+        // Counted only when asked for, and before one of them is borrowed.
+        let room_to_draw = what == drawing::WHERE_IS_RING && self.drawing() < DRAWING_MOST;
+        let Some(user) = self.users.get_mut(&handle) else { return };
         let (size, answer) = match (&mut user.purpose, what) {
             (new @ Purpose::Unknown, purpose::DRAWING) => {
                 *new = Purpose::Drawing(None);
@@ -328,7 +353,7 @@ impl SharedMemory {
                 (size, DONE)
             }
             (Purpose::Drawing(channel), drawing::WHERE_IS_RING) => {
-                if channel.is_none() {
+                if channel.is_none() && room_to_draw {
                     *channel = self.renderer.open_channel().and_then(|new| {
                         let offset = self.area.show(&*new)?;
                         Some((new, offset))
@@ -352,7 +377,7 @@ impl SharedMemory {
             }
         };
         // The page was there a moment ago.
-        let _ = self.memory.write(user.page + 8, &[size, answer].map(u64::to_le_bytes).concat());
+        let _ = self.memory.write(page + 8, &[size, answer].map(u64::to_le_bytes).concat());
     }
 }
 
@@ -547,5 +572,65 @@ mod tests {
         let unknown = driver.command(command::OPEN);
         assert_eq!(unknown, 0);
         assert_eq!(driver.notes.take(), Vec::<String>::new());
+    }
+
+    #[test]
+    fn a_guest_cannot_take_blocks_without_end() {
+        let mut driver = Driver::new();
+        // All but one, put there directly, because taking them one by one is slow.
+        let taken = (0..BLOCKS_MOST as u64 - 1).map(|n| (n * PAGE, Block { size: PAGE, shown: false, pages: None }));
+        lock(&driver.device.area.blocks).taken.extend(taken);
+        let last = driver.take(PAGE);
+        driver.set(BLOCK_SIZE, PAGE);
+        assert_eq!(driver.command(command::TAKE_BLOCK), u64::from(NO_MEMORY));
+        assert_eq!(driver.free(last), 0);
+        assert_eq!(driver.take(PAGE), last);
+    }
+
+    #[test]
+    fn a_guest_cannot_open_the_device_without_end() {
+        let mut driver = Driver::new();
+        for _ in 0..USERS_MOST {
+            assert_eq!(driver.command(command::OPEN), 0);
+        }
+        assert_eq!(driver.command(command::OPEN), u64::from(NO_MEMORY));
+        assert_eq!(driver.close(7), 0);
+        assert_eq!(driver.command(command::OPEN), 0);
+    }
+
+    #[test]
+    fn a_number_in_use_is_not_given_out_again() {
+        let mut driver = Driver::new();
+        assert_eq!((driver.command(command::OPEN), driver.get(HANDLE)), (0, 1));
+        // As if it had counted all the way round.
+        driver.device.last_handle = u32::MAX;
+        assert_eq!((driver.command(command::OPEN), driver.get(HANDLE)), (0, 0));
+        assert_eq!((driver.command(command::OPEN), driver.get(HANDLE)), (0, 2));
+    }
+
+    /// A channel without memory, to fill the device with.
+    struct Idle;
+
+    impl Channel for Idle {
+        fn memory(&self) -> (*mut u8, u64) {
+            (std::ptr::null_mut(), 0)
+        }
+
+        fn wake(&self) {}
+    }
+
+    #[test]
+    fn only_so_many_programs_draw_at_once() {
+        let mut driver = Driver::new();
+        for handle in 1000..999 + DRAWING_MOST as u32 {
+            let purpose = Purpose::Drawing(Some((Box::new(Idle), u64::MAX)));
+            driver.device.users.insert(handle, User { page: 0, purpose });
+        }
+        let (last, one_more) = (driver.open(purpose::DRAWING), driver.open(purpose::DRAWING));
+        assert_eq!(driver.ask(last, 0, 0, drawing::WHERE_IS_RING), (RINGS_SIZE, 0));
+        assert_eq!(driver.ask(one_more, 0, 0, drawing::WHERE_IS_RING), (0, REFUSED));
+        assert_eq!(driver.ask(last, 0, 0, drawing::WHERE_IS_RING), (RINGS_SIZE, 0), "it has its channel");
+        assert_eq!(driver.close(last), 0);
+        assert_eq!(driver.ask(one_more, 0, 0, drawing::WHERE_IS_RING), (RINGS_SIZE, 0));
     }
 }

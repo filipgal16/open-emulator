@@ -13,7 +13,8 @@ use crate::api::Api;
 /// The guest's side.
 pub struct Guest {
     /// Finds pixels in the guest's memory by their address there. They have to stay until they are given
-    /// back, and there must always be some: the library does not check.
+    /// back, and there must always be some: the library does not check. It does not say how large the picture
+    /// is either, so whatever it could reach by running past them must be no other memory of this program's.
     pub borrow: Box<dyn Fn(u64) -> *mut u8 + Send + Sync>,
     pub give_back: Box<dyn Fn(u64) + Send + Sync>,
     /// Moves a timeline on by a number of steps.

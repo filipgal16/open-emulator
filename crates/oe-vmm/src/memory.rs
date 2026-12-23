@@ -3,6 +3,7 @@
 //! The guest's processors change it while we read it. So no Rust reference ever points into it: data is
 //! copied in and out, and the words that both sides use to signal each other are atomic.
 
+#[cfg(not(windows))]
 use std::alloc::{Layout, alloc_zeroed, dealloc};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU16, Ordering};
@@ -35,16 +36,21 @@ pub struct Region {
     offset: u64,
 }
 
+/// On Windows, how many addresses with nothing behind them follow all [`Pages`]. The graphics library gets
+/// pointers into pages, and reads or writes a whole picture there without knowing where they end. The largest
+/// picture it can make is 16384 x 16384 points of 8 bytes, which is 2 GB. So with 4 GB behind them, running
+/// past the end ends the program before it gets to any other memory of ours.
+#[cfg(windows)]
+const BEYOND: usize = 4 << 30;
+
 /// Whole pages of this process that a guest may see and change. They start as zeros.
 pub struct Pages {
-    start: *mut u8,
-    layout: Layout,
+    #[cfg(windows)]
+    memory: oe_win::memory::Fenced,
+    #[cfg(not(windows))]
+    memory: Plain,
+    size: u64,
 }
-
-// SAFETY: nobody gets a reference into the pages, only the address of the first.
-unsafe impl Send for Pages {}
-// SAFETY: as above.
-unsafe impl Sync for Pages {}
 
 impl Pages {
     /// None if this PC does not have that much to give.
@@ -53,22 +59,54 @@ impl Pages {
     /// If `size` is zero or not a number of whole pages.
     pub fn new(size: u64) -> Option<Self> {
         assert!(size != 0 && size.is_multiple_of(PAGE), "memory for a guest comes in whole pages");
-        let layout = Layout::from_size_align(usize::try_from(size).ok()?, PAGE as usize).ok()?;
-        // SAFETY: the size is not zero. Windows and Linux hand out pages only when they are touched.
+        let bytes = usize::try_from(size).ok()?;
+        // Windows and Linux hand out memory only when it is touched.
+        #[cfg(windows)]
+        let memory = oe_win::memory::Fenced::new(bytes, BEYOND)?;
+        #[cfg(not(windows))]
+        let memory = Plain::new(bytes)?;
+        Some(Self { memory, size })
+    }
+
+    pub fn start(&self) -> *mut u8 {
+        self.memory.start()
+    }
+
+    pub fn size(&self) -> u64 {
+        self.size
+    }
+}
+
+/// Memory as Rust hands it out, with nothing special behind it: there is no graphics library to run past it.
+#[cfg(not(windows))]
+struct Plain {
+    start: *mut u8,
+    layout: Layout,
+}
+
+// SAFETY: nobody gets a reference into the memory, only the address of its first byte.
+#[cfg(not(windows))]
+unsafe impl Send for Plain {}
+// SAFETY: as above.
+#[cfg(not(windows))]
+unsafe impl Sync for Plain {}
+
+#[cfg(not(windows))]
+impl Plain {
+    fn new(size: usize) -> Option<Self> {
+        let layout = Layout::from_size_align(size, PAGE as usize).ok()?;
+        // SAFETY: the size is not zero.
         let start = unsafe { alloc_zeroed(layout) };
         (!start.is_null()).then_some(Self { start, layout })
     }
 
-    pub fn start(&self) -> *mut u8 {
+    fn start(&self) -> *mut u8 {
         self.start
-    }
-
-    pub fn size(&self) -> u64 {
-        self.layout.size() as u64
     }
 }
 
-impl Drop for Pages {
+#[cfg(not(windows))]
+impl Drop for Plain {
     fn drop(&mut self) {
         // SAFETY: allocated with this layout, and nobody has it any more.
         unsafe { dealloc(self.start, self.layout) };
@@ -109,7 +147,7 @@ impl GuestMemory {
     /// Where a region lies in this process, for the hypervisor.
     pub fn host(&self, region: &Region) -> *mut u8 {
         // SAFETY: regions lie within the pages.
-        unsafe { self.pages.start.add(region.offset as usize) }
+        unsafe { self.pages.start().add(region.offset as usize) }
     }
 
     /// Where `size` bytes at a guest address lie in this process.

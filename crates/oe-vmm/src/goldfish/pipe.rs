@@ -64,7 +64,11 @@ const BECAUSE_WRITE: u32 = 4;
 /// How much is moved with one command. The guest sends the rest with the next.
 const PIECE: usize = 1 << 16;
 /// How much a service may have said that the guest has not read. Past this, nobody is reading.
-const UNREAD_MOST: usize = 1 << 20;
+const UNREAD_MOST: usize = 1 << 18;
+/// The most buffers the guest's driver puts into one command.
+const BUFFERS_MOST: u32 = 336;
+/// How many channels there can be, far more than Android opens.
+const CHANNELS_MOST: usize = 4096;
 
 struct Channel {
     page: u64,
@@ -107,7 +111,12 @@ impl Channel {
         let mut answer = Vec::new();
         let goes_on = service.hear(&data, &mut answer);
         self.unread.extend(answer);
-        if !goes_on || self.unread.len() > UNREAD_MOST {
+        if self.unread.len() > UNREAD_MOST {
+            // Thrown away, not just emptied, so that the room it took is free again.
+            self.unread = VecDeque::new();
+            self.service = None;
+        }
+        if !goes_on {
             self.service = None;
         }
         Ok(data.len() as i32)
@@ -203,6 +212,10 @@ impl Pipe {
     fn open(&mut self, id: u32) -> Result<(), OutOfRange> {
         let (page, buffers) = (self.memory.read_u64(self.opening)?, self.memory.read_u32(self.opening + 8)?);
         if self.memory.read_u32(page)? == command::OPEN {
+            // The number of buffers says where their sizes lie on the page, so it cannot be cut down.
+            if buffers > BUFFERS_MOST || self.channels.len() >= CHANNELS_MOST {
+                return self.memory.write(page + RESULT, &INVALID.to_le_bytes());
+            }
             let service = Some(Reception::new(self.services.clone()));
             let channel = Channel { page, buffers, service, unread: VecDeque::new(), reader_waits: false };
             self.channels.insert(id, channel);
@@ -297,7 +310,7 @@ mod tests {
     const LIST: u64 = 0x8000;
     const OPENING: u64 = 0x9000;
     const DATA: u64 = 0x1_0000;
-    const MOST: u32 = 336;
+    const MOST: u32 = BUFFERS_MOST;
 
     /// The device as the guest's driver uses it.
     struct Driver {
@@ -402,6 +415,28 @@ mod tests {
     }
 
     #[test]
+    fn a_guest_cannot_open_channels_without_end_or_ask_for_more_buffers() {
+        let mut driver = Driver::new();
+        driver.memory.write(OPENING, &PAGE.to_le_bytes()).unwrap();
+        driver.memory.write(OPENING + 8, &(BUFFERS_MOST + 1).to_le_bytes()).unwrap();
+        driver.memory.write(PAGE, &[command::OPEN, 0, 0].map(u32::to_le_bytes).concat()).unwrap();
+        driver.device.write(COMMAND, &0u32.to_le_bytes());
+        assert_eq!(driver.memory.read_u32(PAGE + RESULT).unwrap() as i32, INVALID);
+        assert!(driver.device.channels.is_empty());
+
+        // All of them on the same page, which only we would notice.
+        driver.memory.write(OPENING + 8, &BUFFERS_MOST.to_le_bytes()).unwrap();
+        for id in 0..CHANNELS_MOST as u32 {
+            driver.device.write(COMMAND, &id.to_le_bytes());
+            driver.memory.write(PAGE, &command::OPEN.to_le_bytes()).unwrap();
+        }
+        assert_eq!(driver.device.channels.len(), CHANNELS_MOST);
+        driver.device.write(COMMAND, &(CHANNELS_MOST as u32).to_le_bytes());
+        assert_eq!(driver.memory.read_u32(PAGE + RESULT).unwrap() as i32, INVALID);
+        assert_eq!(driver.device.channels.len(), CHANNELS_MOST);
+    }
+
+    #[test]
     fn a_guest_that_talks_nonsense() {
         let mut driver = Driver::new();
         assert_eq!((driver.open(0), driver.open(1)), (0, 0));
@@ -423,6 +458,7 @@ mod tests {
             driver.command(1, command::WRITE);
         }
         assert_eq!(driver.command(1, command::WRITE), FAILED);
+        assert_eq!(driver.device.channels[&1].unread.capacity(), 0, "what it did not read is gone");
         // The page of a new channel lies nowhere.
         driver.memory.write(OPENING, &u64::MAX.to_le_bytes()).unwrap();
         driver.device.write(COMMAND, &7u32.to_le_bytes());
