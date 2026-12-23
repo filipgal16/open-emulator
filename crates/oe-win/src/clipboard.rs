@@ -52,15 +52,16 @@ impl Watcher {
 }
 
 /// Starts to watch. `copied` hears what is on the clipboard now, and then after every change by another
-/// program: the text, or `None` if there is none that may be passed on.
-pub fn watch(copied: impl Fn(Option<String>) + Send + 'static) -> Result<Watcher> {
+/// program: the text, or `None` if there is none that may be passed on. A text of more than `most` bytes, counted
+/// with Android's line ends, may be given as `None`: so a huge one is never copied.
+pub fn watch(most: usize, copied: impl Fn(Option<String>) + Send + 'static) -> Result<Watcher> {
     let next = Next::default();
     let theirs = next.clone();
     let (ready, started) = channel();
     std::thread::Builder::new().name("clipboard".to_string()).spawn(move || match window() {
         Ok(window) => {
             let _ = ready.send(Ok(Hwnd(window as isize)));
-            serve(window, &theirs, copied);
+            serve(window, &theirs, most, copied);
         }
         Err(error) => {
             let _ = ready.send(Err(error));
@@ -85,20 +86,22 @@ fn window() -> Result<HWND> {
     Ok(window)
 }
 
-fn serve(window: HWND, next: &Next, copied: impl Fn(Option<String>)) {
-    copied(read(window));
+fn serve(window: HWND, next: &Next, most: usize, copied: impl Fn(Option<String>)) {
+    copied(read(window, most));
     let mut message = MSG::default();
     // SAFETY: the message is ours to be filled in.
     while unsafe { GetMessageW(&mut message, std::ptr::null_mut(), 0, 0) } > 0 {
         match message.message {
             PUT => {
-                if let Some(text) = next.lock().unwrap_or_else(PoisonError::into_inner).take() {
+                // On its own line, so that the lock is free while we write, which can take long.
+                let text = next.lock().unwrap_or_else(PoisonError::into_inner).take();
+                if let Some(text) = text {
                     write(window, &text);
                 }
             }
             // What we put there ourselves is no news.
             // SAFETY: asking is always allowed.
-            WM_CLIPBOARDUPDATE if unsafe { GetClipboardOwner() } != window => copied(read(window)),
+            WM_CLIPBOARDUPDATE if unsafe { GetClipboardOwner() } != window => copied(read(window, most)),
             _ => {}
         }
     }
@@ -166,7 +169,7 @@ fn private() -> bool {
     has(history) && content(format(history), allowed) != Some(true)
 }
 
-fn read(window: HWND) -> Option<String> {
+fn read(window: HWND, most: usize) -> Option<String> {
     let _open = Open::new(window)?;
     if private() {
         return None;
@@ -174,9 +177,17 @@ fn read(window: HWND) -> Option<String> {
     content(TEXT, |start, size| {
         // SAFETY: the memory is `size` bytes, and memory from `GlobalAlloc` is aligned for any number.
         let units = unsafe { std::slice::from_raw_parts(start.cast::<u16>(), size / 2) };
-        let end = units.iter().position(|unit| *unit == 0).unwrap_or(units.len());
-        unix(&String::from_utf16_lossy(&units[..end]))
-    })
+        text_of(units, most)
+    })?
+}
+
+/// The text up to the zero that ends it, unless it is sure to be longer than `most` bytes.
+fn text_of(units: &[u16], most: usize) -> Option<String> {
+    // Every unit becomes a byte or more, and Android's line ends can at most halve their number.
+    let longest = most.saturating_mul(2);
+    let units = &units[..units.len().min(longest.saturating_add(1))];
+    let end = units.iter().position(|unit| *unit == 0).unwrap_or(units.len());
+    (end <= longest).then(|| unix(&String::from_utf16_lossy(&units[..end])))
 }
 
 fn write(window: HWND, text: &str) {
@@ -221,17 +232,24 @@ mod tests {
         assert_eq!(unix("ä\r\n\r\nb\nc 🎉"), "ä\n\nb\nc 🎉");
     }
 
+    #[test]
+    fn a_huge_text_is_not_read() {
+        assert_eq!(text_of(&[13, 10, 13, 10, 0, 7], 2).as_deref(), Some("\n\n"));
+        assert_eq!(text_of(&[97; 4], 2).as_deref(), Some("aaaa"));
+        assert_eq!(text_of(&[97; 5], 2), None);
+    }
+
     /// Changes the clipboard of whoever runs it, so it only runs when asked for. It puts the old text back.
     #[test]
     #[ignore = "uses the real clipboard"]
     fn the_real_clipboard() {
         let (sender, heard) = channel();
-        let watcher = watch(move |text| sender.send(text).unwrap()).unwrap();
+        let watcher = watch(100, move |text| sender.send(text).unwrap()).unwrap();
         let next = || heard.recv_timeout(Duration::from_secs(5)).expect("to hear of the clipboard");
         let before = next();
 
         // Another watcher plays the other program.
-        let other = watch(|_| {}).unwrap();
+        let other = watch(100, |_| {}).unwrap();
         other.put("Grüße 🎉\nzwei");
         assert_eq!(next().as_deref(), Some("Grüße 🎉\nzwei"));
         // Its own texts are no news to it.

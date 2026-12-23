@@ -148,7 +148,7 @@ fn start(options: &Options) -> Result<(), String> {
     use crate::machine::{Graphics, Machine, Spec};
     use crate::power::Ending;
     use crate::renderer::Gfxstream;
-    use crate::services::{self, clipboard::Clipboard};
+    use crate::services::{self, clipboard::Clipboard, clipboard::TEXT_MOST};
     use crate::virtio::Device;
     use crate::virtio::console::Console;
     use crate::virtio::input;
@@ -201,7 +201,7 @@ fn start(options: &Options) -> Result<(), String> {
             });
             if options.clipboard {
                 let theirs = clipboard.clone();
-                let watcher = oe_win::clipboard::watch(move |text| theirs.copied_on_pc(text))
+                let watcher = oe_win::clipboard::watch(TEXT_MOST, move |text| theirs.copied_on_pc(text))
                     .map_err(|error| format!("cannot share the clipboard: {error}"))?;
                 let _ = windows.set(watcher);
             }
