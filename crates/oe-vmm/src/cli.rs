@@ -81,6 +81,7 @@ impl Options {
             (None, None) => Err("either --kernel or --android is needed".to_string()),
             (Some(_), Some(_)) => Err("--android brings its own kernel".to_string()),
             (Some(_), None) if options.data.is_none() => Err("--android needs --data".to_string()),
+            _ if options.pictures.is_some() && options.graphics.is_none() => Err("--pictures needs --graphics".to_string()),
             _ => Ok(options),
         }
     }
@@ -241,6 +242,7 @@ mod tests {
         assert_eq!((options.append.as_str(), options.ramdisk), ("quiet", None));
         assert_eq!(parse("--memory 512").unwrap_err(), "either --kernel or --android is needed");
         assert_eq!(parse("--android image").unwrap_err(), "--android needs --data");
+        assert_eq!(parse("--android image --data d --pictures p").unwrap_err(), "--pictures needs --graphics");
         assert_eq!(parse("--android image --kernel k").unwrap_err(), "--android brings its own kernel");
         assert_eq!(parse("--kernel").unwrap_err(), "--kernel needs a value");
         assert_eq!(parse("--kernel k --memory lots").unwrap_err(), "--memory needs a number, not \"lots\"");
