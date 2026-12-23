@@ -7,6 +7,11 @@ pub const IP: usize = 20;
 pub const TCP: usize = 20;
 pub const UDP: usize = 8;
 
+/// The longest IPv4 packet that goes over the radio, and how much of a longer one each of its pieces takes. The
+/// standard counts where a piece belongs in units of 8 bytes.
+pub const MTU: usize = 1500;
+pub const FRAGMENT: usize = (MTU - IP) / 8 * 8;
+
 pub const IS_IP: u16 = 0x0800;
 pub const IS_ARP: u16 = 0x0806;
 
@@ -219,6 +224,27 @@ pub fn cut(heads: &[u8], data: [&[u8]; 2], most: usize, mut each: impl FnMut(&[u
     }
 }
 
+/// Splits an IPv4 packet that is longer than [`MTU`] into pieces, as a router does. The guest puts together what
+/// has the same `identification`, so every packet needs another. `each` gets the heads and the data of every
+/// piece.
+pub fn fragment(packet: &[u8], identification: u16, mut each: impl FnMut(&[u8], [&[u8]; 2])) {
+    const INSIDE: usize = ETHERNET + IP;
+    const MORE_PIECES: u16 = 0x2000;
+    let mut heads = packet[..INSIDE].to_vec();
+    let pieces = packet[INSIDE..].chunks(FRAGMENT);
+    let count = pieces.len();
+    for (index, piece) in pieces.enumerate() {
+        let place = (index * FRAGMENT / 8) as u16 | if index + 1 < count { MORE_PIECES } else { 0 };
+        heads[ETHERNET + 2..][..2].copy_from_slice(&((IP + piece.len()) as u16).to_be_bytes());
+        heads[ETHERNET + 4..][..2].copy_from_slice(&identification.to_be_bytes());
+        heads[ETHERNET + 6..][..2].copy_from_slice(&place.to_be_bytes());
+        heads[ETHERNET + 10..][..2].fill(0);
+        let check = checksum(&heads[ETHERNET..]);
+        heads[ETHERNET + 10..][..2].copy_from_slice(&check.to_be_bytes());
+        each(&heads, [piece, &[]]);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -272,6 +298,32 @@ mod tests {
             assert_eq!(pieces([first, second], 4), expected);
         }
         assert_eq!(pieces([b"", b""], 4), [(u32::MAX - 1, last, vec![])]);
+    }
+
+    #[test]
+    fn a_long_packet_is_split_and_can_be_put_together_again() {
+        let (from, to) = (Ipv4Addr::new(10, 0, 2, 2), Ipv4Addr::new(10, 0, 2, 15));
+        let content: Vec<u8> = (0..65515u32).map(|at| (at % 251) as u8).collect();
+        for size in [1481, 2960, 65515] {
+            let packet = [heads([1; 6], [2; 6], from, to, UDP_PROTOCOL, size), content[..size].to_vec()].concat();
+            let (mut together, mut more, mut count) = (Vec::new(), true, 0);
+            fragment(&packet, 77, |heads, data| {
+                let ip = &heads[ETHERNET..];
+                assert!(more, "nothing comes after the last piece");
+                assert_eq!(checksum(ip), 0);
+                assert_eq!(usize::from(number16(ip, 2)), IP + data[0].len());
+                assert!(IP + data[0].len() <= MTU);
+                assert_eq!((number16(ip, 4), ip[9], address(ip, 12), address(ip, 16)), (77, UDP_PROTOCOL, from, to));
+                let place = number16(ip, 6);
+                assert_eq!(usize::from(place & 0x1FFF) * 8, together.len());
+                assert_eq!(place & 0x4000, 0, "it may be split");
+                more = place & 0x2000 != 0;
+                together.extend_from_slice(data[0]);
+                count += 1;
+            });
+            assert!(!more);
+            assert_eq!((count, &together[..]), (size.div_ceil(FRAGMENT), &content[..size]));
+        }
     }
 
     #[test]

@@ -35,13 +35,16 @@ pub const ROUTER_MAC: Mac = [0x52, 0x55, 10, 0, 2, 2];
 /// How long a UDP port of the guest's stays open without traffic, and how many there may be.
 const UDP_PATIENCE: Duration = Duration::from_secs(120);
 const UDP_MOST: usize = 512;
+/// How many TCP connections the guest may have open. Android has a few hundred at its busiest.
+const TCP_MOST: usize = 1024;
 /// Answers that wait for room in the guest. More are thrown away, as a router does.
 const ANSWERS_MOST: usize = 1024;
 
 /// How the packets reach the guest.
 pub trait Card {
     /// Sends a packet: its heads, and its data in two pieces. `cut` is the size of the pieces that the
-    /// guest's own network stack would have made of a large TCP segment. Says no when there is no room.
+    /// guest's own network stack would have made of a large TCP segment. Only a TCP segment has data, every
+    /// other packet is whole in `heads`. Says no when there is no room.
     fn send(&mut self, heads: &[u8], data: [&[u8]; 2], cut: Option<u16>) -> bool;
 }
 
@@ -62,8 +65,28 @@ struct Outside {
     /// Windows has said something about it. Before that, only this tells whether it is connected: Windows
     /// already knows an address for the other side.
     has_news: bool,
-    /// What Windows is to tell about.
-    interest: Interest,
+    /// What Windows is to tell about. Nothing if the connection is not watched at all.
+    interest: Option<Interest>,
+    /// The connection is in the router's list `busy`.
+    queued: bool,
+}
+
+impl Outside {
+    /// Has Windows tell about `wanted` from now on.
+    fn watch(&mut self, registry: &Registry, token: Token, wanted: Option<Interest>) {
+        if self.interest == wanted {
+            return;
+        }
+        let done = match (self.interest, wanted) {
+            // mio knows no empty interest, so a connection with nothing to wait for is taken out.
+            (_, None) => registry.deregister(&mut self.stream),
+            (None, Some(wanted)) => registry.register(&mut self.stream, token, wanted),
+            (Some(_), Some(wanted)) => registry.reregister(&mut self.stream, token, wanted),
+        };
+        if done.is_ok() {
+            self.interest = wanted;
+        }
+    }
 }
 
 impl Read for Outside {
@@ -166,6 +189,13 @@ pub type NameServer = Box<dyn FnMut() -> Option<Ipv4Addr> + Send>;
 
 /// How long an answer to that holds. A laptop moves from one network to another.
 const NAMES_PATIENCE: Duration = Duration::from_secs(10);
+
+/// Puts a connection in line for work, unless it is there already.
+fn line_up(busy: &mut VecDeque<Way>, way: Way, stream: &mut Outside) {
+    if !std::mem::replace(&mut stream.queued, true) {
+        busy.push_back(way);
+    }
+}
 
 /// The router of the guest's network.
 pub struct Router {
@@ -318,7 +348,7 @@ impl Router {
         }
         if let Some((token, connection)) = self.connections.get_mut(&way) {
             if connection.receive(&segment, now) {
-                self.busy.push_back(way);
+                line_up(&mut self.busy, way, &mut connection.stream);
             } else {
                 let token = *token;
                 self.forget(way, token);
@@ -326,13 +356,14 @@ impl Router {
             return;
         }
         if is_first
+            && self.connections.len() < TCP_MOST
             && let Some(real) = self.real(ip.to, now)
-            && let Ok((token, stream)) = self.connect(SocketAddr::from((real, segment.to)))
+            && let Ok((token, mut stream)) = self.connect(SocketAddr::from((real, segment.to)))
         {
+            line_up(&mut self.busy, way, &mut stream);
             // Numbers that others cannot guess matter on a real network. This one is in memory.
             self.connections.insert(way, (token, Connection::new(stream, &segment, 1)));
             self.ways.insert(token, way);
-            self.busy.push_back(way);
         } else if segment.flags & packet::RST == 0 {
             // Nobody there.
             let count = segment.data.len() as u32 + u32::from(segment.flags & (packet::SYN | packet::FIN) != 0);
@@ -355,17 +386,22 @@ impl Router {
 
     fn connect(&mut self, to: SocketAddr) -> Result<(Token, Outside)> {
         let mut stream = TcpStream::connect(to)?;
-        let (token, interest) = (self.token(), Interest::READABLE | Interest::WRITABLE);
+        // All there is to wait for until it is connected.
+        let (token, interest) = (self.token(), Interest::WRITABLE);
         self.watcher.registry.register(&mut stream, token, interest)?;
         // The guest decides what goes into one packet.
         let _ = stream.set_nodelay(true);
-        Ok((token, Outside { stream, has_news: false, interest }))
+        Ok((token, Outside { stream, has_news: false, interest: Some(interest), queued: false }))
     }
 
     fn forget(&mut self, way: Way, token: Token) {
         self.ways.remove(&token);
         if let Some((_, mut connection)) = self.connections.remove(&way) {
-            let _ = self.watcher.registry.deregister(&mut connection.stream.stream);
+            connection.stream.watch(&self.watcher.registry, token, None);
+            // Another connection may go the same way, and it starts out of line.
+            if connection.stream.queued {
+                self.busy.retain(|other| *other != way);
+            }
         }
     }
 
@@ -471,17 +507,17 @@ impl Router {
         let news = std::mem::take(&mut *lock(&self.watcher.shared.ready));
         for token in news {
             if let Some(way) = self.ways.get(&token) {
-                self.busy.push_back(*way);
                 if let Some((_, connection)) = self.connections.get_mut(way) {
                     connection.stream.has_news = true;
+                    line_up(&mut self.busy, *way, &mut connection.stream);
                 }
             } else if let Some(port) = self.udp_ports.get(&token) {
                 self.unread.push(*port);
             }
         }
-        for (way, (_, connection)) in &self.connections {
+        for (way, (_, connection)) in &mut self.connections {
             if connection.again_at().is_some_and(|at| at <= now) {
-                self.busy.push_back(*way);
+                line_up(&mut self.busy, *way, &mut connection.stream);
             }
         }
 
@@ -505,22 +541,21 @@ impl Router {
         while room && let Some(way) = self.busy.pop_front() {
             let Some((token, connection)) = self.connections.get_mut(&way) else { continue };
             let token = *token;
+            connection.stream.queued = false;
             let cut = connection.largest();
             let mut link = ToCard { card, guest_mac: self.guest_mac, from: *way.1.ip(), cut, room: true };
             let next = connection.work(&mut link, &mut self.buffer, now);
             room = link.room;
-            // Whoever asks for room to write hears of it after every look for something to read. There always is
-            // some on a quiet connection, so this would never end.
+            // Only what we would act on. mio on Windows reports all of a socket's interests again after every
+            // read or write that found nothing to do, so news that we leave lying would come back for ever.
+            let read = connection.wants_to_read().then_some(Interest::READABLE);
             let write = connection.wants_to_write().then_some(Interest::WRITABLE);
-            let interest = write.map_or(Interest::READABLE, |write| write | Interest::READABLE);
-            let outside = &mut connection.stream;
-            if outside.interest != interest && self.watcher.registry.reregister(&mut outside.stream, token, interest).is_ok() {
-                outside.interest = interest;
-            }
+            let wanted = read.into_iter().chain(write).reduce(|both, one| both | one);
+            connection.stream.watch(&self.watcher.registry, token, wanted);
             match next {
-                // Behind the others, so that all have their turn. Once is enough.
-                Next::Again if !self.busy.contains(&way) => self.busy.push_back(way),
-                Next::Again | Next::Keep => {}
+                // Behind the others, so that all have their turn.
+                Next::Again => line_up(&mut self.busy, way, &mut connection.stream),
+                Next::Keep => {}
                 Next::Forget => self.forget(way, token),
             }
         }
@@ -700,19 +735,33 @@ mod tests {
         }
     }
 
+    /// A bell that counts its rings, and where waiting does not depend on them.
+    #[derive(Default)]
+    struct Count(std::sync::atomic::AtomicU32);
+
+    impl Bell for Count {
+        fn ring(&self) {
+            self.0.fetch_add(1, Ordering::Relaxed);
+        }
+
+        fn wait(&self) {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    /// Lets the router work for a while, in which the bell has to stay all but silent.
+    fn rest(router: &mut Router, bell: &Count) {
+        let before = bell.0.load(Ordering::Relaxed);
+        for _ in 0..100 {
+            bell.wait();
+            router.work(&mut Guest::default(), Instant::now());
+        }
+        let rings = bell.0.load(Ordering::Relaxed) - before;
+        assert!(rings < 10, "it rang {rings} times");
+    }
+
     #[test]
     fn a_connection_where_nothing_happens_is_quiet() {
-        #[derive(Default)]
-        struct Count(std::sync::atomic::AtomicU32);
-        impl Bell for Count {
-            fn ring(&self) {
-                self.0.fetch_add(1, Ordering::Relaxed);
-            }
-
-            fn wait(&self) {
-                std::thread::sleep(Duration::from_millis(1));
-            }
-        }
         let server = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
         let port = server.local_addr().unwrap().port();
         let bell = Arc::new(Count::default());
@@ -724,15 +773,6 @@ mod tests {
             router.work(&mut Guest::default(), Instant::now());
         };
         let waits = |router: &Router| router.connections.values().any(|(_, connection)| connection.wants_to_write());
-        let rest = |router: &mut Router| {
-            let before = bell.0.load(Ordering::Relaxed);
-            for _ in 0..100 {
-                bell.wait();
-                router.work(&mut Guest::default(), Instant::now());
-            }
-            let rings = bell.0.load(Ordering::Relaxed) - before;
-            assert!(rings < 10, "it rang {rings} times");
-        };
 
         send(&mut router, 10, SYN, b"");
         let (mut stream, _) = server.accept().unwrap();
@@ -741,7 +781,7 @@ mod tests {
             router.work(&mut Guest::default(), Instant::now());
         }
         send(&mut router, 11, ACK, b"");
-        rest(&mut router);
+        rest(&mut router, &bell);
 
         // The other side does not read, until Windows takes no more.
         let mut sent = 0;
@@ -749,15 +789,110 @@ mod tests {
             send(&mut router, 11 + sent as u32, ACK, &[7; 50_000]);
             sent += 50_000;
         }
-        rest(&mut router);
+        rest(&mut router, &bell);
         let reader = std::thread::spawn(move || stream.read_exact(&mut vec![0; sent]).map(|()| stream));
         while !reader.is_finished() {
             bell.wait();
             router.work(&mut Guest::default(), Instant::now());
         }
         assert!(!waits(&router));
-        rest(&mut router);
+        rest(&mut router, &bell);
         drop(reader.join().unwrap().unwrap());
+    }
+
+    #[test]
+    fn a_connection_stalled_both_ways_is_quiet_and_goes_on() {
+        const DOWN: usize = 4 << 20;
+        let server = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let port = server.local_addr().unwrap().port();
+        let bell = Arc::new(Count::default());
+        let mut router = Router::new(MAC, Box::new(|| None), bell.clone(), None).unwrap();
+        // The guest's segments, and what it got from the other side in the right order.
+        let (mut up, mut down) = (11u32, Vec::new());
+        let send = |router: &mut Router, sequence: u32, acknowledged: u32, flags: u8, data: &[u8]| {
+            let segment = Segment { from: 5000, to: port, window: 0xFFFF, sequence, acknowledged, flags, data, ..Segment::default() };
+            let heads = packet::heads(ROUTER_MAC, MAC, GUEST, ROUTER, packet::TCP_PROTOCOL, segment.head().len() + data.len());
+            router.receive(&[heads, segment.head(), data.to_vec()].concat(), Instant::now());
+        };
+        let fill = |router: &mut Router| {
+            router.connections.values().map(|(_, connection)| (connection.wants_to_read(), connection.wants_to_write())).next()
+        };
+
+        send(&mut router, 10, 0, SYN, b"");
+        let (mut stream, _) = server.accept().unwrap();
+        let mut writer = stream.try_clone().unwrap();
+        let writer = std::thread::spawn(move || writer.write_all(&vec![3; DOWN]));
+        while fill(&mut router) != Some((true, false)) {
+            router.work(&mut Guest::default(), Instant::now());
+            bell.wait();
+        }
+        // The guest confirms nothing, and the other side reads nothing.
+        send(&mut router, up, 2, ACK, b"");
+        while fill(&mut router) != Some((false, true)) {
+            if fill(&mut router).is_some_and(|(_, write)| !write) {
+                send(&mut router, up, 2, ACK, &[7; 50_000]);
+                up += 50_000;
+            }
+            router.work(&mut Guest::default(), Instant::now());
+            bell.wait();
+        }
+        rest(&mut router, &bell);
+
+        let count = up as usize - 11;
+        let reader = std::thread::spawn(move || stream.read_exact(&mut vec![0; count]).map(|()| stream));
+        while down.len() < DOWN || !reader.is_finished() {
+            let mut guest = Guest::default();
+            router.work(&mut guest, Instant::now());
+            for packet in guest.0 {
+                let segment = Segment::parse(&packet[packet::ETHERNET + packet::IP..]).unwrap();
+                if segment.sequence == 2 + down.len() as u32 {
+                    down.extend_from_slice(segment.data);
+                }
+            }
+            send(&mut router, up, 2 + down.len() as u32, ACK, b"");
+            bell.wait();
+        }
+        assert!(down.iter().all(|byte| *byte == 3));
+        writer.join().unwrap().unwrap();
+        rest(&mut router, &bell);
+        drop(reader.join().unwrap().unwrap());
+    }
+
+    /// A segment of the guest's to a port of this PC, from its port `from`.
+    fn to_this_pc(from: u16, to: u16, flags: u8) -> Vec<u8> {
+        let head = Segment { from, to, flags, window: 1000, ..Segment::default() }.head();
+        [packet::heads(ROUTER_MAC, MAC, GUEST, ROUTER, packet::TCP_PROTOCOL, head.len()), head].concat()
+    }
+
+    #[test]
+    fn a_connection_stands_in_line_once() {
+        let server = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let port = server.local_addr().unwrap().port();
+        let mut test = Test::new(None);
+        for _ in 0..3 {
+            for flags in [SYN, ACK, ACK, ACK] {
+                test.router.receive(&to_this_pc(5000, port, flags), Instant::now());
+                assert_eq!(test.router.busy.len(), 1, "{flags}");
+            }
+            // It goes, and with it its place in line.
+            test.router.receive(&to_this_pc(5000, port, packet::RST), Instant::now());
+            assert_eq!(test.router.busy.len(), 0);
+        }
+    }
+
+    #[test]
+    fn there_is_a_limit_to_the_connections() {
+        let server = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let port = server.local_addr().unwrap().port();
+        let mut test = Test::new(None);
+        for from in 0..TCP_MOST as u16 {
+            test.router.receive(&to_this_pc(1000 + from, port, SYN), Instant::now());
+        }
+        assert_eq!((test.router.connections.len(), test.router.answers.len()), (TCP_MOST, 0));
+        test.router.receive(&to_this_pc(999, port, SYN), Instant::now());
+        assert_eq!(test.router.connections.len(), TCP_MOST);
+        let refusal = Segment::parse(&test.router.answers[0][packet::ETHERNET + packet::IP..]).unwrap();
+        assert_eq!((refusal.to, refusal.flags), (999, packet::RST | ACK));
     }
 
     #[test]

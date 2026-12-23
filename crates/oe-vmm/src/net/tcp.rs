@@ -17,6 +17,9 @@ const ROOM: usize = 1 << 20;
 const SCALE: u8 = 7;
 /// The most data in one segment. The guest's network card cuts it into pieces of the usual size.
 const SEGMENT: usize = 60 << 10;
+/// And the most pieces of the size the guest takes that one segment may make. A card that cuts it here
+/// needs a buffer of the guest's for each, all at once.
+const PIECES_MOST: usize = 64;
 /// How long to wait for a confirmation, at first and at most, and how often to try.
 const PATIENCE: Duration = Duration::from_millis(500);
 const PATIENCE_MOST: Duration = Duration::from_secs(30);
@@ -123,6 +126,11 @@ impl<S: Stream> Connection<S> {
 
     pub fn again_at(&self) -> Option<Instant> {
         self.again_at
+    }
+
+    /// Whether we would take what Windows has for us: there is more to come, and room for it.
+    pub fn wants_to_read(&self) -> bool {
+        self.connected && !self.windows_is_done && self.to_guest.len() < ROOM
     }
 
     /// Whether something waits until Windows has room for it, or is connected.
@@ -268,7 +276,7 @@ impl<S: Stream> Connection<S> {
 
     /// Takes from Windows what there is room for. Says whether there may be more.
     fn fetch(&mut self, buffer: &mut [u8]) -> std::io::Result<bool> {
-        if self.windows_is_done || self.to_guest.len() >= ROOM {
+        if !self.wants_to_read() {
             return Ok(false);
         }
         let size = buffer.len().min(ROOM - self.to_guest.len());
@@ -288,10 +296,11 @@ impl<S: Stream> Connection<S> {
     /// Sends what the guest's window allows, and with `ask` at least one byte, to learn whether the window
     /// is still shut. Says no when the guest has to make room for packets first.
     fn send(&mut self, link: &mut impl Link, ask: bool, now: Instant) -> bool {
+        let most = SEGMENT.min(PIECES_MOST * usize::from(self.largest.max(1)));
         loop {
             let allowed = self.window.max(usize::from(ask));
             let left = self.to_guest.len().saturating_sub(self.under_way);
-            let size = left.min(allowed.saturating_sub(self.under_way)).min(SEGMENT);
+            let size = left.min(allowed.saturating_sub(self.under_way)).min(most);
             let is_end =
                 self.windows_is_done && !self.end_is_confirmed && size == left && self.under_way <= self.to_guest.len();
             if size == 0 && !is_end {
@@ -550,6 +559,16 @@ mod tests {
         assert_eq!((answer.len(), usize::from(answer[0].0.window) << SCALE), (1, ROOM));
         test.hear(Segment { data: b"too much", ..guest(number) });
         assert_eq!(test.connection.stream.got.len(), ROOM + 8);
+    }
+
+    #[test]
+    fn one_send_makes_no_more_pieces_than_a_card_has_buffers_for() {
+        let mut test = Test::open();
+        test.connection.largest = 10;
+        test.connection.window = 2000;
+        test.connection.stream.incoming.extend([1; 1000]);
+        let sizes: Vec<_> = test.work().iter().map(|(_, data)| data.len()).collect();
+        assert_eq!(sizes, [10 * PIECES_MOST, 1000 - 10 * PIECES_MOST]);
     }
 
     #[test]

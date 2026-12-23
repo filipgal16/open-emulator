@@ -53,7 +53,15 @@ impl Card for ToGuest<'_> {
         let size = HEAD + heads.len() + data[0].len() + data[1].len();
         let mut room: usize = self.spare.iter().map(Chain::writable).sum();
         while room < size {
+            // With as many buffers as the queue is long there will be no more: the packet is lost.
+            if self.spare.len() >= usize::from(self.queue.size()) {
+                return true;
+            }
             let Some(chain) = self.queue.pop() else { return false };
+            if chain.writable() == 0 {
+                self.queue.push(chain);
+                continue;
+            }
             room += chain.writable();
             self.spare.push(chain);
         }
@@ -154,6 +162,21 @@ impl Device for NetworkCard {
 mod tests {
     use super::*;
     use crate::virtio::queue::tests::queue;
+
+    #[test]
+    fn buffers_that_are_too_small_are_not_piled_up() {
+        let (mut queue, mut driver) = queue(false);
+        let mut spare = Vec::new();
+        let mut card = ToGuest { queue: &mut queue, spare: &mut spare };
+        driver.offer(&[], &[0]);
+        assert!(!card.send(b"heads", [b"", b""], None));
+        assert_eq!((driver.finished(), card.spare.len()), (Some(0), 0), "one without room goes back");
+        for _ in 0..8 {
+            driver.offer(&[], &[1]);
+        }
+        assert!(card.send(&[0; 100], [b"", b""], None), "it will never fit, so it is lost");
+        assert_eq!((driver.finished(), card.spare.len()), (None, 8));
+    }
 
     #[test]
     fn a_packet_goes_over_as_many_buffers_as_it_takes() {

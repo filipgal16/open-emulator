@@ -74,6 +74,8 @@ struct Air {
     waiting: VecDeque<Vec<u8>>,
     spare: Vec<Chain>,
     last_beacon: Instant,
+    /// Tells the pieces of one split packet from those of the next.
+    identification: u16,
 }
 
 impl Wifi {
@@ -84,6 +86,7 @@ impl Wifi {
             waiting: VecDeque::new(),
             spare: Vec::new(),
             last_beacon: Instant::now(),
+            identification: 0,
         };
         Self { find_names: Some(find_names), router: None, air, message: vec![0; MESSAGE_MOST] }
     }
@@ -205,10 +208,25 @@ impl Card for ToPhone<'_> {
         // Without a phone, packets are lost.
         let (Some(radio), Some(_)) = (self.air.radio, self.air.point.carry(kind)) else { return true };
         let cut = cut.map(|cut| usize::from(cut).max(1));
-        let pieces = cut.map_or(1, |cut| (data[0].len() + data[1].len()).div_ceil(cut).max(1));
+        // What comes from outside may be longer than the radio takes.
+        let long = cut.is_none() && kind == packet::IS_IP.to_be_bytes() && heads.len() > ETHERNET + packet::MTU;
+        let pieces = match cut {
+            Some(cut) => (data[0].len() + data[1].len()).div_ceil(cut).max(1),
+            None if long => (heads.len() - ETHERNET - packet::IP).div_ceil(packet::FRAGMENT),
+            None => 1,
+        };
+        // Every piece takes a buffer of its own, all at once. If the queue is too short for that, the packet is
+        // lost.
+        if pieces > usize::from(self.queue.size()) {
+            return true;
+        }
         while self.air.spare.len() < pieces {
             let Some(chain) = self.queue.pop() else { return false };
-            self.air.spare.push(chain);
+            if chain.writable() == 0 {
+                self.queue.push(chain);
+            } else {
+                self.air.spare.push(chain);
+            }
         }
         let mut used: Vec<Chain> = self.air.spare.drain(..pieces).collect();
         let mut free = used.iter_mut();
@@ -224,6 +242,10 @@ impl Card for ToPhone<'_> {
         };
         match cut {
             Some(cut) => packet::cut(heads, data, cut, send),
+            None if long => {
+                self.air.identification = self.air.identification.wrapping_add(1);
+                packet::fragment(heads, self.air.identification, send);
+            }
             None => send(heads, data),
         }
         self.queue.push_all(used);
@@ -365,6 +387,33 @@ mod tests {
             hear(&mut wifi, &whole[..size]);
             assert_eq!(wifi.air.point.carry([8, 0]), None, "{size} bytes are not enough to join");
         }
+    }
+
+    #[test]
+    fn a_packet_too_long_for_the_radio_goes_in_pieces() {
+        let mut wifi = Wifi::new(Box::new(|| None));
+        let (mut queue, mut driver) = queue(false);
+        hear(&mut wifi, &joining(FREQUENCY));
+        let packet = |size| {
+            let heads = packet::heads(PHONE, ROUTER_MAC, [10, 0, 2, 2].into(), [10, 0, 2, 15].into(), 17, size);
+            [heads, vec![5; size]].concat()
+        };
+        let mut card = ToPhone { queue: &mut queue, air: &mut wifi.air };
+        // A buffer without room is given back, and does not count.
+        driver.offer(&[], &[0]);
+        for _ in 0..2 {
+            driver.offer(&[], &[2000]);
+        }
+        assert!(!card.send(&packet(3000), [b"", b""], None), "three pieces, two buffers");
+        assert_eq!(driver.finished(), Some(0));
+        driver.offer(&[], &[2000]);
+        assert!(card.send(&packet(3000), [b"", b""], None));
+        let sizes: Vec<_> = std::iter::from_fn(|| driver.finished()).collect();
+        assert_eq!(sizes.len(), 3);
+        assert!(sizes.iter().all(|size| (*size as usize) < packet::MTU + 100), "{sizes:?}");
+        // More pieces than the queue has buffers.
+        assert!(card.send(&packet(65515), [b"", b""], None), "lost");
+        assert_eq!((driver.finished(), card.air.spare.len()), (None, 0));
     }
 
     #[test]
