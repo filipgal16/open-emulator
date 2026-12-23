@@ -4,6 +4,10 @@ use std::sync::Arc;
 
 use crate::services::Service;
 
+/// The most that is said in answer to what arrived at once. Every answer of ours is far shorter: more comes
+/// only from a guest that asks in heaps to make us store the replies, and we hang up on it.
+const ANSWER_MOST: usize = 1 << 18;
+
 /// Messages of text whose length comes first, as four hexadecimal digits.
 struct Texts<F> {
     heard: Vec<u8>,
@@ -14,15 +18,21 @@ struct Texts<F> {
 impl<F: FnMut(&str) -> Vec<String> + Send> Service for Texts<F> {
     fn hear(&mut self, data: &[u8], answer: &mut Vec<u8>) -> bool {
         self.heard.extend(data);
-        while let Some((length, rest)) = self.heard.split_at_checked(4) {
+        // Taken away all at once at the end: there may be a great many short messages.
+        let mut taken = 0;
+        while let Some((length, rest)) = self.heard[taken..].split_at_checked(4) {
             let length = std::str::from_utf8(length).ok().and_then(|digits| usize::from_str_radix(digits, 16).ok());
             let Some(length) = length else { return false };
             let Some(text) = rest.get(..length) else { break };
             for text in (self.reply)(&String::from_utf8_lossy(text)) {
                 answer.extend(format!("{:04x}{text}", text.len()).into_bytes());
             }
-            self.heard.drain(..4 + length);
+            if answer.len() > ANSWER_MOST {
+                return false;
+            }
+            taken += 4 + length;
         }
+        self.heard.drain(..taken);
         true
     }
 }
@@ -52,12 +62,17 @@ pub struct Cameras {
 impl Service for Cameras {
     fn hear(&mut self, data: &[u8], answer: &mut Vec<u8>) -> bool {
         self.heard.extend(data);
-        while let Some(end) = self.heard.iter().position(|byte| *byte == 0) {
+        let mut taken = 0;
+        while let Some(end) = self.heard[taken..].iter().position(|byte| *byte == 0) {
             // The list has a line for every camera.
-            let text = if self.heard.starts_with(b"list\0") { "ok:\n\0" } else { "ko:no camera\0" };
+            let text = if self.heard[taken..].starts_with(b"list\0") { "ok:\n\0" } else { "ko:no camera\0" };
             answer.extend(format!("{:08x}{text}", text.len()).into_bytes());
-            self.heard.drain(..=end);
+            if answer.len() > ANSWER_MOST {
+                return false;
+            }
+            taken += end + 1;
         }
+        self.heard.drain(..taken);
         self.heard.len() <= WORD_MOST
     }
 }
@@ -102,7 +117,8 @@ impl<F: Fn()> Progress<F> {
 impl<F: Fn() + Send + Sync> Service for Progress<F> {
     fn hear(&mut self, data: &[u8], answer: &mut Vec<u8>) -> bool {
         self.heard.extend(data);
-        while let Some((length, rest)) = self.heard.split_first_chunk() {
+        let mut taken = 0;
+        while let Some((length, rest)) = self.heard[taken..].split_first_chunk() {
             let length = u32::from_le_bytes(*length) as usize;
             if length > WORD_MOST {
                 return false;
@@ -111,8 +127,13 @@ impl<F: Fn() + Send + Sync> Service for Progress<F> {
             if word.starts_with(b"bootcomplete") {
                 (self.started)();
             }
-            answer.extend(self.heard.drain(..4 + length));
+            answer.extend_from_slice(&self.heard[taken..taken + 4 + length]);
+            if answer.len() > ANSWER_MOST {
+                return false;
+            }
+            taken += 4 + length;
         }
+        self.heard.drain(..taken);
         true
     }
 }
@@ -149,6 +170,30 @@ mod tests {
     fn settings_are_listed() {
         let mut properties = boot_properties(vec![("a.b".to_string(), "c d".to_string())]);
         assert_eq!(talk(&mut *properties, b"0004list"), (true, b"0007a.b=c d0001\0".to_vec()));
+    }
+
+    #[test]
+    fn heaps_of_tiny_messages_take_no_time() {
+        let start = std::time::Instant::now();
+        assert_eq!(talk(&mut *sensors(), &b"0000".repeat(1 << 20)), (true, vec![]));
+        // Far more than it takes, and far less than removing them one by one would.
+        assert!(start.elapsed().as_secs() < 5, "{:?}", start.elapsed());
+    }
+
+    #[test]
+    fn nobody_makes_us_store_answers_without_end() {
+        let questions = b"000clist-sensors".repeat(ANSWER_MOST / 4);
+        let mut progress = Progress::new(Arc::new(|| {}));
+        let services: [(&mut dyn Service, &[u8]); 3] = [
+            (&mut *sensors(), &questions),
+            (&mut Cameras::default(), &vec![0; 1 << 20]),
+            (&mut progress, &vec![0; 1 << 20]),
+        ];
+        for (service, data) in services {
+            let (goes_on, answer) = talk(service, data);
+            assert!(!goes_on);
+            assert!(answer.len() < ANSWER_MOST + 100);
+        }
     }
 
     #[test]

@@ -297,25 +297,32 @@ impl Vsock {
                 join(stream, &connection.passed_on, self.bell.get().cloned()).is_ok()
             }
             (operation::DATA, peer) => {
-                let mut data = vec![0; chain.readable().min(packet.size as usize)];
-                let whole = chain.read(&mut data).is_ok();
-                let size = data.len() as u32;
-                connection.heard = connection.heard.wrapping_add(size);
-                let kept = connection.heard.wrapping_sub(connection.passed_on.load(Ordering::Acquire));
-                // A guest that sends more than we have room for is not to be trusted.
-                whole
-                    && kept <= ROOM
-                    && match peer {
-                        // Without its thread, Windows' side has closed.
-                        Peer::Windows(stream) => stream.outgoing.as_ref().is_some_and(|outgoing| outgoing.send(data).is_ok()),
-                        Peer::Service(service) => {
-                            let mut answer = Vec::new();
-                            let goes_on = service.hear(&data, &mut answer);
-                            connection.rest.extend(answer);
-                            connection.passed_on.fetch_add(size, Ordering::AcqRel);
-                            goes_on && connection.rest.len() <= UNREAD_MOST
+                // What the chain holds, at most what the head says. Checked before anything is copied: a guest
+                // that sends more than we have room for is not to be trusted.
+                let size = chain.readable().min(packet.size as usize);
+                let outstanding = connection.heard.wrapping_sub(connection.passed_on.load(Ordering::Acquire));
+                size <= ROOM.saturating_sub(outstanding) as usize && {
+                    let mut data = vec![0; size];
+                    let whole = chain.read(&mut data).is_ok();
+                    let size = size as u32;
+                    connection.heard = connection.heard.wrapping_add(size);
+                    whole
+                        && match peer {
+                            // Without its thread, Windows' side has closed. Empty packets are not queued:
+                            // they use up no room, so nothing would limit how many wait.
+                            Peer::Windows(stream) => stream
+                                .outgoing
+                                .as_ref()
+                                .is_some_and(|outgoing| data.is_empty() || outgoing.send(data).is_ok()),
+                            Peer::Service(service) => {
+                                let mut answer = Vec::new();
+                                let goes_on = service.hear(&data, &mut answer);
+                                connection.rest.extend(answer);
+                                connection.passed_on.fetch_add(size, Ordering::AcqRel);
+                                goes_on && connection.rest.len() <= UNREAD_MOST
+                            }
                         }
-                    }
+                }
             }
             (operation::SHUTDOWN, _) => packet.flags & BOTH_WAYS != BOTH_WAYS,
             (operation::ROOM, _) => true,
@@ -655,6 +662,23 @@ mod tests {
         guest.send(answer(call, operation::DATA), b"!");
         assert_eq!(guest.receive().0.operation, operation::RESET);
         assert!(guest.device.connections.is_empty());
+    }
+
+    #[test]
+    fn empty_packets_do_not_wait_for_windows() {
+        let (mut guest, caller) = guest();
+        let (_near, far) = pair();
+        caller.call(1, far);
+        let (call, _) = guest.receive();
+        guest.send(answer(call, operation::ACCEPT), &[]);
+        // In place of the thread that writes to Windows: one that has not got round to anything.
+        let (outgoing, waiting) = channel();
+        let Peer::Windows(stream) = &mut guest.device.connections.values_mut().next().unwrap().peer else { panic!() };
+        stream.outgoing = Some(outgoing);
+        guest.send(answer(call, operation::DATA), &[]);
+        guest.send(answer(call, operation::DATA), b"!");
+        assert_eq!(waiting.try_iter().collect::<Vec<_>>(), [b"!"]);
+        assert_eq!(guest.device.connections.len(), 1);
     }
 
     #[test]

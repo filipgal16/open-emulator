@@ -3,6 +3,21 @@
 //! There is room for three. The maker draws into one, the viewer looks at one, and the third is the newest
 //! that is finished. When one of them is done with its own, it takes the third for it. So nobody waits for the
 //! other, and nobody sees half a picture.
+//!
+//! The memory begins with a page of its own. It holds numbers of four bytes, the lowest first, at these places:
+//!
+//! - 0: the mark, the letters `oeP2`.
+//! - 4 and 8: the width and height of the pictures. They do not change.
+//! - 12: who has which picture, changed by both sides in one step each. Bits 0 and 1 say which picture (0 to 2)
+//!   is the third, bits 2 and 3 which one the viewer looks at, and bit 4 that the viewer has not had the third
+//!   one yet. All other bits are zero. The maker has the one that is left.
+//! - 16, 20 and 24: the how-manieth picture each of the three is.
+//!
+//! The three pictures follow from byte 4096 on. A picture has four bytes for every pixel, and each takes whole
+//! pages of 4096 bytes.
+//!
+//! Each side keeps the size for itself once it knows it: the other program can write into the memory at any time,
+//! and nothing that says where to read or write may change under our feet.
 
 use std::io::{Error, ErrorKind, Result};
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -10,8 +25,8 @@ use std::time::{Duration, Instant};
 
 use windows_sys::Win32::Foundation::{CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, HANDLE, INVALID_HANDLE_VALUE, WAIT_OBJECT_0};
 use windows_sys::Win32::System::Memory::{
-    CreateFileMappingW, FILE_MAP_ALL_ACCESS, MEMORY_MAPPED_VIEW_ADDRESS, MapViewOfFile, OpenFileMappingW, PAGE_READWRITE,
-    UnmapViewOfFile,
+    CreateFileMappingW, FILE_MAP_ALL_ACCESS, MEMORY_BASIC_INFORMATION, MEMORY_MAPPED_VIEW_ADDRESS, MapViewOfFile,
+    OpenFileMappingW, PAGE_READWRITE, UnmapViewOfFile, VirtualQuery,
 };
 use windows_sys::Win32::System::Threading::{
     CreateEventW, EVENT_MODIFY_STATE, OpenEventW, SYNCHRONIZATION_SYNCHRONIZE, SetEvent, WaitForSingleObject,
@@ -26,17 +41,24 @@ struct Head {
     mark: AtomicU32,
     width: AtomicU32,
     height: AtomicU32,
-    /// Which picture is the third, and whether the viewer has not had it yet.
-    third: AtomicU32,
-    /// Which one the viewer looks at. The next viewer goes on with it.
-    viewed: AtomicU32,
+    /// Which picture is the third, which one the viewer looks at (the next viewer goes on with it), and whether
+    /// the viewer has not had the third one yet: [`THIRD`], [`VIEWED`] and [`NEW`].
+    state: AtomicU32,
     /// The how-manieth picture each one is.
     numbers: [AtomicU32; 3],
 }
 
-const MARK: u32 = u32::from_le_bytes(*b"oeP1");
-const NEW: u32 = 4;
+const MARK: u32 = u32::from_le_bytes(*b"oeP2");
+/// The parts of `state`.
+const THIRD: u32 = 0b00011;
+const VIEWED: u32 = 0b01100;
+const NEW: u32 = 0b10000;
 const HEAD: usize = 4096;
+
+/// The number of a picture from two bits of `state`. Another program writes them, so they may say anything.
+fn index(bits: u32) -> u32 {
+    (bits & 3) % 3
+}
 
 struct Handle(HANDLE);
 
@@ -58,6 +80,9 @@ impl Drop for Handle {
 
 struct Memory {
     start: *mut u8,
+    /// Of the pictures. Our own copy, which the other program cannot change.
+    width: u32,
+    height: u32,
     /// Set after every new picture.
     news: Handle,
     /// Keeps the memory's name.
@@ -72,6 +97,13 @@ fn room(width: u32, height: u32) -> usize {
     (width as usize * height as usize * 4).next_multiple_of(4096)
 }
 
+/// The size of all the memory for pictures of this size, if there is such a number. Where there is, `room` and
+/// everything within the memory can be counted without overflow.
+fn whole(width: u32, height: u32) -> Option<usize> {
+    let picture = (width as usize).checked_mul(height as usize)?.checked_mul(4)?.checked_next_multiple_of(4096)?;
+    picture.checked_mul(3)?.checked_add(HEAD)
+}
+
 fn names(name: &str) -> [Vec<u16>; 2] {
     // For programs in this user's session.
     [wide(format!("Local\\{name}")), wide(format!("Local\\{name}-news"))]
@@ -84,7 +116,15 @@ impl Memory {
         if view.Value.is_null() {
             return Err(Error::last_os_error());
         }
-        Ok(Self { start: view.Value.cast(), news, _mapping: mapping })
+        Ok(Self { start: view.Value.cast(), width: 0, height: 0, news, _mapping: mapping })
+    }
+
+    /// How many bytes from the start on are really there.
+    fn mapped(&self) -> Result<usize> {
+        let mut region = MEMORY_BASIC_INFORMATION::default();
+        // SAFETY: it only looks up the address, and writes no more than the size it is given.
+        let written = unsafe { VirtualQuery(self.start.cast(), &mut region, size_of_val(&region)) };
+        if written == 0 { Err(Error::last_os_error()) } else { Ok(region.RegionSize) }
     }
 
     fn head(&self) -> &Head {
@@ -92,14 +132,10 @@ impl Memory {
         unsafe { &*self.start.cast() }
     }
 
-    fn size(&self) -> (u32, u32) {
-        (self.head().width.load(Ordering::Relaxed), self.head().height.load(Ordering::Relaxed))
-    }
-
     /// Where a picture lies, and its size in bytes.
     fn picture(&self, index: u32) -> (*mut u8, usize) {
-        let (width, height) = self.size();
-        // SAFETY: there are three, and the index comes from numbers below that.
+        let (width, height) = (self.width, self.height);
+        // SAFETY: there are three, the index is taken modulo that, and the memory holds three pictures of our size.
         let start = unsafe { self.start.add(HEAD + (index % 3) as usize * room(width, height)) };
         (start, width as usize * height as usize * 4)
     }
@@ -122,7 +158,7 @@ pub struct Maker {
 impl Maker {
     /// Makes the memory, for pictures of this size. Nobody else may have used the name.
     pub fn new(name: &str, width: u32, height: u32) -> Result<Self> {
-        let size = (HEAD + 3 * room(width, height)) as u64;
+        let size = whole(width, height).ok_or(ErrorKind::InvalidInput)? as u64;
         let [memory, news] = names(name);
         // SAFETY: the names end in a zero. Without a file, the memory is new and starts as zeros.
         let (mapping, taken) = unsafe {
@@ -136,12 +172,13 @@ impl Maker {
         }
         // SAFETY: as above. The event resets itself, and starts unset.
         let news = Handle::new(unsafe { CreateEventW(std::ptr::null(), 0, 0, news.as_ptr()) })?;
-        let memory = Memory::new(mapping, news)?;
+        let mut memory = Memory::new(mapping, news)?;
+        (memory.width, memory.height) = (width, height);
         let head = memory.head();
         head.width.store(width, Ordering::Relaxed);
         head.height.store(height, Ordering::Relaxed);
-        head.third.store(1, Ordering::Relaxed);
-        head.viewed.store(2, Ordering::Relaxed);
+        // The third is picture 1, the viewer has picture 2, and we begin with picture 0.
+        head.state.store(1 | 2 << VIEWED.trailing_zeros(), Ordering::Relaxed);
         head.mark.store(MARK, Ordering::Release);
         Ok(Self { memory, mine: 0, count: 0 })
     }
@@ -159,7 +196,10 @@ impl Maker {
         self.count = self.count.wrapping_add(1);
         let head = self.memory.head();
         head.numbers[self.mine as usize].store(self.count, Ordering::Relaxed);
-        self.mine = (head.third.swap(self.mine | NEW, Ordering::AcqRel) & !NEW) % 3;
+        // Ours becomes the third and is new, and the one that was third becomes ours.
+        let change = |state| Some(state & VIEWED | self.mine | NEW);
+        let (Ok(before) | Err(before)) = head.state.fetch_update(Ordering::AcqRel, Ordering::Acquire, change);
+        self.mine = index(before & THIRD);
         // SAFETY: the event is open.
         unsafe { SetEvent(self.memory.news.0) };
     }
@@ -187,17 +227,24 @@ impl Viewer {
             let mapping = Handle::new(OpenFileMappingW(FILE_MAP_ALL_ACCESS, 0, memory.as_ptr()))?;
             (mapping, Handle::new(OpenEventW(SYNCHRONIZATION_SYNCHRONIZE | EVENT_MODIFY_STATE, 0, news.as_ptr()))?)
         };
-        let memory = Memory::new(mapping, news)?;
-        if memory.head().mark.load(Ordering::Acquire) != MARK {
+        let mut memory = Memory::new(mapping, news)?;
+        let head = memory.head();
+        if head.mark.load(Ordering::Acquire) != MARK {
             return Err(ErrorKind::InvalidData.into());
         }
+        let (width, height) = (head.width.load(Ordering::Relaxed), head.height.load(Ordering::Relaxed));
+        let mapped = memory.mapped()?;
+        if whole(width, height).is_none_or(|size| size > mapped) {
+            return Err(ErrorKind::InvalidData.into());
+        }
+        (memory.width, memory.height) = (width, height);
         Ok(Self { memory })
     }
 
     /// Waits for a picture that has not been seen, for at most this long.
     pub fn next(&mut self, patience: Duration) -> Option<Picture<'_>> {
         let start = Instant::now();
-        while self.memory.head().third.load(Ordering::Acquire) & NEW == 0 {
+        while self.memory.head().state.load(Ordering::Acquire) & NEW == 0 {
             // The event may still be set from a picture that was seen without waiting. Then this goes round again.
             let left = patience.saturating_sub(start.elapsed()).as_millis();
             // SAFETY: the event is open.
@@ -207,10 +254,12 @@ impl Viewer {
             }
         }
         let head = self.memory.head();
-        let seen = head.viewed.load(Ordering::Relaxed);
-        let next = (head.third.swap(seen, Ordering::AcqRel) & !NEW) % 3;
-        head.viewed.store(next, Ordering::Relaxed);
-        let (width, height) = self.memory.size();
+        // The third and the one we looked at change places, in one step: whenever we are ended, all is well.
+        let shift = VIEWED.trailing_zeros();
+        let change = |state| Some((state & VIEWED) >> shift | (state & THIRD) << shift);
+        let (Ok(before) | Err(before)) = head.state.fetch_update(Ordering::AcqRel, Ordering::Acquire, change);
+        let next = index(before & THIRD);
+        let (width, height) = (self.memory.width, self.memory.height);
         let (start, size) = self.memory.picture(next);
         // SAFETY: this picture is ours until the next call, which cannot happen while this is borrowed.
         let pixels = unsafe { std::slice::from_raw_parts(start, size) };
@@ -251,6 +300,32 @@ mod tests {
         assert_eq!(viewer.next(Duration::ZERO).unwrap().pixels, [6; 24]);
         drop((viewer, maker));
         assert!(Viewer::open(&name).is_err(), "gone with the last of the two");
+    }
+
+    #[test]
+    fn what_the_other_program_writes_leads_nowhere_outside() {
+        let name = name("outside");
+        let mut maker = Maker::new(&name, 3, 2).unwrap();
+        // A size that does not fit into the memory, and one that cannot even be counted.
+        for (width, height) in [(64, 64), (u32::MAX, u32::MAX)] {
+            maker.memory.head().width.store(width, Ordering::Relaxed);
+            maker.memory.head().height.store(height, Ordering::Relaxed);
+            assert_eq!(Viewer::open(&name).err().map(|error| error.kind()), Some(ErrorKind::InvalidData));
+        }
+        maker.memory.head().width.store(3, Ordering::Relaxed);
+        maker.memory.head().height.store(2, Ordering::Relaxed);
+        let mut viewer = Viewer::open(&name).unwrap();
+        // Another size, and pictures that are not there, once both sides are at work.
+        maker.memory.head().width.store(u32::MAX, Ordering::Relaxed);
+        for _ in 0..3 {
+            maker.memory.head().state.store(u32::MAX, Ordering::Relaxed);
+            assert_eq!(maker.place().len(), 24);
+            maker.finish();
+            let picture = viewer.next(Duration::ZERO).unwrap();
+            assert_eq!((picture.width, picture.height, picture.pixels.len()), (3, 2, 24));
+            maker.memory.head().state.store(u32::MAX, Ordering::Relaxed);
+            assert_eq!(viewer.next(Duration::ZERO).unwrap().pixels.len(), 24);
+        }
     }
 
     #[test]
