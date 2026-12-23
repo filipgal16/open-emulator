@@ -512,6 +512,52 @@ pub(crate) mod tests {
         assert_eq!(memory.load_u16(0x202), Ok(1), "a device that was reset leaves memory alone");
     }
 
+    /// A bell that only counts, so that a missing ring fails a test instead of hanging it.
+    #[derive(Default)]
+    struct CountingBell(AtomicU32);
+
+    impl Bell for CountingBell {
+        fn ring(&self) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+
+        fn wait(&self) {}
+    }
+
+    /// Notes that it was told to stop.
+    struct Stoppable(Arc<AtomicU32>);
+
+    impl Device for Stoppable {
+        fn kind(&self) -> Kind {
+            Kind::Random
+        }
+        fn features(&self) -> u64 {
+            0
+        }
+        fn queues(&self) -> Vec<u16> {
+            vec![8]
+        }
+        fn settings(&self) -> Arc<dyn Settings> {
+            Arc::new(Vec::new())
+        }
+        fn work(&mut self, _: &mut [Queue]) {}
+        fn stop(&mut self) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    #[test]
+    fn a_reset_wakes_the_device_to_stop_what_it_runs() {
+        let (stops, bell) = (Arc::new(AtomicU32::default()), Arc::new(CountingBell::default()));
+        let device = Box::new(Stoppable(stops.clone()));
+        let (memory, interrupts) = (GuestMemory::new(1 << 20), Arc::new(Counter::default()));
+        let (mut transport, mut worker) = Transport::new(device, 0xC000_0000, memory, interrupts, bell.clone());
+        transport.write(20, &[0]);
+        assert_eq!(bell.0.load(Ordering::SeqCst), 1);
+        worker.turn();
+        assert_eq!(stops.load(Ordering::SeqCst), 1);
+    }
+
     #[test]
     fn features_nobody_offered_are_refused() {
         let (mut transport, ..) = device();

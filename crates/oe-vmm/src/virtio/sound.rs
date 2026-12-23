@@ -5,6 +5,7 @@
 //! goes by the clock takes its place. The microphone only ever hears silence, at the same pace.
 
 use std::collections::VecDeque;
+use std::fmt::Display;
 use std::io;
 use std::sync::Arc;
 use std::sync::mpsc::{RecvTimeoutError, Sender, channel};
@@ -187,6 +188,11 @@ pub struct Sound {
     /// The buffers the speaker has, each with the count of bytes it had been given at the buffer's end.
     playing: VecDeque<(Chain, u64)>,
     given: u64,
+    /// The last samples the speaker was given, as far as it may not have played them: what it drops when the
+    /// stream stops, and gets again when it goes on.
+    unheard: VecDeque<u8>,
+    /// Whether the user has been told that there is no sound.
+    told: bool,
     /// While recording: the clock, and up to when the guest has had its silence.
     microphone: Option<(Ticker, Instant)>,
 }
@@ -201,6 +207,8 @@ impl Sound {
             streams: Default::default(),
             playing: VecDeque::new(),
             given: 0,
+            unheard: VecDeque::new(),
+            told: false,
             microphone: None,
         }
     }
@@ -210,6 +218,21 @@ impl Sound {
             Some(speaker) if !self.muted => speaker.as_mut(),
             _ => &mut self.silent,
         }
+    }
+
+    /// From now until the stream starts again, what plays goes to `silent`.
+    fn mute(&mut self, why: &dyn Display) {
+        self.muted = true;
+        if !self.told {
+            self.told = true;
+            eprintln!("open-vmm: Android's sound is now silent: {why}");
+        }
+    }
+
+    /// Keeps only as much of `unheard` as is still to be played, in whole frames.
+    fn forget_heard(&mut self, waiting: usize) {
+        let keep = waiting.next_multiple_of(self.streams[OUTPUT].format.frame());
+        self.unheard.drain(..self.unheard.len().saturating_sub(keep));
     }
 
     /// Takes the buffers the guest has sent. One that is not right goes back at once.
@@ -228,7 +251,9 @@ impl Sound {
                     _ => chain.writable().checked_sub(STATUS),
                 };
                 let ready = matches!(stream.state, State::Prepared | State::Running | State::Stopped);
-                if named && ready && size.is_some_and(|size| size <= stream.period) {
+                // Half a frame to play would shift every sample after it.
+                let whole = |size: usize| number == INPUT || size.is_multiple_of(stream.format.frame());
+                if named && ready && size.is_some_and(|size| size <= stream.period && whole(size)) {
                     stream.queued.push_back(chain);
                 } else {
                     answer(queue, chain, BAD_MESSAGE, 0);
@@ -319,8 +344,16 @@ impl Sound {
         self.step(number, &[State::Prepared, State::Stopped], State::Running)?;
         let format = self.streams[number].format;
         let started = if number == OUTPUT {
-            self.muted = self.speaker.as_mut().is_none_or(|speaker| speaker.open(format).is_err());
-            if self.muted { self.silent.open(format) } else { Ok(()) }
+            self.muted = self.speaker.is_none();
+            if let Some(Err(error)) = self.speaker.as_mut().map(|speaker| speaker.open(format)) {
+                self.mute(&error);
+            }
+            let opened = if self.muted { self.silent.open(format) } else { Ok(()) };
+            opened.map(|()| {
+                // What a stop cut off.
+                let cut = Vec::from(self.unheard.clone());
+                self.output().play(&cut);
+            })
         } else {
             Ticker::new(self.bell.as_ref()).map(|ticker| self.microphone = Some((ticker, Instant::now())))
         };
@@ -333,6 +366,8 @@ impl Sound {
     /// Ends whatever runs for a stream.
     fn halt(&mut self, number: usize) {
         if number == OUTPUT {
+            let waiting = self.output().waiting().unwrap_or(0);
+            self.forget_heard(waiting);
             self.output().close();
         } else {
             self.microphone = None;
@@ -343,6 +378,7 @@ impl Sound {
     fn give_back(&mut self, number: usize, queues: &mut [Queue]) {
         let queue = &mut queues[PLAYBACK + number];
         if number == OUTPUT {
+            self.unheard.clear();
             for (chain, _) in self.playing.drain(..) {
                 answer(queue, chain, OK, 0);
             }
@@ -363,7 +399,7 @@ impl Sound {
             None => {
                 // The speaker has stopped working. Time has to pass all the same.
                 self.output().close();
-                self.muted = true;
+                self.mute(&"the sound device stopped working");
                 if self.silent.open(format).is_err() {
                     return;
                 }
@@ -377,6 +413,7 @@ impl Sound {
             let mut samples = vec![0; chain.readable()];
             let size = chain.read(&mut samples).unwrap_or(0);
             self.output().play(&samples[..size]);
+            self.unheard.extend(&samples[..size]);
             self.given += size as u64;
             waiting += size;
             self.playing.push_back((chain, self.given));
@@ -387,6 +424,7 @@ impl Sound {
             let (chain, _) = self.playing.pop_front().expect("checked just above");
             answer(queue, chain, OK, waiting);
         }
+        self.forget_heard(waiting);
     }
 
     /// Fills the buffers to record into with silence, each when its time has passed.
@@ -477,6 +515,7 @@ impl Device for Sound {
         }
         self.streams = Default::default();
         self.playing.clear();
+        self.unheard.clear();
     }
 
     fn work(&mut self, queues: &mut [Queue]) {
@@ -666,6 +705,24 @@ mod tests {
     }
 
     #[test]
+    fn what_a_stop_cuts_off_is_played_when_the_stream_goes_on() {
+        let speaker = FakeSpeaker::default();
+        let mut guest = Guest::new(Some(&speaker));
+        guest.run(OUTPUT);
+        for sample in [1, 2, 3] {
+            guest.send(&[sample; PERIOD]);
+        }
+        // Half of the first has been heard.
+        speaker.0.lock().unwrap().waiting = 3 * PERIOD / 2;
+        assert_eq!(guest.command(request::STOP, OUTPUT), OK);
+        speaker.0.lock().unwrap().samples.clear();
+        assert_eq!(guest.command(request::START, OUTPUT), OK);
+        assert_eq!(speaker.0.lock().unwrap().samples, [vec![1; PERIOD / 2], vec![2; PERIOD]].concat());
+        // Only the first is near enough its end; the second has yet to be heard.
+        assert_eq!((guest.played(), guest.played()), (Some(OK), None));
+    }
+
+    #[test]
     fn without_a_speaker_time_passes_all_the_same() {
         let refusing = FakeSpeaker::default();
         refusing.0.lock().unwrap().refuses = true;
@@ -805,6 +862,8 @@ mod tests {
         guest.run(OUTPUT);
         guest.send(&[0; PERIOD + 4]);
         assert_eq!(guest.played(), Some(BAD_MESSAGE), "longer than a period");
+        guest.send(&[0; 1]);
+        assert_eq!(guest.played(), Some(BAD_MESSAGE), "not a whole frame");
         for (readable, writable) in [(&[][..], &[8][..]), (&[&[1, 0, 0, 0][..]][..], &[8][..]), (&[][..], &[][..])] {
             guest.drivers[PLAYBACK].offer(readable, writable);
             guest.work();

@@ -11,8 +11,9 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{Sender, channel};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread::JoinHandle;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
+use windows_sys::Win32::Foundation::WAIT_TIMEOUT;
 use windows_sys::Win32::Media::Audio::{
     CALLBACK_EVENT, HWAVEOUT, WAVE_FORMAT_PCM, WAVE_MAPPER, WAVEFORMATEX, WAVEHDR, WHDR_DONE, waveOutClose,
     waveOutOpen, waveOutPrepareHeader, waveOutReset, waveOutUnprepareHeader, waveOutWrite,
@@ -23,8 +24,10 @@ use windows_sys::Win32::System::Threading::{CreateEventW, INFINITE, SetEvent, Wa
 const BUFFERS: usize = 4;
 const PER_SECOND: u32 = 100;
 
-/// If Windows finishes no buffer for this long, the device is gone.
-const STUCK: Duration = Duration::from_millis(500);
+/// If this many waits in a row end with no buffer done, the device is gone. Only time really waited counts:
+/// Windows leaves the time the PC sleeps out of a wait, but not out of its clocks.
+const PATIENCE: Duration = Duration::from_millis(250);
+const WAITS: u32 = 2;
 
 /// What the player and its thread both see.
 struct Shared {
@@ -164,13 +167,14 @@ fn run(shared: &Shared, rate: u32, channels: u8, opened: &Sender<io::Result<()>>
 }
 
 fn feed(shared: &Shared, device: HWAVEOUT, buffers: &mut [Buffer], block: usize, played: &dyn Fn()) {
-    let mut progress = Instant::now();
+    // Waits that ran out since a buffer was last done.
+    let mut silent_waits = 0;
     // Buffers go round in order, so the oldest one Windows has is `busy` places behind the next.
     let (mut next, mut busy) = (0, 0);
     loop {
-        let wait = if busy == 0 { INFINITE } else { STUCK.as_millis() as u32 };
+        let wait = if busy == 0 { INFINITE } else { PATIENCE.as_millis() as u32 };
         // SAFETY: the event is open.
-        unsafe { WaitForSingleObject(shared.event.as_raw_handle(), wait) };
+        let woken = unsafe { WaitForSingleObject(shared.event.as_raw_handle(), wait) };
         if shared.closing.load(Ordering::Acquire) {
             return;
         }
@@ -187,10 +191,12 @@ fn feed(shared: &Shared, device: HWAVEOUT, buffers: &mut [Buffer], block: usize,
             (busy, finished) = (busy - 1, true);
         }
         if finished {
-            progress = Instant::now();
+            silent_waits = 0;
             played();
+        } else if woken == WAIT_TIMEOUT {
+            silent_waits += 1;
         }
-        let mut failed = busy > 0 && progress.elapsed() >= STUCK;
+        let mut failed = busy > 0 && silent_waits >= WAITS;
         while !failed && !buffers[next].busy {
             let buffer = &mut buffers[next];
             let mut ring = shared.ring();
@@ -206,7 +212,7 @@ fn feed(shared: &Shared, device: HWAVEOUT, buffers: &mut [Buffer], block: usize,
             shared.given.fetch_add(size, Ordering::AcqRel);
             drop(ring);
             if busy == 0 {
-                progress = Instant::now();
+                silent_waits = 0;
             }
             buffer.header.dwBufferLength = size as u32;
             buffer.busy = true;
@@ -224,6 +230,8 @@ fn feed(shared: &Shared, device: HWAVEOUT, buffers: &mut [Buffer], block: usize,
 
 #[cfg(test)]
 mod tests {
+    use std::time::Instant;
+
     use super::*;
 
     #[test]
