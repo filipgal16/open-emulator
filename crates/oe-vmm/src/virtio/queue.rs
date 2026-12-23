@@ -134,6 +134,11 @@ impl Queue {
         Self { enabled, ..self }
     }
 
+    /// How many requests can be with us at once.
+    pub fn size(&self) -> u16 {
+        self.place.size
+    }
+
     /// The next request, if there is one. After `None`, the guest rings the bell for the next.
     pub fn pop(&mut self) -> Option<Chain> {
         if !self.enabled {
@@ -144,16 +149,22 @@ impl Queue {
     }
 
     fn try_pop(&mut self) -> Result<Option<Chain>, OutOfRange> {
-        if self.memory.load_u16(self.place.available + 2)? == self.next_available {
+        let mut offered = self.memory.load_u16(self.place.available + 2)?;
+        if offered == self.next_available {
             if !self.event_index {
                 return Ok(None);
             }
             // Ask for the bell at the next request, then look again: it may have come just before.
             self.memory.store_u16(self.used_entry(self.place.size), self.next_available)?;
             fence(Ordering::SeqCst);
-            if self.memory.load_u16(self.place.available + 2)? == self.next_available {
+            offered = self.memory.load_u16(self.place.available + 2)?;
+            if offered == self.next_available {
                 return Ok(None);
             }
+        }
+        // More requests than the queue holds cannot wait: the guest broke its own queue.
+        if offered.wrapping_sub(self.next_available) > self.place.size {
+            return Ok(None);
         }
         let slot = u64::from(self.next_available % self.place.size);
         let head = self.memory.read_u16(self.place.available + 4 + 2 * slot)?;
@@ -367,6 +378,18 @@ pub(crate) mod tests {
         driver.describe(0, 0x8000, 32, INDIRECT, 0);
         let chain = queue.pop().unwrap();
         assert_eq!((chain.readable(), chain.writable()), (4, 6));
+    }
+
+    #[test]
+    fn a_guest_cannot_have_more_requests_waiting_than_the_queue_holds() {
+        for event_index in [false, true] {
+            let (mut queue, mut driver) = queue(event_index);
+            driver.offer(&[b"x"], &[]);
+            driver.memory.store_u16(PLACE.available + 2, 9).unwrap();
+            assert!(queue.pop().is_none());
+            driver.memory.store_u16(PLACE.available + 2, 8).unwrap();
+            assert!(queue.pop().is_some());
+        }
     }
 
     #[test]
