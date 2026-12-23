@@ -88,16 +88,6 @@ pub fn boot_properties(properties: Vec<(String, String)>) -> Box<dyn Service> {
     })
 }
 
-/// Android tells us what is copied there, and would like to hear what is copied here. Nothing is passed on yet.
-/// It calls again and again if nobody listens.
-pub struct Clipboard;
-
-impl Service for Clipboard {
-    fn hear(&mut self, _: &[u8], _: &mut Vec<u8>) -> bool {
-        true
-    }
-}
-
 /// Android says how far it is: that it has started, and then that it is still there. Every message has its
 /// length in front as a number of four bytes, and gets itself back as an answer.
 pub struct Progress<F> {

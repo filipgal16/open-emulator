@@ -8,6 +8,8 @@
 //! builds and tests on every platform; only the Win32 implementation is Windows-only.
 
 #[cfg(windows)]
+pub mod clipboard;
+#[cfg(windows)]
 pub mod dpapi;
 pub mod guest_window;
 #[cfg(windows)]
