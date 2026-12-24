@@ -162,9 +162,10 @@ fn we_see_what_android_shows() {
     android.wait_for("starting service 'zygote'");
     android.type_line("until [ \"$(getprop sys.boot_completed)\" = 1 ]; do sleep 1; done; echo started-$((40+2))");
     android.wait_for("started-42");
+    android.type_line("am start -a android.settings.SETTINGS");
 
     let mut screen = Viewer::open(&name).unwrap();
-    let mut sum = None;
+    let (mut sum, mut letters) = (None, 0);
     // Android goes on starting, so the picture may change between our look and Android's own.
     let same = (0..40).any(|attempt| {
         std::thread::sleep(Duration::from_millis(500));
@@ -172,13 +173,18 @@ fn we_see_what_android_shows() {
             assert_eq!((picture.width, picture.height), (1080, 1920));
             let empty = picture.pixels.iter().all(|byte| *byte == picture.pixels[0]);
             sum = (!empty).then(|| crc32fast::hash(picture.pixels));
+            // Right of the icons in the list there is only text, dark on a light ground. Android's own picture
+            // would lack it too if the letters never got to the renderer.
+            let list = picture.pixels.chunks_exact(4).enumerate();
+            let list = list.filter(|(point, _)| (180..780).contains(&(point % 1080)) && (700..1800).contains(&(point / 1080)));
+            letters = list.filter(|(_, colour)| colour[..3].iter().all(|part| *part < 0x60)).count();
         }
-        let Some(sum) = sum else { return false };
+        let Some(sum) = sum.filter(|_| letters > 1000) else { return false };
         // The first 16 bytes tell the size.
         let test = format!("[ \"$(screencap | tail -c +17 | cksum -HNLP)\" = {sum:08x} ]");
         android.type_line(&format!("{test} && echo yes-$(({attempt}+0)). || echo no-$(({attempt}+0))."));
         android.wait_for(&format!("-{attempt}."));
         android.text.contains(&format!("yes-{attempt}."))
     });
-    assert!(same, "our picture is the one that Android takes of itself\n{}", android.text);
+    assert!(same, "our picture is the one that Android takes of itself, with {letters} points of text\n{}", android.text);
 }

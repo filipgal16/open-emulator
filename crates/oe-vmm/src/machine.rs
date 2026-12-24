@@ -263,7 +263,7 @@ impl Machine {
             let start = memory.end().next_multiple_of(shared::AREA_SIZE);
             let area = Arc::new(Area::new(start, Arc::new(ToPartition(Arc::clone(&partition)))));
             let timelines = Arc::new(Timelines::new(line(layout::FENCES_INTERRUPT)));
-            renderer.connect(Arc::new(Sides { area: area.clone(), timelines: timelines.clone() }));
+            renderer.connect(Arc::new(Sides { memory: memory.clone(), area: area.clone(), timelines: timelines.clone() }));
             let pipe = Pipe::new(memory.clone(), services, line(layout::PIPE_INTERRUPT));
             devices.add(layout::PIPE, pipe::SIZE, Arc::new(Mutex::new(pipe)));
             let fences = Fences::new(memory.clone(), renderer.clone(), timelines);

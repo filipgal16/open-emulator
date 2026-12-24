@@ -18,6 +18,7 @@ Usage: open-vmm --kernel <file> [options]
   --screen <w>x<h>     the size of Android's screen (default 1080x1920)
   --density <n>        how many of its points make an inch (default 420)
   --pictures <name>    show its pictures to another program, through shared memory of this name
+  --control <name>     take touches, keys and questions from other programs, through a named pipe
   --kernel <file>      the Linux kernel to start (a bzImage)
   --ramdisk <file>     the files it starts with (an initramfs)
   --append <text>      the kernel's command line, or what to add to Android's
@@ -41,6 +42,7 @@ pub struct Options {
     pub screen: (u32, u32),
     pub density: u32,
     pub pictures: Option<String>,
+    pub control: Option<String>,
     pub kernel: Option<String>,
     pub ramdisk: Option<String>,
     pub append: String,
@@ -68,6 +70,7 @@ impl Options {
                 "--screen" => options.screen = size(&option, &value()?)?,
                 "--density" => options.density = number(&option, &value()?)?,
                 "--pictures" => options.pictures = Some(value()?),
+                "--control" => options.control = Some(value()?),
                 "--kernel" => options.kernel = Some(value()?),
                 "--ramdisk" => options.ramdisk = Some(value()?),
                 "--append" => options.append = value()?,
@@ -124,15 +127,17 @@ pub fn run(arguments: Vec<String>) -> ExitCode {
 #[cfg(windows)]
 fn start(options: &Options) -> Result<(), String> {
     use std::io::{Read, Write};
-    use std::sync::Arc;
+    use std::sync::{Arc, Mutex};
     use std::time::Instant;
 
     use oe_win::pictures::Maker;
+    use oe_win::pipe::Listener;
 
     use crate::adb;
     use crate::android::{self, Android, Ready, Screen};
     use crate::boot::Linux;
     use crate::bus::lock;
+    use crate::control::{self, Control};
     use crate::goldfish::Renderer;
     use crate::machine::{Graphics, Machine, Spec};
     use crate::power::Ending;
@@ -140,13 +145,17 @@ fn start(options: &Options) -> Result<(), String> {
     use crate::services;
     use crate::virtio::Device;
     use crate::virtio::console::Console;
+    use crate::virtio::input;
     use crate::virtio::rng::Random;
     use crate::virtio::vsock::Vsock;
     use crate::virtio::wifi::{self, Wifi};
 
     crate::TRACE.store(options.trace, std::sync::atomic::Ordering::Relaxed);
     let start = Instant::now();
-    let mut graphics = None;
+    // Before anything is opened for writing: a second machine for the same device fails here.
+    let listener = options.control.as_ref().map(|name| Listener::new(name).map_err(|error| format!("cannot listen as {name}: {error}")));
+    let listener = listener.transpose()?;
+    let (mut graphics, mut hands) = (None, None);
     let read = |path: &String| std::fs::read(path).map_err(|error| format!("cannot read {path}: {error}"));
     let Ready { kernel, ramdisk, command_line, disks: mut devices } = match (&options.android, &options.data) {
         (Some(image), Some(data)) => {
@@ -183,6 +192,12 @@ fn start(options: &Options) -> Result<(), String> {
             ready.disks.push((android::FREE_SLOT + 2, Box::new(vsock)));
             let wifi = Wifi::new(Box::new(oe_win::system::name_server));
             ready.disks.push((android::FREE_SLOT + 3, Box::new(wifi)));
+            if listener.is_some() {
+                let ((screen, touch), (keyboard, keys)) = (input::touch_screen(width, height), input::keyboard());
+                ready.disks.push((android::FREE_SLOT + 4, Box::new(screen)));
+                ready.disks.push((android::FREE_SLOT + 5, Box::new(keyboard)));
+                hands = Some((Arc::new(Mutex::new(touch)), Arc::new(keys)));
+            }
             if let Some(port) = options.adb_port {
                 adb::offer(port, caller).map_err(|error| format!("cannot listen on port {port}: {error}"))?;
             }
@@ -200,12 +215,16 @@ fn start(options: &Options) -> Result<(), String> {
         processors: options.processors,
         memory: options.memory_mb.saturating_mul(1 << 20),
         linux: Linux { kernel: &kernel, ramdisk: &ramdisk, command_line: &command_line },
-        serial: Box::new(std::io::stdout()),
+        serial: output(),
         devices,
         graphics,
     })
     .map_err(|error| error.to_string())?;
 
+    if let (Some(listener), Some((touch, keys))) = (listener, hands) {
+        let control = Control { touch, keys, adb_port: options.adb_port, switch: machine.switch() };
+        control::listen(listener, control).map_err(|error| error.to_string())?;
+    }
     let serial = machine.serial();
     // Never joined: it waits for the keyboard, and ends with the program.
     std::thread::spawn(move || {
@@ -219,6 +238,41 @@ fn start(options: &Options) -> Result<(), String> {
         Ending::Restart => Err("the guest asked for a restart".to_string()),
         Ending::Stopped => Err("the machine was stopped".to_string()),
         Ending::Broken(problem) => Err(problem),
+    }
+}
+
+/// Where the serial port's output goes: to our own output. A file there does not grow without end, because a
+/// phone runs for days and has something to complain about every second.
+#[cfg(windows)]
+fn output() -> Box<dyn std::io::Write + Send> {
+    use std::io::IsTerminal;
+    let output = std::io::stdout();
+    if output.is_terminal() { Box::new(output) } else { Box::new(Limited { output, left: OUTPUT_MOST }) }
+}
+
+const OUTPUT_MOST: usize = 16 << 20;
+
+/// Passes on so many bytes, and drops the rest.
+struct Limited<W> {
+    output: W,
+    left: usize,
+}
+
+impl<W: std::io::Write> std::io::Write for Limited<W> {
+    fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+        if self.left == 0 {
+            return Ok(data.len());
+        }
+        let size = self.output.write(&data[..data.len().min(self.left)])?;
+        self.left -= size;
+        if self.left == 0 {
+            self.output.write_all(b"\nopen-vmm: the rest of the serial port's output is left out\n")?;
+        }
+        Ok(size)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.output.flush()
     }
 }
 
@@ -236,6 +290,17 @@ mod tests {
     }
 
     #[test]
+    fn a_log_has_an_end() {
+        use std::io::Write;
+        let mut limited = Limited { output: Vec::new(), left: 5 };
+        limited.write_all(b"abc").unwrap();
+        limited.write_all(b"defg").unwrap();
+        limited.write_all(b"hij").unwrap();
+        let output = String::from_utf8(limited.output).unwrap();
+        assert!(output.starts_with("abcde\nopen-vmm: ") && output.ends_with("left out\n"), "{output:?}");
+    }
+
+    #[test]
     fn options_and_their_mistakes() {
         let options = parse("--kernel bzImage --processors 2 --memory 512 --append quiet").unwrap();
         assert_eq!((options.kernel.as_deref(), options.processors, options.memory_mb), (Some("bzImage"), 2, 512));
@@ -243,6 +308,7 @@ mod tests {
         assert_eq!(parse("--memory 512").unwrap_err(), "either --kernel or --android is needed");
         assert_eq!(parse("--android image").unwrap_err(), "--android needs --data");
         assert_eq!(parse("--android image --data d --pictures p").unwrap_err(), "--pictures needs --graphics");
+        assert_eq!(parse("--android image --data device --control phone").unwrap().control.as_deref(), Some("phone"));
         assert_eq!(parse("--android image --kernel k").unwrap_err(), "--android brings its own kernel");
         assert_eq!(parse("--kernel").unwrap_err(), "--kernel needs a value");
         assert_eq!(parse("--kernel k --memory lots").unwrap_err(), "--memory needs a number, not \"lots\"");

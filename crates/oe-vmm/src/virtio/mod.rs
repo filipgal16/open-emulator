@@ -6,6 +6,7 @@
 
 pub mod blk;
 pub mod console;
+pub mod input;
 pub mod net;
 pub mod pci;
 pub mod queue;
@@ -40,6 +41,7 @@ pub enum Kind {
     Disk,
     Console,
     Random,
+    Input,
     Vsock,
     Wifi,
 }
@@ -51,6 +53,7 @@ impl Kind {
             Self::Disk => 2,
             Self::Console => 3,
             Self::Random => 4,
+            Self::Input => 18,
             Self::Vsock => 19,
             Self::Wifi => 29,
         }
@@ -63,6 +66,7 @@ impl Kind {
             Self::Disk => 0x01_0000,
             Self::Console => 0x07_8000,
             Self::Random => 0x10_0000,
+            Self::Input => 0x09_8000,
             Self::Vsock => 0x07_8000,
         }
     }

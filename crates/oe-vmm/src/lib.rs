@@ -24,6 +24,7 @@ pub mod boot;
 pub mod bus;
 pub mod cli;
 pub mod clock;
+pub mod control;
 pub mod cpuid;
 pub mod disk;
 pub mod goldfish;
