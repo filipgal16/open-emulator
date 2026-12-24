@@ -28,6 +28,11 @@
 //!
 //! The display follows the pane for as long as the app draws it. Where the emulator's own window
 //! shows the guest, there is nothing to crop, and the display goes back to the whole panel.
+//!
+//! Android turns the screen of a phone for an app that only works upright, or only lying down, and
+//! whoever holds the phone turns it too. Nobody can turn a window: the app would lie on its side. So
+//! Android is told never to do that. The display itself takes the other shape instead, with black beside
+//! it in the pane: when the app in front asks for it, or when the user does ([`GuestDisplay::turn`]).
 
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -69,7 +74,23 @@ impl Band {
 
 /// What the guest is asked about its display: nothing before Android has booted. The window manager
 /// answers long before that, but what it is told then does not last, see [`KEPT`].
-const ASK: &str = "booted=$(getprop sys.boot_completed); echo booted: $booted; [ x$booted = x1 ] && wm size && wm density";
+///
+/// It is told never to turn the screen as well, each time: that takes it 0.06 s, and Android may have
+/// started again since. The command has one name in Android 14 and another in Android 11. The last
+/// line keeps Android 14 from explaining the black beside an app, over the app.
+const ASK: &str = "booted=$(getprop sys.boot_completed); echo booted: $booted; [ x$booted = x1 ] && wm size && wm density && { \
+    settings put system accelerometer_rotation 0; settings put system user_rotation 0; \
+    wm fixed-to-user-rotation enabled || wm set-fix-to-user-rotation enabled; \
+    wm set-letterbox-style --isEducationEnabled false; } >/dev/null 2>&1";
+/// Runs in the guest while it is up. Each time a window comes to the front or asks for another shape, it
+/// prints which ones there are, for [`asked_shape`], and then a line with only a dot. Android 14 writes the
+/// last of these events, which Android 11 does not have. At rest, this costs nothing.
+const WATCH: &str = "{ echo; logcat -b events -v raw -T 1 -s wm_create_activity wm_set_resumed_activity wm_on_resume_called \
+    wm_set_requested_orientation; } | while read -r event; do \
+    now=$(dumpsys activity activities | grep -E '\\* (Task|Hist)|mOccludesParent=|equestedOrientation=|mVisibleRequested='); \
+    [ \"$now\" = \"$was\" ] || { echo \"$now\"; echo .; }; was=$now; done";
+/// After this long, the guest is listened to anew: until then, all it has printed is kept.
+const WATCH_FOR: Duration = Duration::from_secs(60 * 60);
 /// How often a guest that is still booting is asked again.
 const POLL: Duration = Duration::from_secs(1);
 /// How long a booting guest is waited for. Past this, the next call starts over.
@@ -164,6 +185,52 @@ pub fn resolve_display(viewport: Size, panel: Size, density: u32) -> Geometry {
     Geometry { width, height, density: density.clamp(MIN_DENSITY, MAX_DENSITY) }
 }
 
+fn is_upright(size: Size) -> bool {
+    size.height > size.width
+}
+
+/// The shape Android's display takes in a pane of `viewport`: the pane's own, or the other one if it has
+/// to be `upright`, or lying.
+fn shape(viewport: Size, upright: Option<bool>) -> Size {
+    match upright {
+        Some(upright) if upright != is_upright(viewport) => Size { width: viewport.height, height: viewport.width },
+        _ => viewport,
+    }
+}
+
+/// Whether the app in front only works upright, or only lying down, from what [`WATCH`] prints: the windows
+/// from the topmost down. As Android itself decides it, a window that does not cover the screen, such as a
+/// question over an app, leaves it to the one behind it. Those that share the screen are not asked.
+fn asked_shape(windows: &str) -> Option<bool> {
+    let word = |line: &str, label: &str| line.split_once(label).and_then(|(_, rest)| rest.split_whitespace().next()).map(str::to_owned);
+    // Whether the present window has the screen to itself, whether it covers all of it, what it asks for, and
+    // whether the one above it asks for the same as this one.
+    let (mut alone, mut covers, mut asks, mut behind) = (false, false, String::new(), false);
+    for line in windows.lines() {
+        if line.contains("* Task{") {
+            alone = line.contains("mode=fullscreen");
+        }
+        if let Some(word) = word(line, "mOccludesParent=") {
+            covers = word == "true";
+        }
+        // Android 14 says it by name, Android 11 by number.
+        if let Some(word) = word(line, "requestedOrientation=").or_else(|| word(line, "mOrientation=")) {
+            asks = word;
+        }
+        if !(line.contains("mVisibleRequested=true") || behind && line.contains("mVisibleRequested=")) || !alone {
+            continue;
+        }
+        match asks.trim_start_matches("SCREEN_ORIENTATION_") {
+            "PORTRAIT" | "SENSOR_PORTRAIT" | "REVERSE_PORTRAIT" | "USER_PORTRAIT" | "1" | "7" | "9" | "12" => return Some(true),
+            "LANDSCAPE" | "SENSOR_LANDSCAPE" | "REVERSE_LANDSCAPE" | "USER_LANDSCAPE" | "0" | "6" | "8" | "11" => return Some(false),
+            "BEHIND" | "3" => behind = true,
+            _ if covers => return None,
+            _ => {}
+        }
+    }
+    None
+}
+
 /// Where Android draws a `display` on a `panel`: as Android's `LogicalDisplay` places it, scaled to
 /// the panel's width or height, centred, in whole pixels.
 pub fn band_of(panel: Size, display: Size) -> Band {
@@ -225,8 +292,17 @@ struct State {
     /// then, as every change lays its apps out again and can cost its home screen icons. Outlives
     /// the guest: the pane is still where it was when the next one starts.
     viewport: Option<Option<Size>>,
-    /// Bumped whenever `viewport` changes, so work under way sees that it is out of date.
+    /// Whether Android stays upright, or lying down, whatever the pane's shape, because it was turned
+    /// by hand. `None` while it has the pane's shape.
+    upright: Option<bool>,
+    /// The same, because the app in front works in no other shape. It goes before what was set by hand.
+    asked: Option<bool>,
+    /// The guest is being listened to: see [`WATCH`].
+    watching: bool,
+    /// Bumped whenever one of these changes, so work under way sees that it is out of date.
     wanted: u64,
+    /// When the pane last changed its size.
+    resized: Option<tokio::time::Instant>,
     /// `wanted` as last carried out for `guest`.
     done: Option<u64>,
     /// The panel and its density, once the guest's window manager has said.
@@ -284,6 +360,9 @@ impl GuestDisplay {
         let mut state = self.state();
         state.guest += 1;
         state.running = false;
+        state.upright = None;
+        state.asked = None;
+        state.watching = false;
         state.done = None;
         state.panel = None;
         state.shown = None;
@@ -318,15 +397,80 @@ impl GuestDisplay {
             if state.viewport != Some(viewport) {
                 state.viewport = Some(viewport);
                 state.wanted += 1;
+                state.resized = Some(tokio::time::Instant::now());
             }
         }
         self.ensure()
+    }
+
+    /// Turns Android's display from lying to upright, or back. It stays that way when the pane gets
+    /// another shape, until it is turned back to the pane's. As on a phone, an app that only works in one
+    /// shape keeps it. `false` when there is no pane to turn it in: the emulator's own window shows its
+    /// whole panel.
+    pub fn turn(&self) -> bool {
+        {
+            let mut state = self.state();
+            let Some(Some(viewport)) = state.viewport else { return false };
+            if state.asked.is_some() {
+                return true;
+            }
+            let upright = !is_upright(shape(viewport, state.upright));
+            state.upright = (upright != is_upright(viewport)).then_some(upright);
+            state.wanted += 1;
+        }
+        self.ensure();
+        true
+    }
+
+    /// The app in front of `guest` works only upright, only lying down, or either way.
+    fn app_asks(&self, guest: u64, asked: Option<bool>) {
+        {
+            let mut state = self.state();
+            if state.guest != guest || state.asked == asked {
+                return;
+            }
+            state.asked = asked;
+            state.wanted += 1;
+        }
+        self.ensure();
+    }
+
+    /// Listens to a guest that has booted, in the background, unless that is being done. When it ends, the
+    /// next call that sees the guest starts it again.
+    fn watch(&self) {
+        let guest = {
+            let mut state = self.state();
+            if state.watching || state.stale || state.panel.is_none() {
+                return;
+            }
+            state.watching = true;
+            state.guest
+        };
+        let display = self.clone();
+        tokio::spawn(async move {
+            let (told, windows) = (display.clone(), Mutex::new(String::new()));
+            let on_line = move |_, line: &str| {
+                let mut windows = windows.lock().unwrap_or_else(|p| p.into_inner());
+                if line == "." {
+                    told.app_asks(guest, asked_shape(&std::mem::take(&mut *windows)));
+                } else {
+                    windows.push_str(line);
+                    windows.push('\n');
+                }
+            };
+            display.client.shell(WATCH, Arc::new(on_line), Some(WATCH_FOR)).await;
+            let mut state = display.state();
+            if state.guest == guest {
+                state.watching = false;
+            }
+        });
     }
 
     /// Brings the running guest's display in line with the pane, in the background: cheap to call
     /// every time a booted guest is seen, as nothing starts once it is. The handle is for tests to
     /// wait on; `None` means there was nothing to start.
     pub fn ensure(&self) -> Option<tokio::task::JoinHandle<()>> {
+        self.watch();
         let guest = {
             let mut state = self.state();
             if state.running || state.done == Some(state.wanted) {
@@ -393,6 +537,7 @@ impl GuestDisplay {
             Some(known) => known,
             None => self.read_panel(guest).await?,
         };
+        self.watch();
         // How often the pane's present shape has been asked for, and which that is.
         let (mut tries, mut tried_for) = (0, None);
         loop {
@@ -400,8 +545,11 @@ impl GuestDisplay {
             if tried_for != Some(wanted) {
                 (tries, tried_for) = (0, Some(wanted));
             }
-            tokio::time::sleep(SETTLE).await;
-            let (viewport, shown) = {
+            let resized = self.state().resized;
+            if let Some(resized) = resized {
+                tokio::time::sleep_until(resized + SETTLE).await;
+            }
+            let (viewport, upright, shown) = {
                 let state = self.state();
                 if state.guest != guest {
                     return None;
@@ -409,14 +557,14 @@ impl GuestDisplay {
                 if state.wanted != wanted {
                     continue;
                 }
-                (state.viewport, state.shown.unwrap_or(panel))
+                (state.viewport, state.asked.or(state.upright), state.shown.unwrap_or(panel))
             };
             // Size and density in one command, so a guest never keeps one without the other: a
             // failure leaves both to the next call.
             let due = match viewport {
                 None => None,
                 Some(Some(viewport)) => {
-                    let next = resolve_display(viewport, panel, density);
+                    let next = resolve_display(shape(viewport, upright), panel, density);
                     worth_applying(shown, next).then(|| {
                         let (Geometry { width, height, density }, Size { width: across, height: down }) = (next, viewport);
                         let command = format!("wm size {width}x{height} && wm density {density}");
@@ -615,8 +763,17 @@ mod tests {
         GuestDisplay::new(OpenEmuClient::new(engine.clone()))
     }
 
+    /// What the guest was asked, apart from being listened to.
     fn shells(engine: &FakeEngine) -> Vec<String> {
-        engine.shells.lock().unwrap().clone()
+        engine.shells.lock().unwrap().iter().filter(|command| *command != WATCH).cloned().collect()
+    }
+
+    /// Waits until nothing is under way any more.
+    async fn settled(display: &GuestDisplay) {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        while display.state().running {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
     }
 
     /// A change of display as the guest is asked for it: waiting out Android's showing it.
@@ -736,6 +893,96 @@ mod tests {
         display.follow(Some(size(723, 1009))).unwrap().await.unwrap();
         assert_eq!(shells(&engine)[3..], [&changed("wm size 722x1008 && wm density 241"), ASK], "the panel is not asked again first");
         assert_eq!(display.band().map(|band| (band.x, band.width)), Some((182, 916)), "scaled up to the panel's height");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn android_turned_by_hand_stays_so_until_it_is_turned_back() {
+        let (engine, android) = guest(None);
+        let display = display(&engine);
+        assert!(!display.turn(), "no pane yet");
+        display.follow(Some(size(1300, 834))).unwrap().await.unwrap();
+        let set = async || {
+            settled(&display).await;
+            android.lock().unwrap().set.clone().unwrap_or_default()
+        };
+        assert!(display.turn());
+        assert_eq!(set().await, "820x1280", "upright in the wide pane, at the same density");
+        assert_eq!(changes(&engine)[1..], [changed("wm size 820x1280 && wm density 274")]);
+        display.follow(Some(size(1200, 834)));
+        assert_eq!(set().await, "834x1200", "still upright when the pane is another size");
+        display.follow(Some(size(834, 1300)));
+        assert_eq!(set().await, "820x1280", "and it fills an upright pane");
+        display.follow(Some(size(1300, 834)));
+        assert_eq!(set().await, "820x1280");
+        assert!(display.turn() && display.turn() && display.turn(), "three presses at once are one");
+        assert_eq!(set().await, "1280x820", "turned back to the pane's shape");
+        display.follow(Some(size(834, 1300)));
+        assert_eq!(set().await, "820x1280", "which it follows again");
+        display.turn();
+        assert_eq!(set().await, "1280x820");
+        display.forget();
+        display.ensure().unwrap().await.unwrap();
+        assert_eq!(set().await, "820x1280", "the next phone starts in the pane's shape");
+        display.follow(None);
+        assert_eq!(set().await, "", "the whole panel, for the emulator's own window");
+        assert!(!display.turn(), "which has nothing to turn in");
+    }
+
+    /// A window as [`WATCH`] prints it on Android 14.
+    fn window(covers: bool, asks: &str, visible: bool) -> String {
+        let hist = "    * Hist  #0: ActivityRecord{dd68c23 u0 test.shapes/android.app.ListActivity t19}";
+        format!("{hist}\n      mOccludesParent={covers}\n      requestedOrientation=SCREEN_ORIENTATION_{asks}\n      mVisibleRequested={visible} mVisible=true mClientVisible=true\n")
+    }
+
+    const TASK: &str = "  * Task{4730c3f #19 type=standard A=10155:test.shapes U=0 visible=true visibleRequested=true mode=fullscreen translucent=false sz=2}\n";
+
+    #[test]
+    fn the_topmost_window_that_covers_the_screen_decides_its_shape() {
+        let (app, below) = (window(true, "SENSOR_PORTRAIT", true), window(true, "LANDSCAPE", false));
+        assert_eq!(asked_shape(&format!("{TASK}{app}{below}")), Some(true));
+        assert_eq!(asked_shape(&format!("{TASK}{}{TASK}{app}", window(false, "UNSPECIFIED", true))), Some(true), "a question over it");
+        assert_eq!(asked_shape(&format!("{TASK}{}{app}", window(true, "NOSENSOR", true))), None, "one that works either way");
+        assert_eq!(asked_shape(&format!("{TASK}{}{app}", window(true, "PORTRAIT", false))), Some(true), "one that is on its way out");
+        assert_eq!(asked_shape(&format!("{TASK}{}{below}", window(true, "BEHIND", true))), Some(false), "one that takes the last one's");
+        let small = TASK.replace("fullscreen", "pinned");
+        assert_eq!(asked_shape(&format!("{small}{}{TASK}{app}", window(true, "LANDSCAPE", true))), Some(true), "a film in a corner");
+        assert_eq!(asked_shape(&small.replace("pinned", "multi-window")), None);
+        let old = "          mOccludesParent=true mOrientation=1\n          mVisibleRequested=true mVisible=true mClientVisible=true\n";
+        assert_eq!(asked_shape(&format!("{TASK}{old}")), Some(true), "as Android 11 says it");
+        assert_eq!(asked_shape(&format!("{TASK}{}", old.replace("mOrientation=1", "mOrientation=-1"))), None);
+        assert_eq!(asked_shape(""), None);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_app_that_only_works_upright_gets_an_upright_display_until_it_is_left() {
+        let (_, android) = guest(None);
+        let windows = Arc::new(Mutex::new(window(true, "PORTRAIT", true)));
+        let (asked, shown) = (android.clone(), windows.clone());
+        let engine = Arc::new(FakeEngine::new().answering(move |command| match command {
+            WATCH => ok(&[TASK.trim_end(), shown.lock().unwrap().trim_end(), "."]),
+            _ => answer(&asked, command),
+        }));
+        let display = display(&engine);
+        let set = async || {
+            settled(&display).await;
+            android.lock().unwrap().set.clone().unwrap_or_default()
+        };
+        display.follow(Some(size(1300, 834)));
+        assert_eq!(set().await, "820x1280");
+        display.turn();
+        assert_eq!(set().await, "820x1280", "it works in no other shape");
+        *windows.lock().unwrap() = window(true, "UNSPECIFIED", true);
+        display.ensure();
+        assert_eq!(set().await, "1280x820", "the next app gets the whole pane, whatever was pressed before");
+        let began = tokio::time::Instant::now();
+        *windows.lock().unwrap() = window(true, "PORTRAIT", true);
+        display.ensure();
+        while changes(&engine).len() < 3 {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        assert!(began.elapsed() < SETTLE / 2, "at once, so the app starts in its shape: {:?}", began.elapsed());
+        display.forget();
+        assert_eq!(display.state().asked, None, "the next phone has its own apps");
     }
 
     #[tokio::test(start_paused = true)]

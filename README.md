@@ -117,9 +117,10 @@ resolution, without compression, and up to 60 frames a second. Android takes the
 window: a wide window gets a landscape Android that fills it, a tall one a portrait Android, and
 when you resize the window Android lays itself out again once you stop dragging. The picture is
 never stretched: while you drag, and while Android redraws for the new shape, the last picture stays
-at its own shape, then the new one fades in. Apps stay the size they are on the phone. While the key
-mapping or macro panel is open, Android keeps its shape, so a game's buttons stay where you are
-putting keys.
+at its own shape, then the new one fades in. Apps stay the size they are on the phone. An app that
+only works upright gets an upright Android in the middle of a wide window, and Rotate does the same
+for any other app. While the key mapping or macro panel is open, Android keeps its shape, so a game's
+buttons stay where you are putting keys.
 
 Mouse and keyboard go back over the same gRPC service, so a tap reaches Android in about a fifth of
 a millisecond. Press, drag and let go as on a touch screen. The mouse wheel scrolls, and typing goes

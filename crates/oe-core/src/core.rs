@@ -995,14 +995,18 @@ impl Core {
         self.engine.screencap().await.ok().filter(|png| !png.is_empty())
     }
 
-    /// Turns Android itself a quarter turn: apps re-lay out, and it works with the guest's own
-    /// window embedded, where there is no picture to transform. The new rotation, 0–3.
-    pub async fn rotate_device(&self) -> Option<u8> {
+    /// Turns Android from lying to upright, or back: apps lay themselves out again. In the pane its
+    /// display takes the other shape. The emulator's own window shows the whole panel, and there
+    /// Android itself is turned a quarter.
+    pub async fn rotate_device(&self) -> bool {
+        if self.display.turn() {
+            return true;
+        }
         let current = self.client.shell("settings get system user_rotation", oe_engine::no_log(), None).await;
         let parsed: Option<u8> = current.stdout.join("").trim().parse().ok();
         let next = parsed.map_or(1, |rotation| (rotation + 1) % 4);
         let command = format!("settings put system accelerometer_rotation 0 && settings put system user_rotation {next}");
-        self.client.shell(&command, oe_engine::no_log(), None).await.success().then_some(next)
+        self.client.shell(&command, oe_engine::no_log(), None).await.success()
     }
 
     pub async fn tap(&self, x: f64, y: f64) -> bool {

@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use crate::engine::{AndroidEngine, BoxFuture};
 use crate::quote::posix_quote;
-use crate::{CommandResult, LogHandler, Result};
+use crate::{CommandResult, LogHandler, LogStream, Result};
 
 type ShellReply = Box<dyn Fn(&str) -> CommandResult + Send + Sync>;
 
@@ -23,7 +23,8 @@ pub struct FakeEngine {
     pub pushes: Mutex<Vec<(String, String)>>,
     /// What `status` reports.
     pub status_lines: Mutex<Vec<String>>,
-    /// How shell commands are answered. Unset, every command succeeds with no output.
+    /// How shell commands are answered. Unset, every command succeeds with no output. The lines of
+    /// an answer are logged like those of a real one.
     pub shell_reply: Mutex<Option<ShellReply>>,
     /// How installs end. Unset, they succeed.
     pub install_result: Mutex<Option<CommandResult>>,
@@ -86,9 +87,10 @@ impl AndroidEngine for FakeEngine {
         done(ok(&[]))
     }
 
-    fn shell<'a>(&'a self, command: &'a str, _: LogHandler, _: Duration) -> BoxFuture<'a, CommandResult> {
+    fn shell<'a>(&'a self, command: &'a str, on_log: LogHandler, _: Duration) -> BoxFuture<'a, CommandResult> {
         self.shells.lock().unwrap().push(command.to_owned());
         let reply = self.shell_reply.lock().unwrap().as_ref().map_or_else(|| ok(&[]), |reply| reply(command));
+        reply.stdout.iter().for_each(|line| on_log(LogStream::Stdout, line));
         done(reply)
     }
 
