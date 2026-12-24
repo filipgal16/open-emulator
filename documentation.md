@@ -177,6 +177,15 @@ So the guest is asked nothing before it has booted, a second after each change i
 is, and a change it undid is made again, three times at most. An Android seen booting inside a
 running emulator, restarted from its own power menu, is asked again after that boot.
 
+A phone also turns its screen for an app that only works upright, or only lying down, and the person
+turns the phone. Nobody turns a window: such an app lay on its side. So Android is told never to turn
+its screen (`wm fixed-to-user-rotation`), each time it is asked where it is, and the display takes the
+other shape instead, with black beside it in the pane. What the app in front asks for comes from
+`WATCH`, a command that stays open in the guest: it waits for Android's own log of windows that come
+to the front, then lists the windows, of which the topmost that covers the screen decides
+(`asked_shape`). That takes about 0.15 s, so an app that is being started has not drawn yet and starts
+in its shape. The Rotate button does the same to apps that work either way.
+
 **Input.** Everything the app sends the guest goes through one queue in `oe-core` (`input.rs`), in
 order, over a gRPC connection of its own, so input outlives the screen stream when the Device tab is
 left. Touches are `sendTouch` events with an identifier per finger: the mouse is finger 0, mapped
