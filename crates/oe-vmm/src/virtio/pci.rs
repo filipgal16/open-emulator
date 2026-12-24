@@ -61,13 +61,7 @@ impl Vectors {
             return;
         }
         let (address, data) = (entry[0], entry[2]);
-        self.processors.interrupt(Message {
-            vector: data as u8,
-            destination: address >> 12 & 0xFF,
-            logical: address & 1 << 2 != 0,
-            level: false,
-            delivery: (data >> 8 & 7) as u8,
-        });
+        self.processors.interrupt(Message::from_memory_write(address, data));
     }
 
     /// Sends what waited while it was masked.

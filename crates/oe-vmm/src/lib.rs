@@ -28,6 +28,7 @@ pub mod control;
 pub mod cpuid;
 pub mod disk;
 pub mod goldfish;
+pub mod hda;
 pub mod ioapic;
 pub mod layout;
 #[cfg(windows)]
@@ -40,4 +41,6 @@ pub mod power;
 pub mod renderer;
 pub mod serial;
 pub mod services;
+pub mod speaker;
+pub mod streams;
 pub mod virtio;

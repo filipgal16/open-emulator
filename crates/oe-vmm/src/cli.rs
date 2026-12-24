@@ -148,12 +148,13 @@ fn start(options: &Options) -> Result<(), String> {
     use crate::machine::{Graphics, Machine, Spec};
     use crate::power::Ending;
     use crate::renderer::Gfxstream;
-    use crate::services::{self, clipboard::Clipboard, clipboard::TEXT_MOST};
+    use crate::services::{self, adb::Visitors, clipboard::Clipboard, clipboard::TEXT_MOST};
+    use crate::speaker::Speaker;
     use crate::virtio::Device;
     use crate::virtio::console::Console;
     use crate::virtio::input;
     use crate::virtio::rng::Random;
-    use crate::virtio::sound::{Sound, Speaker};
+    use crate::virtio::sound::Sound;
     use crate::virtio::vsock::Vsock;
     use crate::virtio::wifi::{self, Wifi};
 
@@ -164,7 +165,8 @@ fn start(options: &Options) -> Result<(), String> {
     let listener = listener.transpose()?;
     let (mut graphics, mut hands) = (None, None);
     let read = |path: &String| std::fs::read(path).map_err(|error| format!("cannot read {path}: {error}"));
-    let Ready { kernel, ramdisk, command_line, disks: mut devices } = match (&options.android, &options.data) {
+    let mut old_sound = None;
+    let Ready { kernel, ramdisk, command_line, disks: mut devices, .. } = match (&options.android, &options.data) {
         (Some(image), Some(data)) => {
             let adb_key = options.adb_key.as_ref().map(read).transpose()?.map(|key| String::from_utf8_lossy(&key).into_owned());
             let (width, height) = options.screen;
@@ -205,7 +207,8 @@ fn start(options: &Options) -> Result<(), String> {
                     .map_err(|error| format!("cannot share the clipboard: {error}"))?;
                 let _ = windows.set(watcher);
             }
-            let services = services::directory(renderer.clone(), properties, clipboard, move || {
+            let visitors = Arc::new(Visitors::default());
+            let services = services::directory(renderer.clone(), properties, clipboard, visitors.clone(), move || {
                 eprintln!("open-vmm: Android has started after {:.1} s", start.elapsed().as_secs_f32());
             });
             graphics = renderer.map(|renderer| Graphics { renderer, services: services.clone() });
@@ -220,9 +223,15 @@ fn start(options: &Options) -> Result<(), String> {
                 hands = Some((Arc::new(Mutex::new(touch)), Arc::new(keys)));
             }
             let speaker = options.sound.then(|| Box::new(PcSpeaker::default()) as Box<dyn Speaker>);
-            ready.disks.push((android::FREE_SLOT + 6, Box::new(Sound::new(speaker))));
+            if ready.old {
+                old_sound = Some((android::FREE_SLOT + 6, speaker));
+            } else {
+                ready.disks.push((android::FREE_SLOT + 6, Box::new(Sound::new(speaker))));
+            }
             if let Some(port) = options.adb_port {
-                adb::offer(port, caller).map_err(|error| format!("cannot listen on port {port}: {error}"))?;
+                let old = ready.old;
+                let connect = move |stream| if old { visitors.arrived(stream) } else { caller.call(adb::GUEST_PORT, stream) };
+                adb::offer(port, connect).map_err(|error| format!("cannot listen on port {port}: {error}"))?;
             }
             ready
         }
@@ -230,6 +239,7 @@ fn start(options: &Options) -> Result<(), String> {
             kernel: options.kernel.as_ref().map(read).transpose()?.unwrap_or_default(),
             ramdisk: options.ramdisk.as_ref().map(read).transpose()?.unwrap_or_default(),
             command_line: options.append.clone(),
+            old: false,
             disks: Vec::new(),
         },
     };
@@ -240,6 +250,7 @@ fn start(options: &Options) -> Result<(), String> {
         linux: Linux { kernel: &kernel, ramdisk: &ramdisk, command_line: &command_line },
         serial: output(),
         devices,
+        old_sound,
         graphics,
     })
     .map_err(|error| error.to_string())?;
@@ -311,12 +322,12 @@ struct PcSpeaker {
 }
 
 #[cfg(windows)]
-impl crate::virtio::sound::Speaker for PcSpeaker {
+impl crate::speaker::Speaker for PcSpeaker {
     fn attach(&mut self, bell: std::sync::Arc<dyn crate::virtio::Bell>) {
         self.bell = Some(bell);
     }
 
-    fn open(&mut self, format: crate::virtio::sound::Format) -> std::io::Result<()> {
+    fn open(&mut self, format: crate::speaker::Format) -> std::io::Result<()> {
         let bell = self.bell.clone().ok_or(std::io::ErrorKind::NotConnected)?;
         self.player = Some(oe_win::sound::Player::open(format.rate, format.channels, move || bell.ring())?);
         Ok(())

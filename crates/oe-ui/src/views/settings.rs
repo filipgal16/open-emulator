@@ -156,7 +156,7 @@ fn engine<'a>(app: &'a App, state: &'a SettingsState) -> Element<'a, Message> {
         "Engine",
         column![
             toggler(state.settings.own_machine)
-                .label("Run Android 14 on open-emulator's own engine (experimental)")
+                .label("Run Android on open-emulator's own engine (experimental)")
                 .size(18)
                 .text_size(theme::TEXT_SM)
                 .on_toggle(Message::SetOwnMachine),

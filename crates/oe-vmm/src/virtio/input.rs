@@ -49,7 +49,6 @@ const FINGERS: usize = 16;
 mod question {
     pub const NAME: u8 = 0x01;
     pub const IDS: u8 = 0x03;
-    pub const PROPERTIES: u8 = 0x10;
     /// Which codes there are of a kind of event.
     pub const CODES: u8 = 0x11;
     /// The range of an axis.
@@ -213,12 +212,10 @@ pub fn touch_screen(width: u32, height: u32) -> (Input, Touch) {
         (axis::TOUCH, u32::from(u16::MAX)),
         (axis::PRESSURE, PRESSURE_MOST),
     ];
-    // The finger's place is that of what it touches, as on glass over a picture.
-    const DIRECT: u16 = 1;
-    let mut answers = vec![
-        ([question::PROPERTIES, 0], bits([DIRECT])),
-        ([question::CODES, kind::AXIS as u8], bits(axes.map(|(code, _)| code))),
-    ];
+    // Not that fingers touch the picture itself, though Linux has a word for that. Android knows it from the name.
+    // Told so by us, the Linux of Android 11 adds a button that is pressed while a finger is down, but never
+    // presses it, and Android takes every finger for one that only comes near.
+    let mut answers = vec![([question::CODES, kind::AXIS as u8], bits(axes.map(|(code, _)| code)))];
     for (code, most) in axes {
         // From zero, and without noise that would have to be filtered.
         answers.push(([question::AXIS, code as u8], [0, most, 0, 0, 0].map(u32::to_le_bytes).concat()));
@@ -373,7 +370,7 @@ mod tests {
     fn devices_describe_themselves() {
         let (screen, _) = touch_screen(1080, 1920);
         assert_eq!(ask(&screen, 1, 0), b"virtio_input_multi_touch_1");
-        assert_eq!(ask(&screen, 0x10, 0), [2]);
+        assert!(ask(&screen, 0x10, 0).is_empty(), "Android 11 would take every finger for one that only comes near");
         assert_eq!(ask(&screen, 0x11, 1), b"", "it has no keys");
         assert_eq!(ask(&screen, 0x11, 3), [0, 0, 0, 0, 0, 0x80, 0x60, 6]);
         assert_eq!(ask(&screen, 0x12, 0x35), [[0; 4], 1079u32.to_le_bytes(), [0; 4], [0; 4], [0; 4]].concat());

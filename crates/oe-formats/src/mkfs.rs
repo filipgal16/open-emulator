@@ -1,4 +1,5 @@
-//! Makes an empty ext4 file system, for the partition where Android keeps what the user has.
+//! Makes an ext4 file system, for the partition where Android keeps what the user has. It is empty but for a few
+//! small files.
 //!
 //! Google's system images bring no such partition; their emulator makes one, and so do we. The features
 //! are the ones every Linux of the last ten years knows. Android adds the rest itself when it first
@@ -22,7 +23,7 @@ const JOURNAL_BLOCKS: u64 = 16384;
 const ROOT: u64 = 2;
 const JOURNAL: u64 = 8;
 const LOST_AND_FOUND: u64 = 11;
-/// How many files there are from the start, counting the ten numbers that are reserved.
+/// How many files there are always, counting the ten numbers that are reserved.
 const USED_INODES: u64 = 11;
 const LOST_AND_FOUND_BLOCKS: u64 = 4;
 
@@ -34,6 +35,30 @@ pub struct Identity {
     pub hash_seed: [u8; 16],
     /// Seconds since 1970.
     pub now: u32,
+}
+
+/// A file or folder that is there from the start.
+#[derive(Debug, Clone)]
+pub struct Entry<'a> {
+    /// Like `/misc/adb`. The folder it is in has to come before it.
+    pub path: &'a str,
+    /// The permissions alone.
+    pub mode: u16,
+    pub user: u16,
+    pub group: u16,
+    /// None for a folder.
+    pub content: Option<&'a [u8]>,
+}
+
+impl Entry<'_> {
+    fn blocks(&self) -> u64 {
+        self.content.map_or(1, |content| content.len() as u64).div_ceil(BLOCK).max(1)
+    }
+
+    /// The folder it is in, without the slash at the end, and its name.
+    fn place(&self) -> (&str, &str) {
+        self.path.rsplit_once('/').expect("a path begins with a slash")
+    }
 }
 
 /// Bytes with values at fixed places.
@@ -74,6 +99,9 @@ struct Shape {
     groups: u64,
     /// The blocks that hold the list of groups.
     list_blocks: u64,
+    /// The blocks and the number of what the caller has put in.
+    entry_blocks: u64,
+    entries: u64,
 }
 
 impl Shape {
@@ -90,20 +118,29 @@ impl Shape {
 
     /// How many blocks of a group are taken from the start.
     fn used(&self, group: u64) -> u64 {
-        let first = if group == 0 { 1 + LOST_AND_FOUND_BLOCKS + JOURNAL_BLOCKS } else { 0 };
+        let first = if group == 0 { 1 + LOST_AND_FOUND_BLOCKS + JOURNAL_BLOCKS + self.entry_blocks } else { 0 };
         self.content(group) - group * GROUP_BLOCKS + first
+    }
+
+    /// How many files a group has.
+    fn files(&self, group: u64) -> u64 {
+        if group == 0 { USED_INODES + self.entries } else { 0 }
     }
 }
 
-/// Writes an empty file system of `size` bytes, a multiple of [`GROUP`]. `out` has to read as zeros
-/// wherever this writes nothing, as a new file does.
+/// Writes a file system of `size` bytes, a multiple of [`GROUP`], with a few things in it. `out` has to read as
+/// zeros wherever this writes nothing, as a new file does.
 ///
 /// # Panics
-/// If `size` is no such number, or above 16 TB.
-pub fn ext4(out: &mut (impl Write + Seek), size: u64, identity: &Identity) -> Result<()> {
+/// If `size` is no such number, or above 16 TB, or if the entries are more than a few or in no folder.
+pub fn ext4(out: &mut (impl Write + Seek), size: u64, identity: &Identity, entries: &[Entry]) -> Result<()> {
     assert!(size != 0 && size.is_multiple_of(GROUP) && size <= 1 << 44, "{size} bytes make no file system");
     let groups = size / GROUP;
-    let shape = Shape { groups, list_blocks: (groups * 32).div_ceil(BLOCK) };
+    let entry_blocks = entries.iter().map(Entry::blocks).sum();
+    // They share the first blocks of the table with the reserved ones, and the first group with the journal.
+    const FIRST_INODES: u64 = 2 * BLOCK / INODE;
+    assert!(entries.len() as u64 <= FIRST_INODES - USED_INODES && entry_blocks <= 1024, "too much for a new file system");
+    let shape = Shape { groups, list_blocks: (groups * 32).div_ceil(BLOCK), entry_blocks, entries: entries.len() as u64 };
     let mut write = |block: u64, data: &[u8]| -> Result<()> {
         out.seek(SeekFrom::Start(block * BLOCK))?;
         out.write_all(data)
@@ -113,7 +150,14 @@ pub fn ext4(out: &mut (impl Write + Seek), size: u64, identity: &Identity) -> Re
     let (lost_and_found, journal) = (root + 1, root + 1 + LOST_AND_FOUND_BLOCKS);
     const FOLDER: u64 = 0o040000;
     const FILE: u64 = 0o100000;
-    let journal_inode = inode(FILE | 0o600, 1, journal, JOURNAL_BLOCKS, identity.now);
+    let journal_inode = inode(FILE | 0o600, 1, journal, JOURNAL_BLOCKS * BLOCK, identity.now);
+    let is_folder = |entry: &Entry| entry.content.is_none();
+    // What is in a folder, by its path without the slash at the end.
+    let inside = |folder: &str| {
+        let numbered = entries.iter().zip(USED_INODES + 1..);
+        numbered.filter(|(entry, _)| entry.place().0 == folder).map(|(entry, number)| (number, entry.place().1, is_folder(entry))).collect::<Vec<_>>()
+    };
+    let folders = |content: &[(u64, &str, bool)]| content.iter().filter(|(_, _, folder)| *folder).count() as u64;
 
     let mut list = Record::new(shape.list_blocks * BLOCK);
     for group in 0..groups {
@@ -122,21 +166,42 @@ pub fn ext4(out: &mut (impl Write + Seek), size: u64, identity: &Identity) -> Re
         list.u32(at + 4, maps + 1);
         list.u32(at + 8, maps + 2);
         list.u16(at + 12, GROUP_BLOCKS - shape.used(group));
-        list.u16(at + 14, GROUP_INODES - if group == 0 { USED_INODES } else { 0 });
-        list.u16(at + 16, if group == 0 { 2 } else { 0 });
+        list.u16(at + 14, GROUP_INODES - shape.files(group));
+        list.u16(at + 16, if group == 0 { 2 + entries.iter().filter(|entry| is_folder(entry)).count() as u64 } else { 0 });
         write(maps, &map(shape.used(group), GROUP_BLOCKS))?;
-        write(maps + 1, &map(if group == 0 { USED_INODES } else { 0 }, GROUP_INODES))?;
+        write(maps + 1, &map(shape.files(group), GROUP_INODES))?;
     }
 
     let table = shape.maps(0) + 2;
-    let mut first_inodes = Record::new(BLOCK);
+    let mut first_inodes = Record::new(FIRST_INODES * INODE);
+    let mut in_root = inside("");
+    in_root.insert(0, (LOST_AND_FOUND, "lost+found", true));
     let mut place = |number: u64, inode: &Record| first_inodes.put(((number - 1) * INODE) as usize, &inode.0);
-    place(ROOT, &inode(FOLDER | 0o755, 3, root, 1, identity.now));
+    place(ROOT, &inode(FOLDER | 0o755, 2 + folders(&in_root), root, BLOCK, identity.now));
     place(JOURNAL, &journal_inode);
-    place(LOST_AND_FOUND, &inode(FOLDER | 0o700, 2, lost_and_found, LOST_AND_FOUND_BLOCKS, identity.now));
+    place(LOST_AND_FOUND, &inode(FOLDER | 0o700, 2, lost_and_found, LOST_AND_FOUND_BLOCKS * BLOCK, identity.now));
+    let mut start = journal + JOURNAL_BLOCKS;
+    for (entry, number) in entries.iter().zip(USED_INODES + 1..) {
+        let (above, _) = entry.place();
+        let parent = entries.iter().position(|other| other.path == above && is_folder(other)).map(|at| USED_INODES + 1 + at as u64);
+        let parent = parent.filter(|parent| *parent < number).or(above.is_empty().then_some(ROOT)).expect("its folder comes first");
+        let (kind, links, size) = match entry.content {
+            Some(content) => (FILE, 1, content.len() as u64),
+            None => (FOLDER, 2 + folders(&inside(entry.path)), BLOCK),
+        };
+        let mut inode = inode(kind | u64::from(entry.mode), links, start, size, identity.now);
+        inode.u16(0x02, entry.user.into());
+        inode.u16(0x18, entry.group.into());
+        place(number, &inode);
+        match entry.content {
+            Some(content) => write(start, content)?,
+            None => write(start, &folder(number, parent, &inside(entry.path)))?,
+        }
+        start += entry.blocks();
+    }
     write(table, &first_inodes.0)?;
-    write(root, &folder(ROOT, ROOT, Some((LOST_AND_FOUND, b"lost+found"))))?;
-    write(lost_and_found, &folder(LOST_AND_FOUND, ROOT, None))?;
+    write(root, &folder(ROOT, ROOT, &in_root))?;
+    write(lost_and_found, &folder(LOST_AND_FOUND, ROOT, &[]))?;
     for block in 1..LOST_AND_FOUND_BLOCKS {
         let mut empty = Record::new(BLOCK);
         empty.u16(4, BLOCK);
@@ -165,11 +230,12 @@ fn map(used: u64, size: u64) -> Vec<u8> {
     bits
 }
 
-/// A file or folder whose content is one stretch of blocks.
-fn inode(mode: u64, links: u64, start: u64, blocks: u64, now: u32) -> Record {
+/// A file or folder of `size` bytes, whose content is one stretch of blocks.
+fn inode(mode: u64, links: u64, start: u64, size: u64, now: u32) -> Record {
+    let blocks = size.div_ceil(BLOCK).max(1);
     let mut inode = Record::new(INODE);
     inode.u16(0x00, mode);
-    inode.u32(0x04, blocks * BLOCK);
+    inode.u32(0x04, size);
     for time in [0x08, 0x0C, 0x10, 0x90] {
         inode.u32(time, u64::from(now));
     }
@@ -188,19 +254,18 @@ fn inode(mode: u64, links: u64, start: u64, blocks: u64, now: u32) -> Record {
     inode
 }
 
-/// The first block of a folder, with at most one thing in it.
-fn folder(own: u64, parent: u64, content: Option<(u64, &[u8])>) -> Vec<u8> {
-    let entries: Vec<(u64, &[u8])> = [(own, &b"."[..]), (parent, b"..")].into_iter().chain(content).collect();
+/// The first block of a folder: the number and the name of each thing in it, and whether that is a folder too.
+fn folder(own: u64, parent: u64, content: &[(u64, &str, bool)]) -> Vec<u8> {
+    let entries = [&[(own, ".", true), (parent, "..", true)], content].concat();
     let mut block = Record::new(BLOCK);
     let mut at = 0;
-    for (index, (inode, name)) in entries.iter().enumerate() {
+    for (index, (inode, name, is_folder)) in entries.iter().enumerate() {
         // The last entry takes the rest of the block.
         let size = if index + 1 == entries.len() { BLOCK as usize - at } else { (8 + name.len()).next_multiple_of(4) };
         block.u32(at, *inode);
         block.u16(at + 4, size as u64);
-        const FOLDER: u8 = 2;
-        block.put(at + 6, &[name.len() as u8, FOLDER]);
-        block.put(at + 8, name);
+        block.put(at + 6, &[name.len() as u8, if *is_folder { 2 } else { 1 }]);
+        block.put(at + 8, name.as_bytes());
         at += size;
     }
     block.0
@@ -225,7 +290,7 @@ fn superblock(shape: &Shape, group: u64, journal: &Record, identity: &Identity) 
     wide(0x00, shape.groups * GROUP_INODES);
     wide(0x04, blocks);
     wide(0x0C, blocks - used);
-    wide(0x10, shape.groups * GROUP_INODES - USED_INODES);
+    wide(0x10, shape.groups * GROUP_INODES - shape.files(0));
     // Blocks of 1024 << 2 bytes, for data and for allocation.
     wide(0x18, 2);
     wide(0x1C, 2);
@@ -277,8 +342,39 @@ mod tests {
     use std::io::Cursor;
 
     use super::*;
+    use crate::ext4::{BufferDisk, Ext4Volume, OpenOptions, crc16};
 
     const IDENTITY: Identity = Identity { uuid: *b"0123456789abcdef", hash_seed: *b"fedcba9876543210", now: 1_700_000_000 };
+
+    const ENTRIES: [Entry; 4] = [
+        Entry { path: "/misc", mode: 0o1771, user: 1000, group: 9998, content: None },
+        Entry { path: "/misc/keys", mode: 0o750, user: 1000, group: 2000, content: None },
+        Entry { path: "/misc/keys/mine", mode: 0o640, user: 1000, group: 2000, content: Some(&[7; 5000]) },
+        Entry { path: "/empty", mode: 0o644, user: 0, group: 0, content: Some(b"") },
+    ];
+
+    /// The other half of this crate that knows ext4 reads what is made here, once it does not see the features
+    /// that it leaves to Linux.
+    #[test]
+    fn what_is_put_in_can_be_read() {
+        let mut disk = Cursor::new(vec![0u8; GROUP as usize]);
+        ext4(&mut disk, GROUP, &IDENTITY, &ENTRIES).unwrap();
+        let mut disk = disk.into_inner();
+        disk[1024 + 0x5C] &= !0x4;
+        disk[1024 + 0x64] |= 0x10;
+        let mut sum = crc16(0xFFFF, &IDENTITY.uuid);
+        sum = crc16(crc16(sum, &0u32.to_le_bytes()), &disk[BLOCK as usize..][..0x1E]);
+        disk[BLOCK as usize + 0x1E..][..2].copy_from_slice(&sum.to_le_bytes());
+        let mut volume = Ext4Volume::open(BufferDisk::new(&mut disk), OpenOptions::default()).unwrap();
+        assert_eq!(volume.read_file("/misc/keys/mine").unwrap(), [7; 5000]);
+        assert_eq!(volume.read_file("/empty").unwrap(), b"");
+        let names: Vec<_> = volume.read_dir("/misc").unwrap().into_iter().map(|entry| entry.name).collect();
+        assert_eq!(names, [".", "..", "keys"]);
+        // The journal lies in a reserved file, which the check does not look at.
+        let problems = volume.verify().unwrap().problems;
+        let others: Vec<_> = problems.iter().filter(|problem| !problem.contains("owned by nothing")).collect();
+        assert!(others.is_empty(), "{others:?}");
+    }
 
     #[test]
     fn copies_are_where_linux_looks_for_them() {
@@ -291,7 +387,7 @@ mod tests {
     #[test]
     fn every_count_agrees_with_the_maps() {
         let mut disk = Cursor::new(vec![0u8; 4 * GROUP as usize]);
-        ext4(&mut disk, 4 * GROUP, &IDENTITY).unwrap();
+        ext4(&mut disk, 4 * GROUP, &IDENTITY, &ENTRIES).unwrap();
         let disk = disk.into_inner();
         assert_eq!(disk.len() as u64, 4 * GROUP, "nothing was written beyond the end");
         let number = |at: u64, size: usize| {

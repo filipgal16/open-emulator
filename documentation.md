@@ -39,7 +39,7 @@ Three layers:
    which is Google's SDK emulator driven natively on Windows, with our own ROM built from Google's stock
    image.
 3. **`open-vmm`** (`crates/oe-vmm`, `oe-whp`, `oe-gfxstream`): our own virtual PC, meant to replace
-   Google's emulator. The app can run Android 14 on it, if that is switched on in Settings.
+   Google's emulator. The app runs Android on it, if that is switched on in Settings.
 
 The app was an Electron/TypeScript program that drove the emulator through WSL until version 0.2.
 Version 0.3.0 is a rewrite in Rust. The WSL engine was dropped; only the native Windows engine
@@ -473,9 +473,9 @@ checks a built ROM against its recipe. `cargo xtask wallpaper <out>` renders the
 ## open-vmm
 
 `open-vmm` is our own virtual PC, being built to replace Google's emulator.
-[`design/own-emulator.md`](design/own-emulator.md) is the plan and says how far it is. The app uses it for
-Android 14 when "open-emulator's own engine" is on in Settings (`oe-engine`'s `sdk_engine/own.rs`). A phone on it
-is separate from the one on Google's emulator.
+[`design/own-emulator.md`](design/own-emulator.md) is the plan and says how far it is. The app uses it
+when "open-emulator's own engine" is on in Settings (`oe-engine`'s `sdk_engine/own.rs`). A phone on it is separate
+from the one on Google's emulator.
 
 - **`crates/oe-whp`** is the Windows Hypervisor Platform behind a safe interface: a partition, its memory
   and its processors.
@@ -486,8 +486,8 @@ is separate from the one on Google's emulator.
 - **`crates/oe-gfxstream`** is Google's `gfxstream`, the library that turns Android's drawing commands into
   OpenGL calls on the PC, behind a safe interface.
 
-It starts Google's Android 14 image, with a shell of Android's on the serial port, which is the window you
-start it from:
+It starts Google's images of Android 14 and Android 11, and ours made from them, with a shell of Android's on the
+serial port, which is the window you start it from:
 
 ```bash
 cargo run --release -p oe-vmm -- --android <image folder> --data <folder for this device> --log log.txt \
@@ -507,6 +507,7 @@ cargo run -p oe-vmm -- --kernel <image folder>/kernel-ranchu \
 With `--adb-port 5555`, adb finds Android by itself and calls it `emulator-5554`. Only programs on this PC
 reach that port, but every one of them does: Google's images for developers do not ask adb for its key,
 in Google's emulator either. For an image that asks, pass yours with `--adb-key adbkey.pub`.
+That is the Play Store image of Android 11. It gets the key when its phone is made, so a new key needs a new phone.
 
 **Picture.** Android's drawing library writes its commands into memory that it shares with `gfxstream`
 (`goldfish::shared`); fences (`goldfish::fences`) tell it when a picture is done. `gfxstream` draws on the
@@ -533,6 +534,11 @@ named pipe `\\.\pipe\<name>`, which is open to programs of the same Windows user
 `stop` ends it like a pulled plug. `oe-vmm`'s `control` module describes them; `oe-engine`'s `open_vmm` is the
 app's side.
 
+**Android 11** is older than some of what we have for Android 14, so it gets something else in three places. Its
+settings are on the kernel's command line. Its programs reach us, and adb reaches it, through the emulator's old
+"pipe" (`goldfish::pipe`), because its Linux knows no sockets between a machine and its host. And its sound card is
+an Intel one (`hda`). `android::Ready::old` is what decides.
+
 **Services.** On a phone, some of Android's programs talk to hardware. In Google's images they call the
 emulator by name, through sockets or pipes: for the sensors, the settings, the camera and more. `services`
 answers them.
@@ -546,11 +552,11 @@ The microphone hears only silence.
 `open-vmm --help` lists the options. `--trace` says what the guest asked for that the machine does not
 have, which is where to look when a guest stops.
 
-`cargo test -p oe-vmm` starts both: that kernel with a small program of ours, and Android three times. It
-also compares our picture with the one Android takes of itself. It looks for the image and the library in
-`../emulator-data/sdk`, or takes the kernel that `OPEN_VMM_KERNEL` names and the folders that
-`OPEN_VMM_IMAGE` and `OPEN_VMM_GRAPHICS` name, and skips itself where one is missing or there is no
-hypervisor.
+`cargo test -p oe-vmm` starts both: that kernel with a small program of ours, Android 14 three times, and Android
+11 once. It also compares our picture with the one Android takes of itself. It looks for the images and the library
+in `../emulator-data/sdk`, or takes the kernel that `OPEN_VMM_KERNEL` names and the folders that `OPEN_VMM_IMAGE`,
+`OPEN_VMM_OLD_IMAGE` (Android 11) and `OPEN_VMM_GRAPHICS` name, and skips itself where one is missing or there is
+no hypervisor.
 
 ---
 

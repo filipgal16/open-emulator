@@ -166,6 +166,11 @@ pub enum Channel {
     Own(String),
 }
 
+/// Where adb keeps the public half of its key, once it has run.
+fn adb_key() -> Option<PathBuf> {
+    Some(PathBuf::from(std::env::var_os("USERPROFILE")?).join(".android").join("adbkey.pub"))
+}
+
 /// What the emulator has said that a start acts on, or explains itself with.
 #[derive(Default)]
 struct Said {
@@ -761,7 +766,7 @@ impl SdkEngine {
         }
 
         let launch = if own::is_ours(&avd_name) {
-            self.launch_own(&profile, recipe.as_ref(), &tuning)?
+            self.launch_own(&profile, recipe.as_ref(), &tuning, on_log.clone()).await?
         } else {
             self.launch_google(&profile, recipe.as_ref(), &tuning, cold, on_log.clone()).await?
         };
@@ -944,8 +949,7 @@ impl SdkEngine {
         // adb on Windows always keeps its key pair in the user's profile (it ignores every
         // variable), and the emulator hands the guest the public half from its own home. Without
         // a copy there, Android never trusts adb, which then sees the device `offline` for good.
-        if let Some(profile) = std::env::var_os("USERPROFILE") {
-            let key = PathBuf::from(profile).join(".android").join("adbkey.pub");
+        if let Some(key) = adb_key() {
             if let Err(error) = std::fs::copy(&key, emulator_home.join("adbkey.pub")) {
                 self.log(&format!("Android may refuse adb: its key {} could not be copied ({error})", key.display()));
             }

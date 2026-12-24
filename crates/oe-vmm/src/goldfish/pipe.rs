@@ -5,12 +5,14 @@
 //! page of memory for its current command. The guest fills in the page and writes the channel's number to a
 //! register. When that write is over, so is the command.
 //!
-//! When there is nothing to read yet, the guest asks to be told. We then put the channel on a list and raise
-//! the interrupt, and the guest fetches the list.
+//! When there is nothing to read yet, or no room to write, the guest asks to be told. We then put the channel on
+//! a list and raise the interrupt, and the guest fetches the list.
 
 use std::collections::{HashMap, VecDeque};
+use std::sync::mpsc::{Receiver, Sender, channel};
+use std::sync::{Arc, Mutex};
 
-use crate::bus::Device;
+use crate::bus::{self, Device};
 use crate::memory::{GuestMemory, OutOfRange};
 use crate::services::{Directory, Reception, Service};
 
@@ -80,6 +82,8 @@ struct Channel {
     unread: VecDeque<u8>,
     /// The guest wants to know when there is something to read.
     reader_waits: bool,
+    /// And this one, when there is room to write.
+    writer_waits: bool,
 }
 
 impl Channel {
@@ -101,6 +105,9 @@ impl Channel {
 
     /// The guest writes.
     fn hear(&mut self, memory: &GuestMemory) -> Result<i32, OutOfRange> {
+        if !self.has_room() {
+            return Ok(NOT_YET);
+        }
         let mut data = Vec::new();
         for (address, size) in self.buffers(memory)? {
             let start = data.len();
@@ -122,8 +129,26 @@ impl Channel {
         Ok(data.len() as i32)
     }
 
+    fn has_room(&self) -> bool {
+        self.service.as_ref().is_none_or(Service::has_room)
+    }
+
+    /// Asks the service whether it has anything to say by itself, once the guest has read all it said before.
+    fn ask(&mut self) {
+        if self.unread.is_empty()
+            && let Some(service) = &mut self.service
+        {
+            let mut message = Vec::new();
+            if !service.say(&mut message) {
+                self.service = None;
+            }
+            self.unread = message.into();
+        }
+    }
+
     /// The guest reads.
     fn say(&mut self, memory: &GuestMemory) -> Result<i32, OutOfRange> {
+        self.ask();
         if self.unread.is_empty() {
             // Nothing more ever comes from a service that has hung up: that is the end.
             return Ok(if self.service.is_some() { NOT_YET } else { 0 });
@@ -151,20 +176,65 @@ pub struct Pipe {
     list_room: u32,
     /// Where it says which page a new channel has.
     opening: u64,
+    /// Takes the numbers of channels whose services have something to say, or room again.
+    wakes: Sender<u32>,
 }
 
 impl Pipe {
     /// `line` is the device's interrupt.
-    pub fn new(memory: GuestMemory, services: Directory, line: Box<dyn Fn(bool) + Send>) -> Self {
-        let (channels, listed) = (HashMap::new(), VecDeque::new());
-        Self { memory, services, line, channels, listed, list: 0, list_room: 0, opening: 0 }
+    fn new(memory: GuestMemory, services: Directory, line: Box<dyn Fn(bool) + Send>) -> (Self, Receiver<u32>) {
+        let (channels, listed, (wakes, woken)) = (HashMap::new(), VecDeque::new(), channel());
+        (Self { memory, services, line, channels, listed, list: 0, list_room: 0, opening: 0, wakes }, woken)
+    }
+
+    /// Makes the device, with a thread that hears its services.
+    pub fn start(memory: GuestMemory, services: Directory, line: Box<dyn Fn(bool) + Send>) -> std::io::Result<Arc<Mutex<Self>>> {
+        let (pipe, woken) = Self::new(memory, services, line);
+        let pipe = Arc::new(Mutex::new(pipe));
+        let weak = Arc::downgrade(&pipe);
+        std::thread::Builder::new().name("pipe".to_string()).spawn(move || {
+            while let Ok(id) = woken.recv()
+                && let Some(pipe) = weak.upgrade()
+            {
+                bus::lock(&*pipe).woken(id);
+            }
+        })?;
+        Ok(pipe)
+    }
+
+    /// The service of a channel has something to say, or room again.
+    fn woken(&mut self, id: u32) {
+        // The channel may be gone, or be another one by now, which does no harm.
+        if let Some(channel) = self.channels.get_mut(&id) {
+            channel.ask();
+            self.tell(id);
+        }
+    }
+
+    /// Puts a channel on the list if the guest waits for something that is now so.
+    fn tell(&mut self, id: u32) {
+        let Some(channel) = self.channels.get_mut(&id) else { return };
+        let closed = channel.service.is_none();
+        let reads = channel.reader_waits && (closed || !channel.unread.is_empty());
+        let writes = channel.writer_waits && (closed || channel.has_room());
+        let mut because = 0;
+        if reads {
+            channel.reader_waits = false;
+            because |= if channel.unread.is_empty() { 0 } else { BECAUSE_READ };
+        }
+        if writes {
+            channel.writer_waits = false;
+            because |= BECAUSE_WRITE;
+        }
+        if reads || writes {
+            self.put_on_list(id, because | if closed { BECAUSE_HUNG_UP } else { 0 });
+        }
     }
 
     /// Does the command on the page of channel `id`.
     fn command(&mut self, id: u32) -> Result<(), OutOfRange> {
         let Some(channel) = self.channels.get_mut(&id) else { return self.open(id) };
         let (memory, page) = (&self.memory, channel.page);
-        let mut because = 0;
         let result = match memory.read_u32(page)? {
             command::CLOSE => {
                 self.channels.remove(&id);
@@ -172,9 +242,10 @@ impl Pipe {
                 0
             }
             command::POLL => {
-                channel.reader_waits = channel.unread.is_empty();
-                let (readable, open) = (!channel.unread.is_empty(), channel.service.is_some());
-                [(readable, CAN_READ), (open, CAN_WRITE), (!open, HUNG_UP)].iter().filter(|(is, _)| *is).map(|(_, bit)| bit).sum()
+                channel.ask();
+                let (readable, open, room) = (!channel.unread.is_empty(), channel.service.is_some(), channel.has_room());
+                (channel.reader_waits, channel.writer_waits) = (!readable, !room);
+                [(readable, CAN_READ), (open && room, CAN_WRITE), (!open, HUNG_UP)].iter().filter(|(is, _)| *is).map(|(_, bit)| bit).sum()
             }
             order @ (command::WRITE | command::READ) => {
                 let result = if order == command::WRITE { channel.hear(memory) } else { channel.say(memory) };
@@ -184,7 +255,7 @@ impl Pipe {
                 result
             }
             command::WAKE_ON_WRITE => {
-                because = BECAUSE_WRITE;
+                channel.writer_waits = true;
                 0
             }
             command::WAKE_ON_READ => {
@@ -194,18 +265,7 @@ impl Pipe {
             _ => INVALID,
         };
         self.memory.write(page + RESULT, &result.to_le_bytes())?;
-        if let Some(channel) = self.channels.get_mut(&id) {
-            if channel.service.is_none() {
-                because |= BECAUSE_HUNG_UP;
-            }
-            if channel.reader_waits && !channel.unread.is_empty() {
-                because |= BECAUSE_READ;
-            }
-            if because != 0 && (channel.reader_waits || because & BECAUSE_WRITE != 0) {
-                channel.reader_waits = false;
-                self.put_on_list(id, because);
-            }
-        }
+        self.tell(id);
         Ok(())
     }
 
@@ -216,8 +276,13 @@ impl Pipe {
             if buffers > BUFFERS_MOST || self.channels.len() >= CHANNELS_MOST {
                 return self.memory.write(page + RESULT, &INVALID.to_le_bytes());
             }
-            let service = Some(Reception::new(self.services.clone()));
-            let channel = Channel { page, buffers, service, unread: VecDeque::new(), reader_waits: false };
+            let mut service = Reception::new(self.services.clone());
+            let wakes = self.wakes.clone();
+            service.attach(Arc::new(move || {
+                let _ = wakes.send(id);
+            }));
+            let (service, unread) = (Some(service), VecDeque::new());
+            let channel = Channel { page, buffers, service, unread, reader_waits: false, writer_waits: false };
             self.channels.insert(id, channel);
             self.memory.write(page + RESULT, &0i32.to_le_bytes())?;
         }
@@ -317,6 +382,7 @@ mod tests {
         device: Pipe,
         memory: GuestMemory,
         up: Arc<AtomicBool>,
+        woken: Receiver<u32>,
     }
 
     impl Driver {
@@ -324,14 +390,14 @@ mod tests {
             let (memory, up) = (GuestMemory::new(1 << 20), Arc::new(AtomicBool::new(false)));
             let services: Directory = Arc::new(|name| (name == "echo").then(|| Box::new(Echo) as Box<dyn Service>));
             let line = up.clone();
-            let mut device = Pipe::new(memory.clone(), services, Box::new(move |on| line.store(on, Ordering::Relaxed)));
+            let (mut device, woken) = Pipe::new(memory.clone(), services, Box::new(move |on| line.store(on, Ordering::Relaxed)));
             for (register, value) in [(VERSION, 4), (LIST_HIGH, 0), (LIST_LOW, LIST as u32), (LIST_ROOM, 64), (OPENING_LOW, OPENING as u32)] {
                 device.write(register, &value.to_le_bytes());
             }
             let mut version = [0; 4];
             device.read(VERSION, &mut version);
             assert_eq!(u32::from_le_bytes(version), OUR_VERSION);
-            Self { device, memory, up }
+            Self { device, memory, up, woken }
         }
 
         fn command(&mut self, id: u32, command: u32) -> i32 {
@@ -463,5 +529,74 @@ mod tests {
         driver.memory.write(OPENING, &u64::MAX.to_le_bytes()).unwrap();
         driver.device.write(COMMAND, &7u32.to_le_bytes());
         assert!(!driver.device.channels.contains_key(&7));
+    }
+
+    /// Says what others give it, and has room only when they say so.
+    struct Door {
+        words: std::sync::mpsc::Receiver<&'static [u8]>,
+        open: Arc<AtomicBool>,
+        wake: Arc<Mutex<Option<crate::services::Wake>>>,
+    }
+
+    impl Service for Door {
+        fn hear(&mut self, _: &[u8], _: &mut Vec<u8>) -> bool {
+            true
+        }
+
+        fn attach(&mut self, wake: crate::services::Wake) {
+            *self.wake.lock().unwrap() = Some(wake);
+        }
+
+        fn say(&mut self, message: &mut Vec<u8>) -> bool {
+            match self.words.try_recv() {
+                Ok(word) => message.extend(word),
+                Err(problem) => return problem == std::sync::mpsc::TryRecvError::Empty,
+            }
+            true
+        }
+
+        fn has_room(&self) -> bool {
+            self.open.load(Ordering::Relaxed)
+        }
+    }
+
+    #[test]
+    fn a_service_speaks_unasked_and_makes_the_guest_wait() {
+        let (say, words) = channel::<&'static [u8]>();
+        let (open, wake) = (Arc::new(AtomicBool::new(true)), Arc::new(Mutex::new(None)));
+        let door = Mutex::new(Some(Door { words, open: open.clone(), wake: wake.clone() }));
+        let mut driver = Driver::new();
+        driver.device.services = Arc::new(move |_| door.lock().unwrap().take().map(|door| Box::new(door) as Box<dyn Service>));
+        driver.open(3);
+        assert_eq!(driver.write(3, b"door!!\0"), 7);
+        let ring = || wake.lock().unwrap().as_ref().unwrap()();
+        assert_eq!(driver.transfer(3, command::READ, 7, 1), NOT_YET);
+        assert_eq!(driver.command(3, command::WAKE_ON_READ), 0);
+        assert_eq!(driver.list(), []);
+        say.send(b"news").unwrap();
+        ring();
+        let id = driver.woken.try_recv().unwrap();
+        driver.device.woken(id);
+        assert!(driver.up.load(Ordering::Relaxed));
+        assert_eq!(driver.list(), [(3, BECAUSE_READ)]);
+        assert_eq!(driver.transfer(3, command::READ, 7, 1), 4);
+
+        // No room: the guest is told to wait, and then that it may go on.
+        open.store(false, Ordering::Relaxed);
+        assert_eq!((driver.write(3, b"more"), driver.command(3, command::POLL)), (NOT_YET, 0));
+        assert_eq!(driver.command(3, command::WAKE_ON_WRITE), 0);
+        assert_eq!(driver.list(), []);
+        open.store(true, Ordering::Relaxed);
+        driver.device.woken(3);
+        assert_eq!(driver.list(), [(3, BECAUSE_WRITE)]);
+        assert_eq!(driver.write(3, b"more"), 4);
+
+        // The service hangs up while the guest waits for its next word.
+        assert_eq!(driver.command(3, command::WAKE_ON_READ), 0);
+        drop(say);
+        driver.device.woken(3);
+        assert_eq!(driver.list(), [(3, BECAUSE_HUNG_UP)]);
+        assert_eq!(driver.transfer(3, command::READ, 7, 1), 0);
+        driver.device.woken(9);
     }
 }
