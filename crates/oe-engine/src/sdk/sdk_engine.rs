@@ -865,6 +865,7 @@ impl SdkEngine {
         }
         if own::is_ours(&avd_name) {
             self.join_wifi(&serial).await;
+            self.set_time_zone(&serial).await;
         }
         Ok(Attempt::Done(ok(vec![format!("adb_device={serial}"), "boot_completed=1".into()])))
     }

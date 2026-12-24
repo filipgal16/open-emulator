@@ -14,6 +14,7 @@ use windows_sys::Win32::NetworkManagement::IpHelper::{FIXED_INFO_W2KSP1, GetNetw
 use windows_sys::Win32::Storage::FileSystem::{GetDiskFreeSpaceExW, GetShortPathNameW};
 use windows_sys::Win32::System::IO::DeviceIoControl;
 use windows_sys::Win32::System::Ioctl::FSCTL_SET_SPARSE;
+use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryExW, LOAD_LIBRARY_SEARCH_SYSTEM32};
 use windows_sys::Win32::System::Registry::{RegCloseKey, RegOpenKeyExW, HKEY, HKEY_LOCAL_MACHINE, KEY_READ};
 use windows_sys::Win32::System::Services::{
     CloseServiceHandle, OpenSCManagerW, OpenServiceW, QueryServiceStatus, SC_MANAGER_CONNECT, SERVICE_QUERY_STATUS,
@@ -74,6 +75,27 @@ pub fn name_server() -> Option<std::net::Ipv4Addr> {
     let info = unsafe { &*buffer.as_ptr().cast::<FIXED_INFO_W2KSP1>() };
     let text: Vec<u8> = info.DnsServerList.IpAddress.String.iter().map(|c| *c as u8).take_while(|c| *c != 0).collect();
     std::str::from_utf8(&text).ok()?.parse().ok().filter(|address: &std::net::Ipv4Addr| !address.is_unspecified())
+}
+
+/// The PC's time zone by the name the rest of the world has for it, such as `Europe/Warsaw`. Windows' own names
+/// are others. The library that knows both is newer than Windows 10 itself, so nothing else may depend on it.
+pub fn time_zone() -> Option<String> {
+    // SAFETY: the library comes from Windows' own folder and stays loaded.
+    let ask = unsafe {
+        let library = LoadLibraryExW(wide("icuin.dll").as_ptr(), std::ptr::null_mut(), LOAD_LIBRARY_SEARCH_SYSTEM32);
+        if library.is_null() {
+            return None;
+        }
+        GetProcAddress(library, c"ucal_getDefaultTimeZone".as_ptr().cast())?
+    };
+    // SAFETY: this is how the function is declared.
+    let ask: unsafe extern "C" fn(*mut u16, i32, *mut i32) -> i32 = unsafe { std::mem::transmute(ask) };
+    let (mut name, mut error) = ([0u16; 128], 0);
+    // SAFETY: the buffer is as long as the call is told.
+    let length = unsafe { ask(name.as_mut_ptr(), name.len() as i32, &mut error) };
+    // Above zero is an error; below, a warning.
+    let name = name.get(..usize::try_from(length).ok()?).filter(|_| error <= 0)?;
+    String::from_utf16(name).ok().filter(|name| !name.is_empty() && name != "Etc/Unknown")
 }
 
 /// Lets a file have holes: stretches that were never written read as zeros and take no space.
@@ -292,6 +314,13 @@ pub fn is_service_running(name: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_time_zone_has_the_name_android_knows_it_by() {
+        let zone = time_zone().expect("Windows knows its time zone");
+        assert!(zone == "UTC" || zone.contains('/'), "{zone}");
+        assert!(!zone.contains(' '), "Windows' own names are words with spaces: {zone}");
+    }
 
     #[test]
     fn a_folder_name_beyond_ascii_is_replaced_by_its_short_one() {

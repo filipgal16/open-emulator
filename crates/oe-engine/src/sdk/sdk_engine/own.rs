@@ -73,6 +73,17 @@ impl SdkEngine {
         }
     }
 
+    /// Has Android show the PC's time, unless somebody has chosen a time zone in Android itself. Phones learn it
+    /// from the phone network, which our machine does not have.
+    pub(super) async fn set_time_zone(&self, serial: &str) {
+        let Some(zone) = time_zone() else { return };
+        let command = format!("[ \"$(settings get global auto_time_zone)\" = 0 ] || cmd alarm set-timezone {zone}");
+        let set = self.adb().shell(serial, &command, Arc::new(|_, _| {}), Duration::from_secs(20)).await;
+        if !set.is_ok_and(|set| set.success()) {
+            self.log(&format!("Android could not be told the time zone, {zone}"));
+        }
+    }
+
     /// The name of this profile's phone, on the machine where it is running now, else on the one chosen in
     /// Settings. So a change of that setting leaves a running phone where it is.
     pub(super) fn phone_name(&self, profile: &GuestProfile) -> String {
@@ -179,6 +190,18 @@ impl SdkEngine {
         if !wait_for_machine_exit(machine.pid, Duration::from_secs(5)).await && !end_process(machine.pid) {
             self.log(&format!("could not end the process {}", machine.pid));
         }
+    }
+}
+
+/// The PC's time zone, as Android names it.
+fn time_zone() -> Option<String> {
+    #[cfg(windows)]
+    {
+        oe_win::system::time_zone()
+    }
+    #[cfg(not(windows))]
+    {
+        None
     }
 }
 

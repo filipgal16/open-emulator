@@ -534,7 +534,8 @@ The app switches both this and the sound on.
 have a driver for that, which sends every frame to us (`virtio::wifi`), and we play the access point
 (`net::wifi`). Behind it is a router that is also this PC (10.0.2.2, so Android reaches programs that listen
 on `localhost`) and a name server (10.0.2.3) that passes questions on to the PC's own. From there on they are
-ordinary connections of the program (`net`).
+ordinary connections of the program (`net`). There is no phone network, from which phones learn the time zone,
+so the app tells Android the PC's after each start.
 
 **Touches and keys.** With `--control <name>` the machine has a touch screen and a keyboard, and listens on the
 named pipe `\\.\pipe\<name>`, which is open to programs of the same Windows user only. An order is a line of text:
