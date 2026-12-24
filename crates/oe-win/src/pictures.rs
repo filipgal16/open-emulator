@@ -217,6 +217,8 @@ pub struct Picture<'a> {
 /// The side that looks at them. There can be one at a time.
 pub struct Viewer {
     memory: Memory,
+    /// Nothing has been looked at yet.
+    is_new: bool,
 }
 
 impl Viewer {
@@ -238,13 +240,19 @@ impl Viewer {
             return Err(ErrorKind::InvalidData.into());
         }
         (memory.width, memory.height) = (width, height);
-        Ok(Self { memory })
+        Ok(Self { memory, is_new: true })
     }
 
-    /// Waits for a picture that has not been seen, for at most this long.
+    /// Waits for a picture that has not been seen, for at most this long. The first time, one that only the
+    /// viewer before this one has seen will do: while the screen stands still, no other comes.
     pub fn next(&mut self, patience: Duration) -> Option<Picture<'_>> {
         let start = Instant::now();
+        let is_first = std::mem::take(&mut self.is_new);
         while self.memory.head().state.load(Ordering::Acquire) & NEW == 0 {
+            let seen = index((self.memory.head().state.load(Ordering::Acquire) & VIEWED) >> VIEWED.trailing_zeros());
+            if is_first && self.memory.head().numbers[seen as usize].load(Ordering::Relaxed) != 0 {
+                return Some(self.look_at(seen));
+            }
             // The event may still be set from a picture that was seen without waiting. Then this goes round again.
             let left = patience.saturating_sub(start.elapsed()).as_millis();
             // SAFETY: the event is open.
@@ -258,12 +266,17 @@ impl Viewer {
         let shift = VIEWED.trailing_zeros();
         let change = |state| Some((state & VIEWED) >> shift | (state & THIRD) << shift);
         let (Ok(before) | Err(before)) = head.state.fetch_update(Ordering::AcqRel, Ordering::Acquire, change);
-        let next = index(before & THIRD);
+        Some(self.look_at(index(before & THIRD)))
+    }
+
+    /// The picture with this index, which has to be the viewer's.
+    fn look_at(&mut self, index: u32) -> Picture<'_> {
         let (width, height) = (self.memory.width, self.memory.height);
-        let (start, size) = self.memory.picture(next);
+        let (start, size) = self.memory.picture(index);
         // SAFETY: this picture is ours until the next call, which cannot happen while this is borrowed.
         let pixels = unsafe { std::slice::from_raw_parts(start, size) };
-        Some(Picture { width, height, number: head.numbers[next as usize].load(Ordering::Relaxed), pixels })
+        let number = self.memory.head().numbers[index as usize].load(Ordering::Relaxed);
+        Picture { width, height, number, pixels }
     }
 }
 
@@ -298,6 +311,12 @@ mod tests {
         maker.finish();
         let mut viewer = Viewer::open(&name).unwrap();
         assert_eq!(viewer.next(Duration::ZERO).unwrap().pixels, [6; 24]);
+        assert!(viewer.next(Duration::ZERO).is_none());
+        // And if nothing has changed since, it gets the same picture, once.
+        drop(viewer);
+        let mut viewer = Viewer::open(&name).unwrap();
+        assert_eq!(viewer.next(Duration::ZERO).unwrap().pixels, [6; 24]);
+        assert!(viewer.next(Duration::ZERO).is_none());
         drop((viewer, maker));
         assert!(Viewer::open(&name).is_err(), "gone with the last of the two");
     }

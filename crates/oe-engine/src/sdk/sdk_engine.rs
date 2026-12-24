@@ -6,6 +6,7 @@
 //! restore that hung, per-AVD state, and a stop that waits while the emulator saves its snapshot.
 
 use std::collections::HashMap;
+use std::ffi::OsString;
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
@@ -24,7 +25,7 @@ use crate::env_file::{load_device, load_profile, DeviceIdentity, GuestProfile};
 use crate::host::{tune_for_host, GuestTuning, HostFacts, TuningOverrides};
 use crate::input::text_command;
 use crate::layout::{avd_dir, avd_state, snapshot_dir, system_image_path, SdkLayout};
-use crate::process::{spawn_detached, ProcessRunner, RunOptions};
+use crate::process::{spawn_detached, DetachedProcess, ProcessRunner, RunOptions};
 use crate::quote::posix_quote;
 use crate::rom_profile::{recipe_for_profile, rom_params};
 use crate::sdk::adb::Adb;
@@ -32,9 +33,11 @@ use crate::sdk::adb_wire::ShellSession;
 use crate::sdk::avd::{avd_exists, create_avd, sync_advanced_features, CreateAvdInput};
 use crate::sdk::avd_config::{apply_avd_config, avd_config_overrides, emulator_args, AvdConfigInput, EmulatorArgsInput};
 use crate::sdk::find_process::{find_qemu_pids, find_qemu_pids_blocking, is_emulator_process};
-use crate::sdk::running;
+use crate::sdk::{open_vmm, running};
 use crate::sdk::provision::{provision_guest, ProvisionInput, QUICK_BOOT_SNAPSHOT};
 use crate::{err, fail, CommandResult, LogHandler, LogStream, Result};
+
+mod own;
 
 /// Quick Boot's own snapshot name.
 ///
@@ -104,6 +107,8 @@ pub struct SdkEngineOptions {
     /// True shows the emulator's own window, toolbar and all. False, the default, runs it with no
     /// window and its screen served over gRPC, for the app to draw Android itself.
     pub own_window: Option<Live<bool>>,
+    /// True runs Android on our own machine, `open-vmm`, where that can. It counts from the next start.
+    pub own_machine: Option<Live<bool>>,
     pub on_log: Option<Arc<dyn Fn(&str) + Send + Sync>>,
 }
 
@@ -139,6 +144,26 @@ enum Attempt {
     Done(CommandResult),
     /// The restore came to nothing and its snapshot is gone: boot again, from scratch.
     RetryCold,
+}
+
+/// A machine that has just been started, and may be about to boot.
+struct Launch {
+    began: Instant,
+    process: DetachedProcess,
+    /// Whether it is meant to come back from its snapshot.
+    restoring: bool,
+    /// Why Android has to be prepared once it is up, if it has to be.
+    provisioning_due: Option<&'static str>,
+    said: Arc<Mutex<Said>>,
+}
+
+/// Where a running phone's picture comes from, and where its input goes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Channel {
+    /// The gRPC service of Google's emulator.
+    Grpc { port: u16, token: Option<String> },
+    /// Our own machine, by its name.
+    Own(String),
 }
 
 /// What the emulator has said that a start acts on, or explains itself with.
@@ -199,9 +224,13 @@ impl SdkEngine {
 
     // ── Configuration ────────────────────────────────────────────────────────────────────────
 
+    /// The profile that commands go to. The phone it names is the one on the machine that runs it: Google's
+    /// emulator and [our own](own) keep their phones apart.
     pub fn profile(&self) -> Result<GuestProfile> {
         let name = self.state().profile_name.clone();
-        load_profile(&self.shared.options.android_root, name.as_deref().unwrap_or("openemu"))
+        let mut profile = load_profile(&self.shared.options.android_root, name.as_deref().unwrap_or("openemu"))?;
+        profile.avd_name = self.phone_name(&profile);
+        Ok(profile)
     }
 
     /// The identity the guest reports as, with the user's interface size laid over its panel.
@@ -284,6 +313,9 @@ impl SdkEngine {
     /// the launcher's, and the launcher dies with this app's stdio pipes while QEMU keeps running
     /// the guest. A hit is written back so the next poll is a file read again.
     pub async fn running_pid(&self, avd_name: &str) -> Option<u32> {
+        if own::is_ours(avd_name) {
+            return open_vmm::find(&self.machine_name(avd_name)).await.map(|machine| machine.pid);
+        }
         if let Some(pid) = self.known_pid(avd_name) {
             return Some(pid);
         }
@@ -296,6 +328,9 @@ impl SdkEngine {
 
     /// [`Self::running_pid`] for a caller on a worker thread: the ROM build asks it.
     fn running_pid_blocking(&self, avd_name: &str) -> Option<u32> {
+        if own::is_ours(avd_name) {
+            return tokio::runtime::Handle::current().block_on(self.running_pid(avd_name));
+        }
         if let Some(pid) = self.known_pid(avd_name) {
             return Some(pid);
         }
@@ -313,7 +348,10 @@ impl SdkEngine {
 
     /// adb's serial for the emulator running this AVD, from that emulator's own discovery file.
     /// Never the first device adb lists: that can be any emulator on the machine. See [`running`].
-    fn own_serial(&self, avd_name: &str) -> Option<String> {
+    async fn own_serial(&self, avd_name: &str) -> Option<String> {
+        if own::is_ours(avd_name) {
+            return open_vmm::find(&self.machine_name(avd_name)).await?.serial();
+        }
         running::find(&avd_dir(self.layout(), avd_name), Some(&self.emulator_home()))?.serial()
     }
 
@@ -322,9 +360,13 @@ impl SdkEngine {
         let deadline = Instant::now() + timeout;
         self.adb().start_server(crate::no_log()).await;
         loop {
-            if let Some(serial) = self.own_serial(avd_name) {
+            if let Some(serial) = self.own_serial(avd_name).await {
                 if self.adb().is_device(&serial).await {
                     return Some(serial);
+                }
+                // Google's emulator tells adb about itself. Ours leaves that to us.
+                if let Some(port) = serial.strip_prefix("emulator-").and_then(|port| port.parse::<u16>().ok()).filter(|_| own::is_ours(avd_name)) {
+                    self.adb().announce(port + 1).await;
                 }
             }
             if Instant::now() >= deadline {
@@ -430,7 +472,8 @@ impl SdkEngine {
                 return Ok(());
             }
             engine.log(&format!("building {}: {}", recipe.display_name, state.reason));
-            let is_running = || engine.running_pid_blocking(&avd_name).is_some();
+            // Google's emulator and our own machine use the same image, and only one of them has this name.
+            let is_running = || engine.running_pid_blocking(&avd_name).is_some() || engine.other_machine_runs(&avd_name);
             let log_line = |line: &str| on_log(LogStream::Stdout, line);
             build_rom(&BuildOptions {
                 sdk_root: layout.sdk_root.clone(),
@@ -717,103 +760,27 @@ impl SdkEngine {
             return done_failing(format!("the {} system image is not downloaded yet", profile.name));
         }
 
-        // A start that just threw away a stale snapshot provisions again once booted, so the update
-        // costs one slow start rather than turning every later one into a cold boot. All of these
-        // run before `sync_avd_config`, which decides from the snapshot's presence whether to point
-        // the AVD at it, and before the marker they clear is looked at.
-        let rom_changed = match &recipe {
-            Some(recipe) => self.forget_stale_rom(&avd_name, recipe)?,
-            None => false,
+        let launch = if own::is_ours(&avd_name) {
+            self.launch_own(&profile, recipe.as_ref(), &tuning)?
+        } else {
+            self.launch_google(&profile, recipe.as_ref(), &tuning, cold, on_log.clone()).await?
         };
-        let features_changed = self.sync_features(&avd_name)?;
-        let hardware_changed = self.forget_other_hardware(&profile, &tuning)?;
-        self.forget_deleted_device(&avd_name)?;
-        let provisioning_due = self.provisioning_due(&avd_name, rom_changed, features_changed, hardware_changed);
-
-        self.sync_avd_config(&profile, &tuning)?;
-
-        let has_snapshot = self.has_snapshot(&avd_name);
-        let use_snapshot = !cold && has_snapshot && tuning.accel;
-        if use_snapshot {
-            self.mend_snapshot(&avd_name);
-        }
-        let device = self.device()?;
-        let args = emulator_args(&EmulatorArgsInput {
-            avd_name: &avd_name,
-            tuning: &tuning,
-            device: &device,
-            use_snapshot: use_snapshot.then_some(SNAPSHOT),
-            // Provisioning is here to replace the snapshot.
-            keep_snapshot: has_snapshot && !self.state().provisioning,
-            headless: !self.shared.options.windowed,
-            writable_system: false,
-            native_display: (!self.shared.options.own_window.as_ref().is_some_and(|own| own()))
-                .then(crate::grpc::free_port)
-                .flatten(),
-        });
-
-        self.log(&format!(
-            "starting emulator ({}, gpu={}, accel={})",
-            if use_snapshot { "snapshot" } else { "cold" },
-            tuning.gpu_mode.name(),
-            if tuning.accel { "on" } else { "off" }
-        ));
-
-        // The emulator registers with adb at spawn. If the server is not already listening on
-        // 5037, it logs "Unable to connect to adb daemon" and the serial stays `offline` forever.
-        self.adb().start_server(on_log.clone()).await;
-
-        let said = Arc::new(Mutex::new(Said::default()));
-        let (heard, forward, engine) = (said.clone(), on_log.clone(), self.clone());
-        let watch: LogHandler = Arc::new(move |stream, line| {
-            let mut heard = heard.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-            // Only said, not acted on. The emulator boots from scratch by itself and saves a new
-            // snapshot as it closes; ending it to do the same from here would be two boots, and
-            // would leave the snapshot it refused to be refused again by the next start.
-            if is_snapshot_refusal(line) && !std::mem::replace(&mut heard.refused_snapshot, true) {
-                engine.log("the emulator would not load the snapshot: it is booting from scratch, and saves a new one as it closes");
-            }
-            if let Some(error) = emulator_error(line) {
-                heard.error = Some(error.to_owned());
-            }
-            drop(heard);
-            forward(stream, line);
-        });
+        let Launch { began, process: launched, restoring: use_snapshot, provisioning_due, said } = launch;
         // Why the emulator closed, in its own words where it gave any.
         let closed = |before: &str| {
-            let why = said.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).error.clone();
+            let why = match own::is_ours(&avd_name) {
+                true => self.last_words(&avd_name),
+                false => said.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).error.clone(),
+            };
             done_failing(format!("the emulator closed before {before}{}", why.map(|why| format!(": {why}")).unwrap_or_default()))
         };
-        let layout = self.layout();
-        let options = RunOptions::args(&args)
-            .env("ANDROID_SDK_ROOT", &layout.sdk_root)
-            .env("ANDROID_HOME", &layout.sdk_root)
-            .env("ANDROID_AVD_HOME", &layout.avd_home)
-            // Its settings and crash reports: beside the AVDs, not in the user's profile.
-            .env("ANDROID_EMULATOR_HOME", self.emulator_home())
-            .on_log(watch);
-        // The emulator does not create its home: without it, it cannot write the discovery
-        // file the app reads the gRPC address from, and quietly falls back to the profile.
-        let emulator_home = self.emulator_home();
-        let _ = std::fs::create_dir_all(&emulator_home);
-        // adb on Windows always keeps its key pair in the user's profile (it ignores every
-        // variable), and the emulator hands the guest the public half from its own home. Without
-        // a copy there, Android never trusts adb, which then sees the device `offline` for good.
-        if let Some(profile) = std::env::var_os("USERPROFILE") {
-            let key = PathBuf::from(profile).join(".android").join("adbkey.pub");
-            if let Err(error) = std::fs::copy(&key, emulator_home.join("adbkey.pub")) {
-                self.log(&format!("Android may refuse adb: its key {} could not be copied ({error})", key.display()));
-            }
-        }
-        let began = Instant::now();
-        let launched = spawn_detached(&emulator, options)?;
         let pid = launched.pid;
         {
             let mut state = self.state();
             state.emulator = Some(launched.child);
             state.emulator_pid = pid;
         }
-        if let Some(pid) = pid {
+        if let Some(pid) = pid.filter(|_| !own::is_ours(&avd_name)) {
             self.record_pid(&avd_name, pid);
         }
 
@@ -846,8 +813,10 @@ impl SdkEngine {
 
         // Swap the launcher's pid for QEMU's. The launcher does not survive this app; QEMU does,
         // and it is QEMU that the next app instance has to find, adopt, and embed.
-        if let Some(qemu) = self.own_qemu(&avd_name, &find_qemu_pids(&avd_name).await) {
-            self.record_pid(&avd_name, qemu);
+        if !own::is_ours(&avd_name) {
+            if let Some(qemu) = self.own_qemu(&avd_name, &find_qemu_pids(&avd_name).await) {
+                self.record_pid(&avd_name, qemu);
+            }
         }
 
         loop {
@@ -889,7 +858,99 @@ impl SdkEngine {
                 self.log(&format!("provisioning failed: {}", provisioned.stderr.join(" ")));
             }
         }
+        if own::is_ours(&avd_name) {
+            self.join_wifi(&serial).await;
+        }
         Ok(Attempt::Done(ok(vec![format!("adb_device={serial}"), "boot_completed=1".into()])))
+    }
+
+    /// Starts Google's emulator for this profile's AVD, brought up to date with what is about to run on it.
+    async fn launch_google(&self, profile: &GuestProfile, recipe: Option<&RomRecipe>, tuning: &GuestTuning, cold: bool, on_log: LogHandler) -> Result<Launch> {
+        let avd_name = profile.avd_name.clone();
+        // A start that just threw away a stale snapshot provisions again once booted, so the update
+        // costs one slow start rather than turning every later one into a cold boot. All of these
+        // run before `sync_avd_config`, which decides from the snapshot's presence whether to point
+        // the AVD at it, and before the marker they clear is looked at.
+        let rom_changed = match recipe {
+            Some(recipe) => self.forget_stale_rom(&avd_name, recipe)?,
+            None => false,
+        };
+        let features_changed = self.sync_features(&avd_name)?;
+        let hardware_changed = self.forget_other_hardware(profile, tuning)?;
+        self.forget_deleted_device(&avd_name)?;
+        let provisioning_due = self.provisioning_due(&avd_name, rom_changed, features_changed, hardware_changed);
+
+        self.sync_avd_config(profile, tuning)?;
+
+        let has_snapshot = self.has_snapshot(&avd_name);
+        let use_snapshot = !cold && has_snapshot && tuning.accel;
+        if use_snapshot {
+            self.mend_snapshot(&avd_name);
+        }
+        let device = self.device()?;
+        let args = emulator_args(&EmulatorArgsInput {
+            avd_name: &avd_name,
+            tuning,
+            device: &device,
+            use_snapshot: use_snapshot.then_some(SNAPSHOT),
+            // Provisioning is here to replace the snapshot.
+            keep_snapshot: has_snapshot && !self.state().provisioning,
+            headless: !self.shared.options.windowed,
+            writable_system: false,
+            native_display: (!self.shared.options.own_window.as_ref().is_some_and(|own| own()))
+                .then(crate::grpc::free_port)
+                .flatten(),
+        });
+
+        self.log(&format!(
+            "starting emulator ({}, gpu={}, accel={})",
+            if use_snapshot { "snapshot" } else { "cold" },
+            tuning.gpu_mode.name(),
+            if tuning.accel { "on" } else { "off" }
+        ));
+
+        // The emulator registers with adb at spawn. If the server is not already listening on
+        // 5037, it logs "Unable to connect to adb daemon" and the serial stays `offline` forever.
+        self.adb().start_server(on_log.clone()).await;
+
+        let said = Arc::new(Mutex::new(Said::default()));
+        let (heard, forward, engine) = (said.clone(), on_log, self.clone());
+        let watch: LogHandler = Arc::new(move |stream, line| {
+            let mut heard = heard.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            // Only said, not acted on. The emulator boots from scratch by itself and saves a new
+            // snapshot as it closes; ending it to do the same from here would be two boots, and
+            // would leave the snapshot it refused to be refused again by the next start.
+            if is_snapshot_refusal(line) && !std::mem::replace(&mut heard.refused_snapshot, true) {
+                engine.log("the emulator would not load the snapshot: it is booting from scratch, and saves a new one as it closes");
+            }
+            if let Some(error) = emulator_error(line) {
+                heard.error = Some(error.to_owned());
+            }
+            drop(heard);
+            forward(stream, line);
+        });
+        let layout = self.layout();
+        let options = RunOptions::args(&args)
+            .env("ANDROID_SDK_ROOT", &layout.sdk_root)
+            .env("ANDROID_HOME", &layout.sdk_root)
+            .env("ANDROID_AVD_HOME", &layout.avd_home)
+            // Its settings and crash reports: beside the AVDs, not in the user's profile.
+            .env("ANDROID_EMULATOR_HOME", self.emulator_home())
+            .on_log(watch);
+        // The emulator does not create its home: without it, it cannot write the discovery
+        // file the app reads the gRPC address from, and quietly falls back to the profile.
+        let emulator_home = self.emulator_home();
+        let _ = std::fs::create_dir_all(&emulator_home);
+        // adb on Windows always keeps its key pair in the user's profile (it ignores every
+        // variable), and the emulator hands the guest the public half from its own home. Without
+        // a copy there, Android never trusts adb, which then sees the device `offline` for good.
+        if let Some(profile) = std::env::var_os("USERPROFILE") {
+            let key = PathBuf::from(profile).join(".android").join("adbkey.pub");
+            if let Err(error) = std::fs::copy(&key, emulator_home.join("adbkey.pub")) {
+                self.log(&format!("Android may refuse adb: its key {} could not be copied ({error})", key.display()));
+            }
+        }
+        Ok(Launch { began: Instant::now(), process: spawn_detached(&layout.emulator, options)?, restoring: use_snapshot, provisioning_due, said })
     }
 
     /// Closes a guest that did not come back from its snapshot, and drops the snapshot: whatever is
@@ -921,11 +982,26 @@ impl SdkEngine {
             Err(error) => return failed(error.0),
         };
         let avd_name = profile.avd_name;
+        if own::is_ours(&avd_name) {
+            self.stop_own(&avd_name, on_log, grace).await;
+        } else {
+            self.stop_google(&avd_name, on_log, grace).await;
+        }
+        {
+            let mut state = self.state();
+            state.emulator = None;
+            state.emulator_pid = None;
+            state.serial = None;
+        }
+        *self.shared.input.lock().await = None;
+        ok(vec!["emulator=stopped".into()])
+    }
 
+    async fn stop_google(&self, avd_name: &str, on_log: LogHandler, grace: Duration) {
         // Ask first. A hard kill can interrupt qcow2 or snapshot writes still in flight, which is
         // exactly how the warm-boot path used to destroy its own snapshot. Asked by its own serial,
         // looked up afresh: `emu kill` sent to another serial shuts down someone else's emulator.
-        let serial = self.own_serial(&avd_name);
+        let serial = self.own_serial(avd_name).await;
         if let Some(serial) = &serial {
             self.adb().emu_kill(serial, on_log, grace).await;
         }
@@ -943,22 +1019,13 @@ impl SdkEngine {
         // given the same grace a child gets once asked to quit, since ending it at once would
         // interrupt the very writes asking was meant to protect. One this process did start can
         // outlast its launcher too: QEMU is the launcher's child, not this app's.
-        if let Some(pid) = self.running_pid(&avd_name).await {
+        if let Some(pid) = self.running_pid(avd_name).await {
             let gone = serial.is_some() && !had_child && wait_for_pid_exit(pid, grace).await;
             if !gone && !(end_process(pid) && wait_for_pid_exit(pid, Duration::from_secs(5)).await) {
                 self.log(&format!("could not end the emulator process {pid}"));
             }
         }
-
-        {
-            let mut state = self.state();
-            state.emulator = None;
-            state.emulator_pid = None;
-            state.serial = None;
-        }
-        *self.shared.input.lock().await = None;
-        let _ = std::fs::remove_file(self.pid_file(&avd_name));
-        ok(vec!["emulator=stopped".into()])
+        let _ = std::fs::remove_file(self.pid_file(avd_name));
     }
 
     /// Resolves when the emulator just launched has closed: its launcher has exited and there is no
@@ -967,7 +1034,8 @@ impl SdkEngine {
     async fn launch_ended(&self, avd_name: &str) {
         loop {
             tokio::time::sleep(DEVICE_POLL).await;
-            if self.child_has_exited() && self.own_qemu(avd_name, &find_qemu_pids(avd_name).await).is_none() {
+            let left_behind = async { !own::is_ours(avd_name) && self.own_qemu(avd_name, &find_qemu_pids(avd_name).await).is_some() };
+            if self.child_has_exited() && !left_behind.await {
                 return;
             }
         }
@@ -1022,7 +1090,7 @@ impl SdkEngine {
 
         // Only this AVD's own emulator, and only while it runs: any other device adb lists is not
         // this guest, and reporting it as this one is what sends provisioning to the wrong place.
-        let serial = if pid.is_some() { self.own_serial(avd_name) } else { None };
+        let serial = if pid.is_some() { self.own_serial(avd_name).await } else { None };
         self.state().serial = serial.clone();
         lines.push(format!("adb_device={}", serial.as_deref().unwrap_or("none")));
 
@@ -1041,6 +1109,9 @@ impl SdkEngine {
             ));
         }
 
+        if own::is_ours(avd_name) {
+            lines.push("machine=own".into());
+        }
         lines.push(format!("snapshot={SNAPSHOT} present={}", if self.has_snapshot(avd_name) { "yes" } else { "no" }));
         if let Some(recipe) = &recipe {
             if let Some(manifest) = read_manifest(&rom_paths(&self.layout().sdk_root, recipe).image_dir) {
@@ -1082,7 +1153,7 @@ impl SdkEngine {
         // Provisioning rewrites settings and saves a snapshot, so it only ever goes to this AVD's
         // own emulator, checked afresh: started here if it is not running, adopted if it is.
         let known = self.state().serial.clone();
-        let own = self.own_serial(&profile.avd_name);
+        let own = self.own_serial(&profile.avd_name).await;
         if known.is_none() || known != own {
             let started = self.start(on_log.clone(), true).await;
             if !started.success() {
@@ -1104,6 +1175,7 @@ impl SdkEngine {
             serial: &serial,
             profile: &profile,
             accelerated,
+            save_snapshot: !own::is_ours(&profile.avd_name),
             on_log,
             log: &log,
         })
@@ -1130,7 +1202,7 @@ impl SdkEngine {
             return known;
         }
         let avd_name = self.profile().ok()?.avd_name;
-        let found = self.own_serial(&avd_name);
+        let found = self.own_serial(&avd_name).await;
         self.state().serial = found.clone();
         found
     }
@@ -1206,7 +1278,23 @@ impl SdkEngine {
             return None;
         }
         let profile = self.profile().ok()?;
+        // Our own machine has no window.
+        if own::is_ours(&profile.avd_name) {
+            return None;
+        }
         self.running_pid(&profile.avd_name).await
+    }
+
+    /// The way to the picture and the input of the phone that is running. `None` while there is none, or if it has
+    /// a window of its own instead.
+    pub fn channel(&self) -> Option<Channel> {
+        let avd_name = self.profile().ok()?.avd_name;
+        if own::is_ours(&avd_name) {
+            let name = self.machine_name(&avd_name);
+            return open_vmm::is_running(&name).then_some(Channel::Own(name));
+        }
+        let (port, token) = crate::grpc::discover(&avd_dir(self.layout(), &avd_name), Some(&self.emulator_home()))?;
+        Some(Channel::Grpc { port, token })
     }
 
     /// One PNG of the guest's screen, for the mirror. Outside the command queue on purpose.
@@ -1319,12 +1407,12 @@ mod tests {
     use super::*;
     use crate::layout::avd_state;
 
-    fn android_root() -> PathBuf {
+    pub(super) fn android_root() -> PathBuf {
         Path::new(env!("CARGO_MANIFEST_DIR")).join("../../android")
     }
 
     #[derive(Default, Clone)]
-    struct Settings {
+    pub(super) struct Settings {
         device: Option<&'static str>,
         cores: Option<f64>,
         ram_mb: Option<f64>,
@@ -1335,7 +1423,7 @@ mod tests {
         SdkEngine::new(options_in(dir, settings))
     }
 
-    fn options_in(dir: &Path, settings: Settings) -> SdkEngineOptions {
+    pub(super) fn options_in(dir: &Path, settings: Settings) -> SdkEngineOptions {
         let device = settings.device.unwrap_or("generic");
         SdkEngineOptions {
             layout: SdkLayout::new(dir),
@@ -1348,6 +1436,7 @@ mod tests {
             acceleration_known: None,
             windowed: true,
             own_window: None,
+            own_machine: None,
             on_log: None,
         }
     }
@@ -1378,7 +1467,7 @@ mod tests {
         load_profile(&android_root(), "openemu").unwrap()
     }
 
-    fn compat() -> GuestProfile {
+    pub(super) fn compat() -> GuestProfile {
         load_profile(&android_root(), "openemu-compat").unwrap()
     }
 

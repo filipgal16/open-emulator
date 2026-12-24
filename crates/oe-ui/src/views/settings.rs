@@ -32,6 +32,7 @@ pub fn view(app: &App) -> Element<'_, Message> {
     page = page.push(identity(t, state));
     page = page.push(display(app, state));
     page = page.push(performance(app, state));
+    page = page.push(engine(app, state));
     page = page.push(storage(app, state));
     page = page.push(antivirus(app));
     page = page.push(updates(app));
@@ -143,6 +144,27 @@ fn display<'a>(app: &'a App, state: &'a SettingsState) -> Element<'a, Message> {
                 t,
                 "Opens Android in the emulator's own window, with its toolbar down the side, instead of inside this one. \
                  Takes effect the next time you start the device.",
+            ),
+        ],
+    )
+}
+
+fn engine<'a>(app: &'a App, state: &'a SettingsState) -> Element<'a, Message> {
+    let t = app.tokens;
+    block(
+        t,
+        "Engine",
+        column![
+            toggler(state.settings.own_machine)
+                .label("Run Android 14 on open-emulator's own engine (experimental)")
+                .size(18)
+                .text_size(theme::TEXT_SM)
+                .on_toggle(Message::SetOwnMachine),
+            quiet(
+                t,
+                "Replaces Google's emulator with our own. It is a separate phone: apps and data from the other one are \
+                 not on it, and are there again when you switch back. It has no sound yet, and starts from scratch each \
+                 time. Takes effect the next time you start the device.",
             ),
         ],
     )

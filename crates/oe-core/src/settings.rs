@@ -80,6 +80,8 @@ pub struct Settings {
     /// Let the emulator show its own window, toolbar and all, instead of keeping it hidden and
     /// showing Android inside ours. Off by default.
     pub emulator_window: bool,
+    /// Run Android 14 on our own machine, `open-vmm`, instead of Google's emulator. Off while it is being tried out.
+    pub own_machine: bool,
 }
 
 /// The ranges the controls offer. A hand-edited file is clamped to a little more, not refused.
@@ -123,6 +125,7 @@ pub fn sanitize(raw: &Value) -> Settings {
         ram_mb: clamp_number(field("ramMb"), 1024, 16_384),
         density: clamp_number(field("density"), 120, 640),
         emulator_window: field("emulatorWindow").and_then(Value::as_bool).unwrap_or(false),
+        own_machine: field("ownMachine").and_then(Value::as_bool).unwrap_or(false),
     }
 }
 
@@ -314,6 +317,8 @@ mod tests {
         assert!(!sanitize(&json!({})).emulator_window, "off by default");
         assert!(!sanitize(&json!({ "emulatorWindow": "yes" })).emulator_window, "only a real true switches it on");
         assert!(sanitize(&json!({ "emulatorWindow": true })).emulator_window);
+        assert!(!sanitize(&json!({})).own_machine, "off until it is as good");
+        assert!(sanitize(&json!({ "ownMachine": true })).own_machine);
     }
 
     #[test]

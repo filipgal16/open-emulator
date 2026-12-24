@@ -59,6 +59,7 @@ fn copy(kind: Idle, device: &DeviceState) -> String {
         Idle::Idle => "A real Android phone in one window. The first start prepares the device and can take a few minutes.".into(),
         Idle::Starting if !device.provisioned => FIRST_RUN.into(),
         Idle::Starting if device.snapshot => "Coming back from a snapshot. This is usually quick.".into(),
+        Idle::Starting if device.own_machine => "This takes about half a minute.".into(),
         Idle::Starting => "The first boot can take up to a minute. Later starts resume from a snapshot.".into(),
         Idle::Booting if device.provisioned => "Android is up. Waiting for it to finish booting. This can take a minute the first time.".into(),
         Idle::Booting => FIRST_RUN.into(),
@@ -70,6 +71,7 @@ fn copy(kind: Idle, device: &DeviceState) -> String {
 /// The fine print under the buttons.
 fn fine_print(kind: Idle, device: &DeviceState) -> Option<&'static str> {
     match kind {
+        Idle::Idle if device.provisioned && device.own_machine => None,
         Idle::Idle if device.provisioned => Some("Starts come back from a snapshot when there is one, usually in seconds."),
         Idle::Idle => Some("You can browse Apps and the Store while the device is prepared."),
         _ => None,

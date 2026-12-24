@@ -17,7 +17,7 @@ use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver, UnboundedSender};
 use tokio::sync::oneshot;
 
 use crate::keymap::Point;
-use crate::macros::{Injector, Input, Macro, Recorder};
+use crate::macros::{Injector, Input, Macro, Recorder, Turn};
 
 /// Fingers held down are sent again this often: the emulator lifts one nobody updated for 120 s.
 const KEEP_ALIVE: Duration = Duration::from_secs(60);
@@ -35,8 +35,8 @@ pub enum Action {
     Text(String),
     /// One of the device's buttons: "KEYCODE_BACK".
     Button(String),
-    /// A wheel turn, 120 a click; positive scrolls up.
-    Wheel(i32),
+    /// A wheel turn, 120 a click, with the pointer here; positive scrolls up.
+    Wheel(i32, (i32, i32)),
     /// Lifts every finger whose id is in the range, wherever it was last sent.
     Lift(i32, i32),
     /// Waits, inside the queue, so what comes after waits with it.
@@ -166,8 +166,8 @@ impl Injector for InputPump {
         self.replay(Action::Button(code));
         Box::pin(async { true })
     }
-    fn wheel(&self, dy: i32) -> BoxFuture<'_, bool> {
-        self.replay(Action::Wheel(dy));
+    fn wheel(&self, turn: Turn) -> BoxFuture<'_, bool> {
+        self.replay(Action::Wheel(turn.dy, turn.at));
         Box::pin(async { true })
     }
 }
@@ -255,7 +255,10 @@ async fn execute(
             Action::Key(name) => injector.key(name.clone()).await,
             Action::Text(text) => injector.text(text.clone()).await,
             Action::Button(code) => injector.button(code.clone()).await,
-            Action::Wheel(dy) => injector.wheel(*dy).await,
+            Action::Wheel(dy, at) => {
+                let size = state().size.unwrap_or_default();
+                injector.wheel(Turn { dy: *dy, at: *at, size }).await
+            }
             Action::Connect => true,
             Action::Lift(..) | Action::Pause(_) => unreachable!("turned into touches or returned above"),
         };
@@ -295,7 +298,7 @@ async fn execute(
         Action::Key(name) => recorder.record(Input::Key { name }),
         Action::Text(text) => recorder.record(Input::Text { text }),
         Action::Button(code) => recorder.record(Input::Button { code }),
-        Action::Wheel(dy) => recorder.record(Input::Wheel { dy }),
+        Action::Wheel(dy, at) => recorder.record(Input::Wheel { dy, at: size.map(|size| Point::of_pixel(at.0 as f32, at.1 as f32, size)) }),
         Action::Connect | Action::Lift(..) | Action::Pause(_) => {}
     }
 }
@@ -339,8 +342,8 @@ mod tests {
         fn button(&self, code: String) -> BoxFuture<'_, bool> {
             self.note(format!("button {code}"))
         }
-        fn wheel(&self, dy: i32) -> BoxFuture<'_, bool> {
-            self.note(format!("wheel {dy}"))
+        fn wheel(&self, turn: Turn) -> BoxFuture<'_, bool> {
+            self.note(format!("wheel {}", turn.dy))
         }
     }
 
@@ -390,10 +393,10 @@ mod tests {
     async fn a_new_guest_gets_a_new_connection_and_a_refusal_is_retried_once_on_a_fresh_one() {
         let guest = Arc::new(Guest::default());
         let (pump, connections) = pump_to(&guest);
-        pump.send(Action::Wheel(-120));
+        pump.send(Action::Wheel(-120, (1, 1)));
         pump.flush().await;
         pump.reset();
-        pump.send(Action::Wheel(120));
+        pump.send(Action::Wheel(120, (1, 1)));
         pump.flush().await;
         assert_eq!(connections.load(Ordering::SeqCst), 2);
         guest.refuse.store(true, Ordering::SeqCst);

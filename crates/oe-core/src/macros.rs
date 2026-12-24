@@ -31,7 +31,12 @@ pub enum Input {
     /// One of the device's own buttons: "KEYCODE_BACK".
     Button { code: String },
     /// A wheel turn, 120 a click; positive scrolls up.
-    Wheel { dy: i32 },
+    /// `at` is where the pointer was; recordings from before 0.6 do not say.
+    Wheel {
+        dy: i32,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        at: Option<Point>,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -154,13 +159,23 @@ impl Recorder {
     }
 }
 
+/// A turn of the mouse wheel.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Turn {
+    /// 120 a click; positive scrolls up.
+    pub dy: i32,
+    /// Where the pointer is, in pixels of a picture of this size.
+    pub at: (i32, i32),
+    pub size: (u32, u32),
+}
+
 /// Where played-back input goes: Android.
 pub trait Injector: Send + Sync {
     fn touch(&self, touches: Vec<TouchPoint>) -> BoxFuture<'_, bool>;
     fn key(&self, name: String) -> BoxFuture<'_, bool>;
     fn text(&self, text: String) -> BoxFuture<'_, bool>;
     fn button(&self, code: String) -> BoxFuture<'_, bool>;
-    fn wheel(&self, dy: i32) -> BoxFuture<'_, bool>;
+    fn wheel(&self, turn: Turn) -> BoxFuture<'_, bool>;
 }
 
 /// The fingers a playback has down, so a stop can lift them.
@@ -212,8 +227,9 @@ pub async fn play(recorded: &Macro, size: (u32, u32), injector: &dyn Injector, h
                 Input::Button { code } => {
                     injector.button(code.clone()).await;
                 }
-                Input::Wheel { dy } => {
-                    injector.wheel(*dy).await;
+                Input::Wheel { dy, at } => {
+                    let at = at.unwrap_or(Point::new(0.5, 0.5)).pixels(size);
+                    injector.wheel(Turn { dy: *dy, at, size }).await;
                 }
             }
         }
@@ -268,8 +284,8 @@ mod tests {
         fn button(&self, code: String) -> BoxFuture<'_, bool> {
             self.push(format!("button {code}"))
         }
-        fn wheel(&self, dy: i32) -> BoxFuture<'_, bool> {
-            self.push(format!("wheel {dy}"))
+        fn wheel(&self, turn: Turn) -> BoxFuture<'_, bool> {
+            self.push(format!("wheel {}@{},{}", turn.dy, turn.at.0, turn.at.1))
         }
     }
 
@@ -295,7 +311,7 @@ mod tests {
         let mut recorder = Recorder::start();
         recorder.record(Input::Text { text: "hi".into() });
         tokio::time::advance(Duration::from_millis(120)).await;
-        recorder.record(Input::Wheel { dy: -120 });
+        recorder.record(Input::Wheel { dy: -120, at: None });
         tokio::time::advance(Duration::from_millis(80)).await;
         recorder.record(Input::Touch { id: 0, at: Point::new(0.5, 0.5), down: true });
         let recorded = recorder.finish("m".into(), "Macro 1".into()).unwrap();

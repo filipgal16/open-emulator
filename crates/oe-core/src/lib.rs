@@ -12,6 +12,7 @@ pub mod input;
 pub mod json_store;
 pub mod keymap;
 pub mod macros;
+pub mod own;
 pub mod settings;
 pub mod update;
 pub mod setup;

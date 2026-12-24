@@ -2,7 +2,7 @@
 //!
 //! Three steps, each runnable on its own:
 //!
-//!   1. `cargo build --release -p oe-ui`: the app, one executable, in cargo's target directory
+//!   1. `cargo build --release -p oe-ui -p oe-vmm`: the app and its virtual PC, in cargo's target directory
 //!      (asked of cargo, since `CARGO_TARGET_DIR` or a cargo config can move it off `target\`).
 //!   2. Stage it beside what it reads at run time: `android\` (profiles, devices, the AVD config
 //!      template) and the licence files: the same subset of `android\` the Electron build shipped.
@@ -36,9 +36,9 @@ pub fn run(args: &[String]) -> Result<(), String> {
     if !skip_build {
         build_release(&root)?;
     }
-    let exe = release_exe(&root)?;
+    let release = release_folder(&root)?;
     let stage = dist.join("app");
-    stage_app(&exe, &root, &stage)?;
+    stage_app(&release, &root, &stage)?;
     println!("staged the app in {}", stage.display());
     if stage_only {
         return Ok(());
@@ -56,7 +56,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
 fn build_release(root: &Path) -> Result<(), String> {
     let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
     let status = Command::new(cargo)
-        .args(["build", "--release", "-p", "oe-ui"])
+        .args(["build", "--release", "-p", "oe-ui", "-p", "oe-vmm"])
         .current_dir(root)
         .status()
         .map_err(|e| format!("could not run cargo: {e}"))?;
@@ -65,7 +65,7 @@ fn build_release(root: &Path) -> Result<(), String> {
 
 /// Where the release build is. Asked of cargo rather than assumed to be `target\release`: with
 /// the target directory moved elsewhere, that folder can hold an old build, which would ship.
-fn release_exe(root: &Path) -> Result<PathBuf, String> {
+fn release_folder(root: &Path) -> Result<PathBuf, String> {
     let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
     let output = Command::new(cargo)
         .args(["metadata", "--format-version", "1", "--no-deps"])
@@ -76,7 +76,7 @@ fn release_exe(root: &Path) -> Result<PathBuf, String> {
         return Err("cargo metadata failed".to_owned());
     }
     let target = target_directory(&output.stdout).ok_or("cargo metadata named no target directory")?;
-    Ok(target.join("release").join("open-emulator.exe"))
+    Ok(target.join("release"))
 }
 
 /// The `target_directory` of `cargo metadata`'s answer.
@@ -114,16 +114,21 @@ fn copy_tree(from: &Path, to: &Path, base: &Path) -> Result<(), String> {
     Ok(())
 }
 
-fn stage_app(exe: &Path, root: &Path, stage: &Path) -> Result<(), String> {
-    if !exe.is_file() {
-        return Err(format!("{} is missing: build it first, or drop --skip-build", exe.display()));
+/// The app, and the virtual PC that it starts from its own folder.
+const PROGRAMS: [&str; 2] = ["open-emulator.exe", "open-vmm.exe"];
+
+fn stage_app(release: &Path, root: &Path, stage: &Path) -> Result<(), String> {
+    if let Some(missing) = PROGRAMS.iter().find(|program| !release.join(program).is_file()) {
+        return Err(format!("{missing} is missing in {}: build it first, or drop --skip-build", release.display()));
     }
     if stage.exists() {
         std::fs::remove_dir_all(stage).map_err(|e| format!("could not clear {}: {e}", stage.display()))?;
     }
     let android = stage.join("android");
     std::fs::create_dir_all(&android).map_err(|e| e.to_string())?;
-    std::fs::copy(exe, stage.join("open-emulator.exe")).map_err(|e| format!("could not copy the app: {e}"))?;
+    for program in PROGRAMS {
+        std::fs::copy(release.join(program), stage.join(program)).map_err(|e| format!("could not copy {program}: {e}"))?;
+    }
     copy_tree(&root.join("android"), &android, &root.join("android"))?;
     for name in ["LICENSE", "LICENSING.md", "THIRD-PARTY-NOTICES.md"] {
         let file = root.join(name);

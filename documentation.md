@@ -39,7 +39,7 @@ Three layers:
    which is Google's SDK emulator driven natively on Windows, with our own ROM built from Google's stock
    image.
 3. **`open-vmm`** (`crates/oe-vmm`, `oe-whp`, `oe-gfxstream`): our own virtual PC, meant to replace
-   Google's emulator. Android 14 runs on it, with picture and network.
+   Google's emulator. The app can run Android 14 on it, if that is switched on in Settings.
 
 The app was an Electron/TypeScript program that drove the emulator through WSL until version 0.2.
 Version 0.3.0 is a rewrite in Rust. The WSL engine was dropped; only the native Windows engine
@@ -473,8 +473,9 @@ checks a built ROM against its recipe. `cargo xtask wallpaper <out>` renders the
 ## open-vmm
 
 `open-vmm` is our own virtual PC, being built to replace Google's emulator.
-[`design/own-emulator.md`](design/own-emulator.md) is the plan and says how far it is. The app does not
-use it yet.
+[`design/own-emulator.md`](design/own-emulator.md) is the plan and says how far it is. The app uses it for
+Android 14 when "open-emulator's own engine" is on in Settings (`oe-engine`'s `sdk_engine/own.rs`). A phone on it
+is separate from the one on Google's emulator.
 
 - **`crates/oe-whp`** is the Windows Hypervisor Platform behind a safe interface: a partition, its memory
   and its processors.
@@ -518,6 +519,13 @@ have a driver for that, which sends every frame to us (`virtio::wifi`), and we p
 (`net::wifi`). Behind it is a router that is also this PC (10.0.2.2, so Android reaches programs that listen
 on `localhost`) and a name server (10.0.2.3) that passes questions on to the PC's own. From there on they are
 ordinary connections of the program (`net`).
+
+**Touches and keys.** With `--control <name>` the machine has a touch screen and a keyboard, and listens on the
+named pipe `\\.\pipe\<name>`, which is open to programs of the same Windows user only. An order is a line of text:
+`touch 0 540 960 512` puts finger 0 on the screen (pressure 0 lifts it, and several fingers fit on a line),
+`key GoBack` presses a key, `type` types a text, `state` asks which process it is and where its adb listens, and
+`stop` ends it like a pulled plug. `oe-vmm`'s `control` module describes them; `oe-engine`'s `open_vmm` is the
+app's side.
 
 **Services.** On a phone, some of Android's programs talk to hardware. In Google's images they call the
 emulator by name, through sockets or pipes: for the sensors, the settings, the camera and more. `services`

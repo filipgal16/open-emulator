@@ -3,9 +3,9 @@
 This lists the Rust crates that open-emulator and its tools are built from. It was generated from
 `cargo metadata --format-version 1`: every package in the dependency graph that is not part of this
 workspace, with the version in `Cargo.lock` and the `license` field its authors declared, grouped by
-licence expression and sorted by name. It covers the crates compiled into the app and the developer
-tools (`xtask`, `open-vmm`), including crates only used on other platforms or for building; the
-installer itself contains only what the app links. Regenerate it whenever `Cargo.lock` changes.
+licence expression and sorted by name. It covers the crates compiled into the app, its virtual PC
+(`open-vmm`) and the developer tool (`xtask`), including crates only used on other platforms or for
+building; the installer itself contains only what the first two link. Regenerate it whenever `Cargo.lock` changes.
 
 Where a crate offers a choice (`MIT OR Apache-2.0`), open-emulator uses it under whichever of the
 options permits the use. The full licence texts are in each crate's own source package.

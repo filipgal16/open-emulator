@@ -155,6 +155,7 @@ pub enum Message {
     SetTheme(ThemeChoice),
     SetDevice(DeviceId),
     SetEmulatorWindow(bool),
+    SetOwnMachine(bool),
     SliderCores(f64),
     SliderRam(f64),
     SliderDensity(f64),
@@ -505,9 +506,10 @@ impl App {
         }
     }
 
-    /// Whether the user asked for the emulator's own window instead of Android inside the pane.
+    /// Whether the user asked for the emulator's own window instead of Android inside the pane. Our own machine
+    /// has none.
     pub fn own_window(&self) -> bool {
-        self.settings.state.as_ref().is_some_and(|state| state.settings.emulator_window)
+        !self.device.own_machine && self.settings.state.as_ref().is_some_and(|state| state.settings.emulator_window)
     }
 
     /// Mirrors only when the guest runs but its own window could not be shown in the pane, and
@@ -888,7 +890,10 @@ impl App {
             }
             Message::Wheel(lines) => {
                 let dy = (lines * 120.0).round() as i32;
-                perform(&self.core, move |core| async move { core.wheel(dy).await }, |_| Message::Tick)
+                let Some((x, y)) = self.pointer.filter(|point| self.on_screen(*point)).and_then(|point| self.to_picture(point)) else {
+                    return Task::none();
+                };
+                perform(&self.core, move |core| async move { core.wheel(dy, x, y).await }, |_| Message::Tick)
             }
             Message::Typed(_) => Task::none(),
 
@@ -1087,6 +1092,7 @@ impl App {
             Message::SetTheme(choice) => self.change_settings(move |s| s.theme = choice),
             Message::SetDevice(device) => self.change_settings(move |s| s.device = device),
             Message::SetEmulatorWindow(on) => self.change_settings(move |s| s.emulator_window = on),
+            Message::SetOwnMachine(on) => self.change_settings(move |s| s.own_machine = on),
             Message::SliderCores(value) => {
                 self.settings.cores = Some(value);
                 Task::none()
@@ -1426,17 +1432,23 @@ impl App {
         fitted(pane.width, pane.height, *width as f32, *height as f32).contains(point)
     }
 
-    /// A press and release on the mirrored screen: a tap if it barely moved, a swipe otherwise.
-    /// The pointer as a finger on Android's own display, sent as it happens.
-    fn send_pointer(&self, point: Point, pressed: bool) -> Task<Message> {
-        let (Some((_, width, height)), Some(pane)) = (self.frame.as_ref(), self.pane) else { return Task::none() };
+    /// Where a point of the pane is on the picture, in its pixels.
+    fn to_picture(&self, point: Point) -> Option<(i32, i32)> {
+        let ((_, width, height), pane) = (self.frame.as_ref()?, self.pane?);
         let (width, height) = (*width as f32, *height as f32);
         let fit = fitted(pane.width, pane.height, width, height);
         let x = ((point.x - fit.x) / fit.width * width).clamp(0.0, width - 1.0) as i32;
         let y = ((point.y - fit.y) / fit.height * height).clamp(0.0, height - 1.0) as i32;
+        Some((x, y))
+    }
+
+    /// The pointer as a finger on Android's own display, sent as it happens.
+    fn send_pointer(&self, point: Point, pressed: bool) -> Task<Message> {
+        let Some((x, y)) = self.to_picture(point) else { return Task::none() };
         perform(&self.core, move |core| async move { core.pointer(x, y, pressed).await }, |_| Message::Tick)
     }
 
+    /// A press and release on the mirrored screen: a tap if it barely moved, a swipe otherwise.
     fn on_pointer_up(&mut self) -> Task<Message> {
         let (Some((start, at)), Some(end), Some((_, width, height)), Some(pane)) =
             (self.pressed.take(), self.pointer, self.frame.as_ref().map(|(h, w, ht)| (h.clone(), *w, *ht)), self.pane)

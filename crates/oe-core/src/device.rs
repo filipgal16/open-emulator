@@ -26,6 +26,8 @@ pub struct DeviceState {
     /// Whether this profile's AVD has been prepared, and so can boot from a snapshot.
     pub provisioned: bool,
     pub snapshot: bool,
+    /// Whether it is on our own machine, which has no snapshots and no window, not on Google's emulator.
+    pub own_machine: bool,
     /// True while a start, stop or prepare is in flight: the UI disables its buttons on this.
     pub busy: bool,
     /// Set when the last action failed, so the UI can say what went wrong.
@@ -43,6 +45,7 @@ impl Default for DeviceState {
             boot_completed: false,
             provisioned: false,
             snapshot: false,
+            own_machine: false,
             busy: false,
             error: None,
         }
@@ -60,6 +63,7 @@ pub struct StatusReport {
     pub api: Option<u32>,
     pub boot_completed: bool,
     pub snapshot: Option<bool>,
+    pub own_machine: bool,
     pub provisioned: bool,
 }
 
@@ -85,6 +89,7 @@ pub fn parse_status(lines: &[String]) -> StatusReport {
         },
         boot_completed: get("boot_completed") == Some("1"),
         snapshot: get("snapshot").filter(|s| !s.is_empty()).map(|s| s.contains("present=yes")),
+        own_machine: get("machine") == Some("own"),
         provisioned: get("provisioned_at").is_some(),
         ..StatusReport::default()
     };
@@ -120,6 +125,7 @@ impl DeviceState {
         }
         self.boot_completed = report.boot_completed;
         self.provisioned = report.provisioned;
+        self.own_machine = report.own_machine;
         self
     }
 }
@@ -209,7 +215,8 @@ mod tests {
         let state = DeviceState::default().with_report(&report);
         assert_eq!(state.avd.as_deref(), Some("OpenEmulator_API30_fast"));
         assert_eq!(state.phase, EmuPhase::Running);
-        assert!(state.boot_completed && state.snapshot && state.provisioned);
+        assert!(state.boot_completed && state.snapshot && state.provisioned && !state.own_machine);
+        assert!(parse_status(&lines(&["avd=A_own", "machine=own"])).own_machine);
         assert_eq!((state.android_version.as_deref(), state.api), (Some("11"), Some(30)));
     }
 

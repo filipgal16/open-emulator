@@ -420,7 +420,7 @@ crates/
   oe-ui/            the iced GUI; builds open-emulator.exe
   oe-whp/           the Windows Hypervisor Platform behind a safe interface
   oe-gfxstream/     Google's graphics library behind a safe interface
-  oe-vmm/           our own virtual PC, not used by the app yet; builds open-vmm
+  oe-vmm/           our own virtual PC, switched on in Settings; builds open-vmm
 xtask/              cargo xtask: dist, rom-build, rom-check, wallpaper, icon, bench, ...
 packaging/windows/  installer.nsi, the NSIS installer script
 android/            data the app reads: profiles/, devices/, config/avd_config.ini, apps/

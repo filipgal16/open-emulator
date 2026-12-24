@@ -7,6 +7,7 @@ pub mod avd_config;
 pub mod dependencies;
 pub mod find_process;
 pub mod licenses;
+pub mod open_vmm;
 pub mod provision;
 pub mod repository;
 pub mod running;

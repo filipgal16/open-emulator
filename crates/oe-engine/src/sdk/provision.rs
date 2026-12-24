@@ -87,12 +87,14 @@ pub struct ProvisionInput<'a> {
     pub serial: &'a str,
     pub profile: &'a GuestProfile,
     pub accelerated: bool,
+    /// Whether the machine has snapshots, and wants one of what this makes.
+    pub save_snapshot: bool,
     pub on_log: LogHandler,
     pub log: &'a (dyn Fn(&str) + Send + Sync),
 }
 
 pub async fn provision_guest(input: ProvisionInput<'_>) -> CommandResult {
-    let ProvisionInput { adb, serial, profile, accelerated, on_log, log } = input;
+    let ProvisionInput { adb, serial, profile, accelerated, save_snapshot, on_log, log } = input;
     // Best-effort by design. Several of these are absent on some images (`svc data` on an AOSP
     // build with no telephony), and a missing one is not a reason to fail provisioning.
     let shell = |command: String, timeout: Duration| {
@@ -137,11 +139,13 @@ pub async fn provision_guest(input: ProvisionInput<'_>) -> CommandResult {
 
     shell("input keyevent KEYCODE_HOME".to_owned(), Duration::from_secs(30)).await;
 
-    log("saving the snapshot");
-    let args: Vec<String> = ["emu", "avd", "snapshot", "save", QUICK_BOOT_SNAPSHOT].iter().map(|s| (*s).to_owned()).collect();
-    let saved = adb.exec(serial, &args, on_log.clone(), Duration::from_secs(180)).await;
-    if !saved.as_ref().is_ok_and(CommandResult::success) {
-        return CommandResult::synthetic(1, Vec::new(), vec!["could not save the snapshot".into()]);
+    if save_snapshot {
+        log("saving the snapshot");
+        let args: Vec<String> = ["emu", "avd", "snapshot", "save", QUICK_BOOT_SNAPSHOT].iter().map(|s| (*s).to_owned()).collect();
+        let saved = adb.exec(serial, &args, on_log.clone(), Duration::from_secs(180)).await;
+        if !saved.as_ref().is_ok_and(CommandResult::success) {
+            return CommandResult::synthetic(1, Vec::new(), vec!["could not save the snapshot".into()]);
+        }
     }
     log("provisioned");
     CommandResult::synthetic(0, vec!["provisioned=1".into()], Vec::new())
