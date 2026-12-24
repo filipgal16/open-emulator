@@ -87,6 +87,16 @@ impl AdbWire {
         Ok(super::adb::parse_devices(&lines))
     }
 
+    /// Tells the server that a phone waits on this port of the PC, as Google's emulator does when it starts. By
+    /// itself, the server only looks for phones when it is started. It gives no answer to this.
+    pub async fn announce(&self, port: u16) -> Result<(), WireError> {
+        let mut stream = self.connect().await?;
+        stream.write_all(&message(&format!("host:emulator:{port}"))).await.map_err(broken)?;
+        // It hangs up once it has read the message.
+        let _ = stream.read(&mut [0; 4]).await;
+        Ok(())
+    }
+
     /// A connection to one service on one device.
     async fn open(&self, serial: &str, service: &str) -> Result<TcpStream, WireError> {
         let mut stream = self.connect().await?;
@@ -163,9 +173,7 @@ async fn request(stream: &mut (impl AsyncRead + AsyncWrite + Unpin), service: &s
     if service.len() > 0xffff {
         return Err(WireError::Broken("request too long".into()));
     }
-    let mut message = format!("{:04x}", service.len()).into_bytes();
-    message.extend_from_slice(service.as_bytes());
-    stream.write_all(&message).await.map_err(broken)?;
+    stream.write_all(&message(service)).await.map_err(broken)?;
     let mut status = [0u8; 4];
     stream.read_exact(&mut status).await.map_err(broken)?;
     match &status {
@@ -173,6 +181,11 @@ async fn request(stream: &mut (impl AsyncRead + AsyncWrite + Unpin), service: &s
         b"FAIL" => Err(WireError::Refused(read_hex_prefixed(stream).await.unwrap_or_else(|_| "request refused".into()))),
         other => Err(WireError::Broken(format!("unexpected reply {:?}", String::from_utf8_lossy(other)))),
     }
+}
+
+/// A request as the server takes it: its length as four hex digits, then the text.
+fn message(service: &str) -> Vec<u8> {
+    format!("{:04x}{service}", service.len()).into_bytes()
 }
 
 async fn read_hex_prefixed(stream: &mut (impl AsyncRead + Unpin)) -> Result<String, WireError> {
@@ -377,6 +390,13 @@ mod tests {
         let wire = AdbWire::new(server.port);
         assert_eq!(wire.shell("emulator-9999", "true", |_, _| {}).await, Err(WireError::Refused("device 'emulator-9999' not found".into())));
         assert_eq!(wire.shell("emulator-5554", "true", |_, _| {}).await, Err(WireError::Refused("closed".into())));
+    }
+
+    #[tokio::test]
+    async fn a_phone_on_a_port_of_this_pc_is_announced() {
+        let server = serve(ONE_DEVICE, |_| Reply::Fail("unused".into())).await;
+        AdbWire::new(server.port).announce(5557).await.unwrap();
+        assert_eq!(*server.requests.lock().unwrap(), ["host:emulator:5557"]);
     }
 
     #[tokio::test]

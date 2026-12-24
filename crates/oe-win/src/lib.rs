@@ -15,6 +15,8 @@ pub mod memory;
 #[cfg(windows)]
 pub mod pictures;
 #[cfg(windows)]
+pub mod pipe;
+#[cfg(windows)]
 pub mod process;
 #[cfg(windows)]
 pub mod system;

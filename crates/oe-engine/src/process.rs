@@ -199,6 +199,19 @@ pub fn spawn_detached(file: impl Into<OsString>, options: RunOptions) -> Result<
     Ok(DetachedProcess { pid: child.id(), child })
 }
 
+/// The same for a program that is to run on when this one ends. Its output goes to a file, because nobody would
+/// read a pipe any more.
+pub fn spawn_detached_to_file(file: impl Into<OsString>, options: RunOptions, output: std::fs::File) -> Result<DetachedProcess> {
+    let file = file.into();
+    let child = command(&file, &options)
+        .stdin(Stdio::null())
+        .stdout(output.try_clone()?)
+        .stderr(output)
+        .spawn()
+        .map_err(|error| err!("could not start {}: {error}", file.to_string_lossy()))?;
+    Ok(DetachedProcess { pid: child.id(), child })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -233,6 +246,16 @@ mod tests {
         let result = ProcessRunner::new().run(child(), opts(["print", "out", "--stderr", "err"])).await.unwrap();
         assert_eq!(result.stdout, vec!["out"]);
         assert_eq!(result.stderr, vec!["err"]);
+    }
+
+    #[tokio::test]
+    async fn output_can_go_to_a_file_that_outlives_this_program() {
+        let path = tempfile::NamedTempFile::new().unwrap().into_temp_path();
+        let output = std::fs::File::create(&path).unwrap();
+        let mut started = spawn_detached_to_file(child(), opts(["print", "out", "--stderr", "err"]), output).unwrap();
+        assert!(started.child.wait().await.unwrap().success());
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.contains("out") && text.contains("err"), "{text:?}");
     }
 
     #[tokio::test]

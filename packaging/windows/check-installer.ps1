@@ -38,7 +38,7 @@ function Wait-App([int] $before) {
 }
 
 Invoke-Installer '/S'
-foreach ($path in @("$folder\$name.exe", "$folder\uninstall.exe", "$folder\android\config\avd_config.ini", "$folder\LICENSING.md") + $shortcuts) {
+foreach ($path in @("$folder\$name.exe", "$folder\open-vmm.exe", "$folder\uninstall.exe", "$folder\android\config\avd_config.ini", "$folder\LICENSING.md") + $shortcuts) {
     if (-not (Test-Path $path)) { throw "$path is missing after installing" }
 }
 $listed = (Get-ItemProperty $entry).DisplayVersion
@@ -49,7 +49,15 @@ Start-Process "$folder\$name.exe"
 $first = Wait-App 0
 Write-Host 'started, and opened its window'
 
+# Android may still be running on the virtual PC while the app is updated. Another program does here, under the
+# same name: this PC has no hypervisor. It has to go on, and the new file has to be in place.
+$vmm = "$folder\open-vmm.exe"
+$new = (Get-FileHash $vmm).Hash
+Copy-Item "$env:SystemRoot\System32\ping.exe" $vmm -Force
+$phone = Start-Process $vmm '-t 127.0.0.1' -PassThru -WindowStyle Hidden
 Invoke-Installer '--updated /S --force-run'
+if ($phone.HasExited) { throw 'the update ended the virtual PC' }
+if ((Get-FileHash $vmm).Hash -ne $new) { throw 'the update did not replace the running virtual PC' }
 if (-not $first.HasExited) { throw 'the copy that was running is still running after the update' }
 $null = Wait-App $first.Id
 Write-Host 'updated while it was running, and started again'
@@ -59,5 +67,6 @@ Start-Process "$folder\uninstall.exe" '/S' -Wait
 foreach ($path in @($folder, $entry) + $shortcuts) {
     if (Test-Path $path) { throw "$path is still there after uninstalling" }
 }
+if (-not $phone.WaitForExit(5000)) { throw 'the virtual PC is still running after uninstalling' }
 if (Get-Process $name -ErrorAction SilentlyContinue) { throw 'the app is still running after uninstalling' }
 Write-Host 'removed'

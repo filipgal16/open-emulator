@@ -15,14 +15,14 @@ use oe_engine::download::MessageHandler;
 use oe_engine::engine::AndroidEngine;
 use oe_engine::env_file::{load_device, load_profile};
 use oe_engine::engine::BoxFuture;
-use oe_engine::grpc::{self, EmulatorGrpc, Frame, KeyAction, TouchPoint};
+use oe_engine::grpc::{EmulatorGrpc, Frame, KeyAction, TouchPoint};
 use oe_engine::host::{tune_for_host, HostFacts, TuningOverrides};
-use oe_engine::layout::{avd_dir, emulator_root, native_root, SdkLayout};
+use oe_engine::layout::{emulator_root, native_root, SdkLayout};
 use oe_engine::mirror::{EngineMirror, DEFAULT_INTERVAL};
 use oe_engine::profiles::ProfileId;
 use oe_engine::sdk::dependencies::{self, cleanup, OpenLicense};
 use oe_engine::sdk::repository::SdkLicense;
-use oe_engine::sdk::sdk_engine::{Performance, SdkEngine, SdkEngineOptions};
+use oe_engine::sdk::sdk_engine::{Channel, Performance, SdkEngine, SdkEngineOptions};
 use oe_engine::{CommandResult, LogHandler, LogStream};
 use oe_store::app_library::InstalledApp;
 use oe_store::store::{Store, StoreEvent, StorePaths};
@@ -35,7 +35,8 @@ use crate::display::{to_png, GuestDisplay};
 use crate::input::{Action, Connect, InputPump};
 use crate::json_store::JsonStore;
 use crate::keymap::{foreground_package, KeyMapper, KeyMaps};
-use crate::macros::{Held, Injector, Macro, Macros, PLAYBACK_FINGERS};
+use crate::macros::{Held, Injector, Macro, Macros, Turn, PLAYBACK_FINGERS};
+use crate::own::OwnInput;
 use crate::settings::{move_download_root, storage_usage, Settings, SettingsStore, StorageUsage};
 use crate::setup::{SetupRunner, SetupStepStatus};
 use crate::setup_steps::{build_native_steps, needs_download, NativeSetupContext};
@@ -265,6 +266,10 @@ impl Core {
                 let settings = settings.clone();
                 Arc::new(move || settings.get().emulator_window)
             }),
+            own_machine: Some({
+                let settings = settings.clone();
+                Arc::new(move || settings.get().own_machine)
+            }),
             on_log: Some(log.clone()),
         }));
         let client = OpenEmuClient::new(engine.clone() as Arc<dyn AndroidEngine>);
@@ -353,18 +358,20 @@ impl Core {
             })
         };
         let display = GuestDisplay::new(client.clone()).with_log(log.clone()).with_on_change(redraw);
-        // Input reaches the guest over a gRPC connection of its own, found the way the screen's is.
+        // Input reaches the guest over a connection of its own, found the way the screen's is.
         let input = {
-            let (home, adb, display) = (layout.root.join("home").join(".android"), client.clone(), display.clone());
-            let (engine, layout) = (engine.clone(), layout.clone());
+            let (engine, adb, display) = (engine.clone(), client.clone(), display.clone());
             let connect: Connect = Arc::new(move || {
-                let (home, adb, display) = (home.clone(), adb.clone(), display.clone());
-                // The AVD Android runs from now: the profile can change while the app is open.
-                let own = engine.profile().ok().map(|profile| avd_dir(&layout, &profile.avd_name));
+                // Where Android runs now: the profile can change while the app is open.
+                let (channel, adb, display) = (engine.channel(), adb.clone(), display.clone());
                 Box::pin(async move {
-                    let (port, token) = grpc::discover(&own?, Some(&home))?;
-                    let grpc = EmulatorGrpc::connect(port, token).await.ok()?;
-                    Some(Arc::new(GuestInput { grpc, adb, display }) as Arc<dyn Injector>)
+                    Some(match channel? {
+                        Channel::Grpc { port, token } => {
+                            let grpc = EmulatorGrpc::connect(port, token).await.ok()?;
+                            Arc::new(GuestInput { grpc, adb, display }) as Arc<dyn Injector>
+                        }
+                        Channel::Own(name) => Arc::new(OwnInput::open(&name, adb, display).await?),
+                    })
                 })
             });
             InputPump::start(connect)
@@ -716,7 +723,12 @@ impl Core {
                 return true;
             }
         }
-        // The user asked for the emulator's own window: there is nothing to take into the pane.
+        // Our own machine has no window, and the user may have asked for the emulator's to stay where it is: there
+        // is nothing to take into the pane.
+        if matches!(self.engine.channel(), Some(Channel::Own(_))) {
+            self.display.ensure();
+            return false;
+        }
         if self.settings.get().emulator_window {
             return false;
         }
@@ -803,16 +815,32 @@ impl Core {
             return;
         }
         let core = self.clone();
+        let stopped = Arc::new(AtomicBool::new(false));
+        let stop = stopped.clone();
+        // Held until the task is in there, which then notes that it has found the screen.
+        let mut native = self.native.lock().unwrap_or_else(|p| p.into_inner());
         let task = tokio::spawn(async move {
-            // The discovery file appears a moment after the emulator starts.
+            let screen = Screen {
+                latest: core.latest_frame.clone(),
+                last: core.last_frame.clone(),
+                pending: core.frame_pending.clone(),
+                events: core.events.clone(),
+                stop,
+            };
+            // It appears a moment after the emulator starts.
             let mut found = None;
             for _ in 0..40 {
-                let home = core.layout.root.join("home").join(".android");
-                // This app's own emulator, by its AVD's folder: any other running one is not Android here.
-                let own = core.engine.profile().ok().map(|profile| avd_dir(&core.layout, &profile.avd_name));
-                if let Some(endpoint) = own.and_then(|own| grpc::discover(&own, Some(&home))) {
-                    found = Some(endpoint);
-                    break;
+                match core.engine.channel() {
+                    Some(Channel::Grpc { port, token }) => {
+                        found = Some((port, token));
+                        break;
+                    }
+                    Some(Channel::Own(name)) => {
+                        if core.watch_own_machine(name, screen.clone()).await {
+                            return;
+                        }
+                    }
+                    None => {}
                 }
                 tokio::time::sleep(Duration::from_millis(250)).await;
             }
@@ -826,28 +854,43 @@ impl Core {
                 core.start_png_mirror();
                 return;
             };
-            if let Some(native) = core.native.lock().unwrap_or_else(|p| p.into_inner()).as_mut() {
-                native.client = Some(client.clone());
-            }
-            core.log("[display] drawing Android natively from the emulator's gRPC screen stream");
-            // Input has a connection of its own; opened now, the first tap does not wait for it.
-            core.input.replay(Action::Connect);
-            let (latest, last, pending, events) = (core.latest_frame.clone(), core.last_frame.clone(), core.frame_pending.clone(), core.events.clone());
-            let result = client
-                .stream_screenshots(0, 0, move |frame| {
-                    *last.lock().unwrap_or_else(|p| p.into_inner()) = Some(frame.clone());
-                    *latest.lock().unwrap_or_else(|p| p.into_inner()) = Some(frame);
-                    if !pending.swap(true, Ordering::AcqRel) {
-                        let _ = events.send(CoreEvent::FrameReady);
-                    }
-                    true
-                })
-                .await;
+            core.screen_found("the emulator's gRPC screen stream");
+            let result = client.stream_screenshots(0, 0, move |frame| screen.show(frame)).await;
             if let Err(error) = result {
                 core.log(&format!("[display] the screen stream ended: {}", error.0));
             }
         });
-        *self.native.lock().unwrap_or_else(|p| p.into_inner()) = Some(NativeDisplay { task, client: None });
+        *native = Some(NativeDisplay { task, connected: false, stop: stopped });
+    }
+
+    fn screen_found(&self, where_from: &str) {
+        if let Some(native) = self.native.lock().unwrap_or_else(|p| p.into_inner()).as_mut() {
+            native.connected = true;
+        }
+        self.log(&format!("[display] drawing Android natively from {where_from}"));
+        // Input has a connection of its own; opened now, the first tap does not wait for it.
+        self.input.replay(Action::Connect);
+    }
+
+    /// Shows the pictures of our own machine until it ends. False if it does not make any yet.
+    async fn watch_own_machine(self: &Arc<Self>, name: String, screen: Screen) -> bool {
+        #[cfg(windows)]
+        {
+            let core = self.clone();
+            let watching = tokio::task::spawn_blocking(move || {
+                let stop = screen.stop.clone();
+                let found = || core.screen_found("our own machine's pictures");
+                crate::own::watch(&name, &stop, found, |frame| {
+                    screen.show(frame);
+                })
+            });
+            watching.await.unwrap_or(false)
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = (name, screen);
+            false
+        }
     }
 
     fn start_png_mirror(&self) {
@@ -869,6 +912,9 @@ impl Core {
     pub fn stop_mirror(&self) {
         if let Some(native) = self.native.lock().unwrap_or_else(|p| p.into_inner()).take() {
             native.task.abort();
+            // Under this lock, so that no frame comes after they are thrown away below.
+            let _last = self.last_frame.lock().unwrap_or_else(|p| p.into_inner());
+            native.stop.store(true, Ordering::Release);
         }
         self.latest_frame.lock().unwrap_or_else(|p| p.into_inner()).take();
         self.last_frame.lock().unwrap_or_else(|p| p.into_inner()).take();
@@ -908,14 +954,10 @@ impl Core {
         frame
     }
 
-    fn native_client(&self) -> Option<EmulatorGrpc> {
-        self.native.lock().unwrap_or_else(|p| p.into_inner()).as_ref().and_then(|native| native.client.clone())
-    }
-
     /// Whether input can go straight to the emulator: a finger down, held, dragged and lifted as
     /// it happens, rather than a tap or swipe replayed afterwards through adb.
     pub fn has_native_input(&self) -> bool {
-        self.native_client().is_some() || self.input.is_connected()
+        self.native.lock().unwrap_or_else(|p| p.into_inner()).as_ref().is_some_and(|native| native.connected) || self.input.is_connected()
     }
 
     /// The mouse at a display pixel, pressed or not: a finger on the screen while pressed. It is a
@@ -925,9 +967,9 @@ impl Core {
         true
     }
 
-    /// A mouse wheel turn, 120 units a click; positive scrolls up.
-    pub async fn wheel(&self, dy: i32) -> bool {
-        self.input.send(Action::Wheel(dy));
+    /// A mouse wheel turn with the pointer at a display pixel, 120 units a click; positive scrolls up.
+    pub async fn wheel(&self, dy: i32, x: i32, y: i32) -> bool {
+        self.input.send(Action::Wheel(dy, (x, y)));
         true
     }
 
@@ -1357,10 +1399,37 @@ pub fn profile_exists(android_root: &Path, profile: ProfileId) -> bool {
     load_profile(android_root, profile.id()).is_ok()
 }
 
-/// The natively drawn screen: the task streaming it, and its connection.
+/// The natively drawn screen: the task streaming it, and whether it has found it yet.
 struct NativeDisplay {
     task: tokio::task::JoinHandle<()>,
-    client: Option<EmulatorGrpc>,
+    connected: bool,
+    stop: Arc<AtomicBool>,
+}
+
+/// Where the frames of a natively drawn screen go.
+#[derive(Clone)]
+struct Screen {
+    latest: Arc<Mutex<Option<Frame>>>,
+    last: Arc<Mutex<Option<Frame>>>,
+    pending: Arc<AtomicBool>,
+    events: UnboundedSender<CoreEvent>,
+    stop: Arc<AtomicBool>,
+}
+
+impl Screen {
+    /// False once nobody wants frames any more.
+    fn show(&self, frame: Frame) -> bool {
+        let mut last = self.last.lock().unwrap_or_else(|p| p.into_inner());
+        if self.stop.load(Ordering::Acquire) {
+            return false;
+        }
+        *last = Some(frame.clone());
+        *self.latest.lock().unwrap_or_else(|p| p.into_inner()) = Some(frame);
+        if !self.pending.swap(true, Ordering::AcqRel) {
+            let _ = self.events.send(CoreEvent::FrameReady);
+        }
+        true
+    }
 }
 
 /// The mouse's finger. The key map's are 1 to 10, played-back ones from [`PLAYBACK_FINGERS`].
@@ -1404,13 +1473,13 @@ impl Injector for GuestInput {
         })
     }
 
-    fn wheel(&self, dy: i32) -> BoxFuture<'_, bool> {
-        Box::pin(async move { self.grpc.send_wheel(dy).await.is_ok() })
+    fn wheel(&self, turn: Turn) -> BoxFuture<'_, bool> {
+        Box::pin(async move { self.grpc.send_wheel(turn.dy).await.is_ok() })
     }
 }
 
-/// The emulator's gRPC name for an Android keycode the toolbar sends.
-fn grpc_key_name(keycode: &str) -> Option<&'static str> {
+/// The name that the emulator, and our own machine, have for an Android keycode the toolbar sends.
+pub(crate) fn grpc_key_name(keycode: &str) -> Option<&'static str> {
     Some(match keycode {
         "KEYCODE_HOME" => "GoHome",
         "KEYCODE_BACK" => "GoBack",

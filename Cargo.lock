@@ -3098,6 +3098,7 @@ name = "oe-core"
 version = "0.5.1"
 dependencies = [
  "aes-gcm",
+ "bytes",
  "oe-engine",
  "oe-formats",
  "oe-store",

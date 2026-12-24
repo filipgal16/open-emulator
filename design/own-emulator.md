@@ -201,12 +201,22 @@ emulator until milestone 8.
   2. Can `gfxstream` save and restore a running app's pictures on that path? Milestone 7 depends on it.
   3. Can the screen change its size while Android runs?
 
-### 5. It works in the app
+### 5. It works in the app (done, 24 December 2026)
 
 - **What:** a second `AndroidEngine` behind a setting; picture, touch and keys over our own channel;
   the window's size.
 - **Done when** key mapping, macros, the store and installs work on it, and a touch shows on screen
   within 50 ms.
+- **Result:** all of it, with Android 14, behind the switch "open-emulator's own engine" in Settings. A phone on
+  it starts in 14 seconds, 25 the first time. From a press in the app to the new picture in the app it takes
+  20 ms in the middle and 46 at most, of 30. Closing the app leaves Android running, and it is found again.
+- **A lesson about milestone 4:** Android showed no text at all, and "our picture is the one Android takes of
+  itself" did not tell, because both lacked it. Letters reach `gfxstream` through the guest's ordinary memory,
+  where we did not look. The test now opens Settings and looks for the text too.
+- **The window's size:** Android is told a size within its square panel, as on Google's emulator. The panel's own
+  size cannot change while it runs.
+- **Left for later:** Polish letters and others that a US keyboard does not have; large installs, still at
+  10 MB/s.
 
 ### 6. It is complete
 

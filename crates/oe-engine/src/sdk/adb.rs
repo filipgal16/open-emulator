@@ -74,6 +74,11 @@ impl Adb {
             .await;
     }
 
+    /// Tells the server that a phone waits on this port of the PC. See [`AdbWire::announce`].
+    pub async fn announce(&self, port: u16) {
+        let _ = within(Duration::from_secs(5), self.wire.announce(port)).await;
+    }
+
     pub async fn devices(&self) -> Result<Vec<String>> {
         match within(Duration::from_secs(15), self.wire.devices()).await {
             Some(Ok(serials)) => Ok(serials),

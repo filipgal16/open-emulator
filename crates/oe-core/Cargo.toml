@@ -13,6 +13,7 @@ oe-formats = { workspace = true }
 oe-store = { workspace = true }
 oe-win = { workspace = true }
 aes-gcm = { workspace = true }
+bytes = { workspace = true }
 png = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }

@@ -1,7 +1,7 @@
 ; The Windows installer for open-emulator. Built by `cargo xtask dist`, which passes:
 ;
 ;   /DVERSION=x.y.z      the app's version
-;   /DSTAGE=<folder>     the staged app: open-emulator.exe, android\, and the licence files
+;   /DSTAGE=<folder>     the staged app: open-emulator.exe, open-vmm.exe, android\, and the licence files
 ;   /DOUTFILE=<path>     where to write the installer
 ;   /DICON=<path>        optional: the app icon (.ico)
 ;
@@ -35,6 +35,7 @@ RequestExecutionLevel user
 
 !define APP "open-emulator"
 !define EXE "open-emulator.exe"
+!define VMM "open-vmm.exe"
 !define UNINSTALL_KEY "Software\Microsoft\Windows\CurrentVersion\Uninstall\${APP}"
 !define SETTINGS_KEY "Software\${APP}"
 ; Where the Electron version recorded its folder: under its app GUID, which electron-builder
@@ -104,6 +105,20 @@ FunctionEnd
   ${EndIf}
 !macroend
 
+; Android goes on running while the app is updated, on its virtual PC, whose file cannot be replaced
+; as long as it runs. It can be renamed, though, and a later install deletes it.
+Function MakeRoomForVmm
+  Delete "$INSTDIR\open-vmm.*.old"
+  Delete "$INSTDIR\${VMM}"
+  ${For} $0 0 99
+    ${IfNot} ${FileExists} "$INSTDIR\${VMM}"
+      ${Break}
+    ${EndIf}
+    Rename "$INSTDIR\${VMM}" "$INSTDIR\open-vmm.$0.old"
+  ${Next}
+  ClearErrors
+FunctionEnd
+
 ; With no folder given (/D=), the installer goes where this app already is (InstallDirRegKey found
 ; that) or else where the Electron version is, so an update from it lands in the same folder.
 Function .onInit
@@ -165,6 +180,7 @@ Section "${APP}"
   !insertmacro CloseRunningApp
   SetOutPath "$INSTDIR"
   Call RemoveElectron
+  Call MakeRoomForVmm
   File /r "${STAGE}\*.*"
   WriteUninstaller "$INSTDIR\uninstall.exe"
 
@@ -196,6 +212,16 @@ SectionEnd
 Section "Uninstall"
   !insertmacro CloseRunningApp
   Delete "$INSTDIR\${EXE}"
+  Delete "$INSTDIR\${VMM}"
+  Delete "$INSTDIR\open-vmm.*.old"
+  ; Android still runs on it: without the app, nobody could stop it any more.
+  ${If} ${FileExists} "$INSTDIR\open-vmm.*"
+    nsExec::Exec '"$SYSDIR\taskkill.exe" /F /IM ${VMM}'
+    Pop $0
+    Sleep 1000
+    Delete "$INSTDIR\${VMM}"
+    Delete "$INSTDIR\open-vmm.*.old"
+  ${EndIf}
   Delete "$INSTDIR\uninstall.exe"
   Delete "$INSTDIR\LICENSE"
   Delete "$INSTDIR\LICENSING.md"
