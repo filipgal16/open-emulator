@@ -518,6 +518,7 @@ PC's graphics card and hands every finished picture back (`oe-gfxstream`'s `scre
 Android's own `system_server` calls us for this (`services::clipboard`), because we start it with
 `ro.boot.qemu`. On Windows' side a hidden window is told of changes (`oe_win::clipboard`). What a password
 manager marks as private stays on the PC. Without the option, the PC's clipboard is neither read nor changed.
+The app switches both this and the sound on.
 
 **Network.** Android is on a Wi-Fi called `AndroidWifi`. Its radio exists in memory only: Google's images
 have a driver for that, which sends every frame to us (`virtio::wifi`), and we play the access point
@@ -539,6 +540,7 @@ answers them.
 **Sound.** Android plays and records through a `virtio` sound card (`virtio::sound`). It gets each buffer
 of samples back only when that has been played, and this sets its pace. With `--sound` they are played on
 the PC's default device (`oe_win::sound`); without it, a clock takes as long over them as a speaker would.
+Windows needs 40 ms of sound at hand: with less it puts in gaps and plays slower, and says nothing. We keep 60.
 The microphone hears only silence.
 
 `open-vmm --help` lists the options. `--trace` says what the guest asked for that the machine does not

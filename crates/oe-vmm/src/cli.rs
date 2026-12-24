@@ -273,14 +273,17 @@ fn output() -> Box<dyn std::io::Write + Send> {
     if output.is_terminal() { Box::new(output) } else { Box::new(Limited { output, left: OUTPUT_MOST }) }
 }
 
+#[cfg(windows)]
 const OUTPUT_MOST: usize = 16 << 20;
 
 /// Passes on so many bytes, and drops the rest.
+#[cfg(any(windows, test))]
 struct Limited<W> {
     output: W,
     left: usize,
 }
 
+#[cfg(any(windows, test))]
 impl<W: std::io::Write> std::io::Write for Limited<W> {
     fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
         if self.left == 0 {
@@ -296,6 +299,9 @@ impl<W: std::io::Write> std::io::Write for Limited<W> {
 
     fn flush(&mut self) -> std::io::Result<()> {
         self.output.flush()
+    }
+}
+
 /// The sound device's way to what this PC plays on.
 #[cfg(windows)]
 #[derive(Default)]

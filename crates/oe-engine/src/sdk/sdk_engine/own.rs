@@ -50,6 +50,7 @@ impl Command<'_> {
             add("--screen", &format!("{0}x{0}", panel.edge));
             add("--density", &panel.density.to_string());
         }
+        arguments.extend(["--sound".into(), "--clipboard".into()]);
         arguments
     }
 }
@@ -241,6 +242,7 @@ mod tests {
         assert_eq!(value("--android"), Some("C:/a b/image"));
         assert_eq!((value("--processors"), value("--memory"), value("--adb-port")), (Some("6"), Some("4096"), Some("5557")));
         assert_eq!((value("--pictures"), value("--control")), (Some("open-emulator-1"), Some("open-emulator-1")));
+        assert!(["--sound", "--clipboard"].iter().all(|option| arguments.iter().any(|argument| argument == option)));
         // Square, so that Android can take the window's shape.
         assert_eq!((value("--screen"), value("--density")), (Some("1280x1280"), Some("427")));
     }
