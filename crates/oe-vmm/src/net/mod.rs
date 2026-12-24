@@ -822,7 +822,8 @@ mod tests {
         let (mut stream, _) = server.accept().unwrap();
         let mut writer = stream.try_clone().unwrap();
         let writer = std::thread::spawn(move || writer.write_all(&vec![3; DOWN]));
-        while fill(&mut router) != Some((true, false)) {
+        // Until it is connected. By then it may have read all that there is room for.
+        while fill(&mut router).is_none_or(|(_, write)| write) {
             router.work(&mut Guest::default(), Instant::now());
             bell.wait();
         }
