@@ -55,8 +55,9 @@ pub trait Speaker: Send {
 }
 
 /// How much sound we give the speaker ahead of time, and how much of a buffer may still be unplayed when it
-/// goes back to the guest.
-const AHEAD: Duration = Duration::from_millis(30);
+/// goes back to the guest. With less than 40 ms at hand, Windows puts gaps into the sound and tells nobody:
+/// it just plays slower.
+const AHEAD: Duration = Duration::from_millis(60);
 const ALMOST: Duration = Duration::from_millis(10);
 
 /// How often a clock rings.
@@ -691,16 +692,16 @@ mod tests {
         for _ in 0..5 {
             guest.send(&[1; PERIOD]);
         }
-        assert_eq!(speaker.0.lock().unwrap().samples.len(), 2 * PERIOD, "30 ms ahead and not much more");
+        assert_eq!(speaker.0.lock().unwrap().samples.len(), 3 * PERIOD, "60 ms ahead and not much more");
         assert_eq!(guest.played(), None);
-        speaker.0.lock().unwrap().waiting = 3 * PERIOD / 2 + 4;
+        speaker.0.lock().unwrap().waiting = 5 * PERIOD / 2 + 4;
         guest.work();
+        // One more went to the speaker.
+        assert_eq!(speaker.0.lock().unwrap().samples.len(), 4 * PERIOD);
         assert_eq!(guest.played(), None, "more than 10 ms of the first are still to come");
-        assert_eq!(speaker.0.lock().unwrap().samples.len(), 2 * PERIOD);
-        speaker.0.lock().unwrap().waiting = 3 * PERIOD / 2 - 4;
+        speaker.0.lock().unwrap().waiting = 7 * PERIOD / 2 - 4;
         guest.work();
-        // One more went to the speaker, and the first came back.
-        assert_eq!(speaker.0.lock().unwrap().samples.len(), 3 * PERIOD);
+        assert_eq!(speaker.0.lock().unwrap().samples.len(), 4 * PERIOD);
         assert_eq!((guest.played(), guest.played()), (Some(OK), None));
     }
 
@@ -713,12 +714,12 @@ mod tests {
             guest.send(&[sample; PERIOD]);
         }
         // Half of the first has been heard.
-        speaker.0.lock().unwrap().waiting = 3 * PERIOD / 2;
+        speaker.0.lock().unwrap().waiting = 5 * PERIOD / 2;
         assert_eq!(guest.command(request::STOP, OUTPUT), OK);
         speaker.0.lock().unwrap().samples.clear();
         assert_eq!(guest.command(request::START, OUTPUT), OK);
-        assert_eq!(speaker.0.lock().unwrap().samples, [vec![1; PERIOD / 2], vec![2; PERIOD]].concat());
-        // Only the first is near enough its end; the second has yet to be heard.
+        assert_eq!(speaker.0.lock().unwrap().samples, [vec![1; PERIOD / 2], vec![2; PERIOD], vec![3; PERIOD]].concat());
+        // Only the first is near enough its end; the others have yet to be heard.
         assert_eq!((guest.played(), guest.played()), (Some(OK), None));
     }
 
