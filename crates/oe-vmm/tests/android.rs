@@ -41,7 +41,12 @@ fn graphics() -> Result<PathBuf, String> {
 struct Android {
     program: Child,
     output: Receiver<Vec<u8>>,
+    /// All that has come through the port, and how much of it is sorted.
     text: String,
+    sorted: usize,
+    /// What the shell has said, in whole lines. The kernel's messages come through the same port, and break into
+    /// it even in the middle of a word.
+    said: String,
     adb_port: u16,
     /// Each of them takes gigabytes of memory, so there is one at a time.
     _turn: MutexGuard<'static, ()>,
@@ -79,14 +84,31 @@ impl Android {
                 }
             }
         });
-        Self { program, output, text: String::new(), adb_port, _turn: turn }
+        Self { program, output, text: String::new(), sorted: 0, said: String::new(), adb_port, _turn: turn }
     }
 
+    /// Leaves out the kernel's messages: from the time in brackets, with which each begins, to the end of the line.
+    fn sort(&mut self) {
+        while let Some(end) = self.text[self.sorted..].find('\n') {
+            let line = &self.text[self.sorted..=self.sorted + end];
+            let is_message = |at: &usize| {
+                line[at + 1..].split_once(']').is_some_and(|(time, _)| time.trim_start().parse::<f64>().is_ok())
+            };
+            let message = line.match_indices('[').map(|(at, _)| at).find(is_message);
+            self.said.push_str(&line[..message.unwrap_or(line.len())]);
+            self.sorted += end + 1;
+        }
+    }
+
+    /// Waits for a line with these words, from the kernel or the shell.
     fn wait_for(&mut self, words: &str) {
         let end = Instant::now() + Duration::from_secs(90);
-        while !self.text.contains(words) {
+        while !self.text[..self.sorted].contains(words) && !self.said.contains(words) {
             match self.output.recv_timeout(end.saturating_duration_since(Instant::now())) {
-                Ok(more) => self.text.push_str(&String::from_utf8_lossy(&more)),
+                Ok(more) => {
+                    self.text.push_str(&String::from_utf8_lossy(&more));
+                    self.sort();
+                }
                 Err(RecvTimeoutError::Timeout) => panic!("no {words:?} in time\n{}", self.text),
                 Err(RecvTimeoutError::Disconnected) => panic!("ended before {words:?}\n{}", self.text),
             }
@@ -182,10 +204,10 @@ fn android_11_starts_too() {
     adb_answers(&android);
     android.type_line("su 0 cat /data/misc/adb/adb_keys; su 0 ls /data/misc/wifi; echo files-$((40+2))");
     android.wait_for("files-42");
-    assert!(android.text.contains("the-key") && android.text.contains("WifiConfigStore.xml"), "{}", android.text);
+    assert!(android.said.contains("the-key") && android.said.contains("WifiConfigStore.xml"), "{}", android.text);
     android.type_line("su 0 cat /proc/asound/cards; echo cards-$((40+2))");
     android.wait_for("cards-42");
-    assert!(android.text.contains("HDA Intel"), "{}", android.text);
+    assert!(android.said.contains("HDA Intel"), "{}", android.text);
 }
 
 #[test]
@@ -223,7 +245,7 @@ fn we_see_what_android_shows() {
         let test = format!("[ \"$(screencap | tail -c +17 | cksum -HNLP)\" = {sum:08x} ]");
         android.type_line(&format!("{test} && echo yes-$(({attempt}+0)). || echo no-$(({attempt}+0))."));
         android.wait_for(&format!("-{attempt}."));
-        android.text.contains(&format!("yes-{attempt}."))
+        android.said.contains(&format!("yes-{attempt}."))
     });
     assert!(same, "our picture is the one that Android takes of itself, with {letters} points of text\n{}", android.text);
 }
