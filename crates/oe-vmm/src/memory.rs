@@ -150,6 +150,12 @@ impl GuestMemory {
         unsafe { self.pages.start().add(region.offset as usize) }
     }
 
+    /// Where a guest address lies in this process, for the graphics library, which does not say how much it
+    /// reads there. Behind the end of it all are [`Pages`]' empty addresses. None if there is no memory.
+    pub fn find(&self, address: u64) -> Option<*mut u8> {
+        self.locate(address, 1).ok()
+    }
+
     /// Where `size` bytes at a guest address lie in this process.
     fn locate(&self, address: u64, size: u64) -> Result<*mut u8, OutOfRange> {
         for region in self.regions.iter() {

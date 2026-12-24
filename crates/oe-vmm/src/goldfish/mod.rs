@@ -16,6 +16,8 @@ pub mod shared;
 
 use std::sync::Arc;
 
+use crate::memory::GuestMemory;
+
 /// Draws what the guest asks for. Any thread may call it.
 pub trait Renderer: Send + Sync {
     /// Says where the guest's side is. Called once, before the guest runs.
@@ -43,8 +45,9 @@ pub trait Channel: Send {
 
 /// The guest's side, for the renderer's threads.
 pub trait Guest: Send + Sync {
-    /// Finds pixels in shared memory by the guest's address. They stay until they are
-    /// [given back](Guest::give_back), even if the guest frees them meanwhile.
+    /// Finds pixels by the guest's address, in shared memory or in the guest's own, where programs put small
+    /// things for the renderer, such as letters. They stay until they are [given back](Guest::give_back), even
+    /// if the guest frees them meanwhile.
     fn borrow(&self, address: u64) -> *mut u8;
     fn give_back(&self, address: u64);
     /// Moves one of Android's timelines on: what it waited for has happened.
@@ -53,13 +56,14 @@ pub trait Guest: Send + Sync {
 
 /// The guest's side as the devices make it up.
 pub struct Sides {
+    pub memory: GuestMemory,
     pub area: Arc<shared::Area>,
     pub timelines: Arc<fences::Timelines>,
 }
 
 impl Guest for Sides {
     fn borrow(&self, address: u64) -> *mut u8 {
-        self.area.borrow(address)
+        self.memory.find(address).unwrap_or_else(|| self.area.borrow(address))
     }
 
     fn give_back(&self, address: u64) {
@@ -76,8 +80,9 @@ impl Guest for Sides {
 pub mod test {
     use std::sync::Mutex;
 
-    use super::{Arc, Channel, Guest, Renderer};
-    use crate::memory::Pages;
+    use super::shared::{Area, Stage};
+    use super::{Arc, Channel, Guest, Renderer, Sides, fences::Timelines};
+    use crate::memory::{GuestMemory, Pages};
 
     #[derive(Default)]
     pub struct Notes(Arc<Mutex<Vec<String>>>);
@@ -134,5 +139,28 @@ pub mod test {
         fn watch(&self, fence: u64, thread: u64, timeline: u64) {
             self.note(format!("watch {fence} {thread} {timeline}"));
         }
+    }
+
+    /// Shows nothing to anybody.
+    struct Dark;
+
+    impl Stage for Dark {
+        unsafe fn show(&self, _: *mut u8, _: u64, _: u64) -> bool {
+            false
+        }
+
+        fn hide(&self, _: u64, _: u64) {}
+    }
+
+    #[test]
+    fn the_renderer_reads_what_lies_in_the_guests_own_memory() {
+        let memory = GuestMemory::new(1 << 20);
+        memory.write(0x5000, b"letters").unwrap();
+        let area = Arc::new(Area::new(1 << 34, Arc::new(Dark)));
+        let sides = Sides { memory: memory.clone(), area, timelines: Arc::new(Timelines::new(Box::new(|_| {}))) };
+        // SAFETY: there is memory at the first address, and the area answers the second with zeros.
+        let (letters, nothing) = unsafe { (std::slice::from_raw_parts(sides.borrow(0x5000), 7), *sides.borrow(1 << 20)) };
+        assert_eq!((letters, nothing), (&b"letters"[..], 0));
+        sides.give_back(0x5000);
     }
 }
