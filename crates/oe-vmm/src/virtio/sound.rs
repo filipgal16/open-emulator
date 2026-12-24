@@ -5,116 +5,15 @@
 //! goes by the clock takes its place. The microphone only ever hears silence, at the same pace.
 
 use std::collections::VecDeque;
-use std::fmt::Display;
-use std::io;
 use std::sync::Arc;
-use std::sync::mpsc::{RecvTimeoutError, Sender, channel};
 use std::time::{Duration, Instant};
 
+use crate::speaker::{AHEAD, Format, Speaker, Ticker, Voice};
 use crate::virtio::queue::{Chain, Queue};
 use crate::virtio::{Bell, Device, Kind, Settings};
 
-/// How samples come: how many a second for each channel, and how many channels. Each is two bytes.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct Format {
-    pub rate: u32,
-    pub channels: u8,
-}
-
-impl Format {
-    fn frame(self) -> usize {
-        2 * usize::from(self.channels)
-    }
-
-    fn bytes_per_second(self) -> u128 {
-        u128::from(self.rate) * self.frame() as u128
-    }
-
-    /// How long this many bytes take to play.
-    fn time(self, bytes: usize) -> Duration {
-        Duration::from_nanos((bytes as u128 * 1_000_000_000 / self.bytes_per_second().max(1)) as u64)
-    }
-
-    /// How many bytes play in this long.
-    fn bytes(self, time: Duration) -> usize {
-        (time.as_nanos() * self.bytes_per_second() / 1_000_000_000) as usize
-    }
-}
-
-/// Where the sound goes.
-pub trait Speaker: Send {
-    /// Gives it the bell of the device, to ring whenever it has played some and wants more.
-    fn attach(&mut self, bell: Arc<dyn Bell>);
-    fn open(&mut self, format: Format) -> io::Result<()>;
-    /// Takes samples, to play after those it already has.
-    fn play(&mut self, samples: &[u8]);
-    /// How many bytes it has not played yet. `None` when it has stopped working.
-    fn waiting(&self) -> Option<usize>;
-    /// Stops at once. What has not been played is dropped.
-    fn close(&mut self);
-}
-
-/// How much sound we give the speaker ahead of time, and how much of a buffer may still be unplayed when it
-/// goes back to the guest. With less than 40 ms at hand, Windows puts gaps into the sound and tells nobody:
-/// it just plays slower.
-const AHEAD: Duration = Duration::from_millis(60);
+/// How much of a buffer may still be unplayed when it goes back to the guest.
 const ALMOST: Duration = Duration::from_millis(10);
-
-/// How often a clock rings.
-const TICK: Duration = Duration::from_millis(10);
-
-/// Rings a bell again and again, until it is dropped.
-struct Ticker {
-    _stop: Sender<()>,
-}
-
-impl Ticker {
-    fn new(bell: Option<&Arc<dyn Bell>>) -> io::Result<Self> {
-        let bell = bell.ok_or(io::ErrorKind::NotConnected)?.clone();
-        let (stop, stopped) = channel();
-        std::thread::Builder::new().name("sound clock".to_string()).spawn(move || {
-            while stopped.recv_timeout(TICK) == Err(RecvTimeoutError::Timeout) {
-                bell.ring();
-            }
-        })?;
-        Ok(Self { _stop: stop })
-    }
-}
-
-/// A speaker that makes no sound, and takes as long for it as a real one.
-struct Silent {
-    bell: Option<Arc<dyn Bell>>,
-    open: Option<(Format, Ticker)>,
-    /// When it will have played all it has.
-    until: Instant,
-}
-
-impl Speaker for Silent {
-    fn attach(&mut self, bell: Arc<dyn Bell>) {
-        self.bell = Some(bell);
-    }
-
-    fn open(&mut self, format: Format) -> io::Result<()> {
-        self.open = Some((format, Ticker::new(self.bell.as_ref())?));
-        self.until = Instant::now();
-        Ok(())
-    }
-
-    fn play(&mut self, samples: &[u8]) {
-        if let Some((format, _)) = &self.open {
-            self.until = self.until.max(Instant::now()) + format.time(samples.len());
-        }
-    }
-
-    fn waiting(&self) -> Option<usize> {
-        let (format, _) = self.open.as_ref()?;
-        Some(format.bytes(self.until.saturating_duration_since(Instant::now())))
-    }
-
-    fn close(&mut self) {
-        self.open = None;
-    }
-}
 
 // The queues. The second one is for events, of which we have none.
 const CONTROL: usize = 0;
@@ -181,10 +80,7 @@ struct Stream {
 
 pub struct Sound {
     bell: Option<Arc<dyn Bell>>,
-    speaker: Option<Box<dyn Speaker>>,
-    silent: Silent,
-    /// Whether what plays now goes to `silent`.
-    muted: bool,
+    voice: Voice,
     streams: [Stream; 2],
     /// The buffers the speaker has, each with the count of bytes it had been given at the buffer's end.
     playing: VecDeque<(Chain, u64)>,
@@ -192,8 +88,6 @@ pub struct Sound {
     /// The last samples the speaker was given, as far as it may not have played them: what it drops when the
     /// stream stops, and gets again when it goes on.
     unheard: VecDeque<u8>,
-    /// Whether the user has been told that there is no sound.
-    told: bool,
     /// While recording: the clock, and up to when the guest has had its silence.
     microphone: Option<(Ticker, Instant)>,
 }
@@ -202,31 +96,12 @@ impl Sound {
     pub fn new(speaker: Option<Box<dyn Speaker>>) -> Self {
         Self {
             bell: None,
-            speaker,
-            silent: Silent { bell: None, open: None, until: Instant::now() },
-            muted: false,
+            voice: Voice::new(speaker),
             streams: Default::default(),
             playing: VecDeque::new(),
             given: 0,
             unheard: VecDeque::new(),
-            told: false,
             microphone: None,
-        }
-    }
-
-    fn output(&mut self) -> &mut dyn Speaker {
-        match &mut self.speaker {
-            Some(speaker) if !self.muted => speaker.as_mut(),
-            _ => &mut self.silent,
-        }
-    }
-
-    /// From now until the stream starts again, what plays goes to `silent`.
-    fn mute(&mut self, why: &dyn Display) {
-        self.muted = true;
-        if !self.told {
-            self.told = true;
-            eprintln!("open-vmm: Android's sound is now silent: {why}");
         }
     }
 
@@ -345,15 +220,9 @@ impl Sound {
         self.step(number, &[State::Prepared, State::Stopped], State::Running)?;
         let format = self.streams[number].format;
         let started = if number == OUTPUT {
-            self.muted = self.speaker.is_none();
-            if let Some(Err(error)) = self.speaker.as_mut().map(|speaker| speaker.open(format)) {
-                self.mute(&error);
-            }
-            let opened = if self.muted { self.silent.open(format) } else { Ok(()) };
-            opened.map(|()| {
+            self.voice.open(format).map(|()| {
                 // What a stop cut off.
-                let cut = Vec::from(self.unheard.clone());
-                self.output().play(&cut);
+                self.voice.play(self.unheard.make_contiguous());
             })
         } else {
             Ticker::new(self.bell.as_ref()).map(|ticker| self.microphone = Some((ticker, Instant::now())))
@@ -367,9 +236,9 @@ impl Sound {
     /// Ends whatever runs for a stream.
     fn halt(&mut self, number: usize) {
         if number == OUTPUT {
-            let waiting = self.output().waiting().unwrap_or(0);
+            let waiting = self.voice.waiting().unwrap_or(0);
             self.forget_heard(waiting);
-            self.output().close();
+            self.voice.close();
         } else {
             self.microphone = None;
         }
@@ -395,25 +264,14 @@ impl Sound {
             return;
         }
         let format = self.streams[OUTPUT].format;
-        let mut waiting = match self.output().waiting() {
-            Some(waiting) => waiting,
-            None => {
-                // The speaker has stopped working. Time has to pass all the same.
-                self.output().close();
-                self.mute(&"the sound device stopped working");
-                if self.silent.open(format).is_err() {
-                    return;
-                }
-                0
-            }
-        };
+        let Ok(mut waiting) = self.voice.waiting() else { return };
         while waiting < format.bytes(AHEAD)
             && let Some(mut chain) = self.streams[OUTPUT].queued.pop_front()
         {
             // No longer than a period, or it would not have been taken.
             let mut samples = vec![0; chain.readable()];
             let size = chain.read(&mut samples).unwrap_or(0);
-            self.output().play(&samples[..size]);
+            self.voice.play(&samples[..size]);
             self.unheard.extend(&samples[..size]);
             self.given += size as u64;
             waiting += size;
@@ -497,10 +355,7 @@ impl Device for Sound {
     }
 
     fn attach(&mut self, bell: Arc<dyn Bell>) {
-        if let Some(speaker) = &mut self.speaker {
-            speaker.attach(bell.clone());
-        }
-        self.silent.attach(bell.clone());
+        self.voice.attach(bell.clone());
         self.bell = Some(bell);
     }
 
@@ -541,53 +396,11 @@ impl Device for Sound {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Mutex;
-
     use super::*;
+    use crate::speaker::TICK;
+    use crate::speaker::test::FakeSpeaker;
     use crate::virtio::PlainBell;
     use crate::virtio::queue::tests::{Driver, queue};
-
-    /// What the test sees of the speaker, and decides for it.
-    #[derive(Default)]
-    struct Heard {
-        open: Option<Format>,
-        samples: Vec<u8>,
-        waiting: usize,
-        broken: bool,
-        refuses: bool,
-    }
-
-    #[derive(Clone, Default)]
-    struct FakeSpeaker(Arc<Mutex<Heard>>);
-
-    impl Speaker for FakeSpeaker {
-        fn attach(&mut self, _: Arc<dyn Bell>) {}
-
-        fn open(&mut self, format: Format) -> io::Result<()> {
-            let mut heard = self.0.lock().unwrap();
-            if heard.refuses {
-                return Err(io::ErrorKind::NotFound.into());
-            }
-            heard.open = Some(format);
-            Ok(())
-        }
-
-        fn play(&mut self, samples: &[u8]) {
-            let mut heard = self.0.lock().unwrap();
-            heard.samples.extend_from_slice(samples);
-            heard.waiting += samples.len();
-        }
-
-        fn waiting(&self) -> Option<usize> {
-            let heard = self.0.lock().unwrap();
-            (!heard.broken).then_some(heard.waiting)
-        }
-
-        fn close(&mut self) {
-            let mut heard = self.0.lock().unwrap();
-            (heard.open, heard.waiting) = (None, 0);
-        }
-    }
 
     /// 20 ms of 48 kHz stereo.
     const PERIOD: usize = 3840;

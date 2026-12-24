@@ -20,6 +20,19 @@ pub struct Message {
     pub delivery: u8,
 }
 
+impl Message {
+    /// An interrupt that a device on the PCI bus sends as a write to an address the guest gave it.
+    pub fn from_memory_write(address: u32, data: u32) -> Self {
+        Self {
+            vector: data as u8,
+            destination: address >> 12 & 0xFF,
+            logical: address & 1 << 2 != 0,
+            level: false,
+            delivery: (data >> 8 & 7) as u8,
+        }
+    }
+}
+
 /// Takes interrupts to the processors.
 pub trait Processors: Send + Sync {
     fn interrupt(&self, message: Message);

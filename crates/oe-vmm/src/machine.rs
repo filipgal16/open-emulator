@@ -15,12 +15,14 @@ use crate::goldfish::fences::{self, Fences, Timelines};
 use crate::goldfish::pipe::{self, Pipe};
 use crate::goldfish::shared::{self, Area, SharedMemory, Stage};
 use crate::goldfish::{Renderer, Sides};
+use crate::hda::{self, Hda};
 use crate::ioapic::{IoApic, Message, Processors, Wire};
 use crate::memory::{GuestMemory, OutOfRange, PAGE};
 use crate::pci::{self, PciBus};
 use crate::power::{self, Ending, PowerPorts, Switch};
 use crate::serial::Serial;
 use crate::services::Directory;
+use crate::speaker::Speaker;
 use crate::virtio::pci::{Transport, Worker};
 use crate::virtio::{self, Bell};
 use crate::{acpi, cpuid, layout};
@@ -86,6 +88,8 @@ pub struct Spec<'a> {
     pub serial: Box<dyn Write + Send>,
     /// The devices on the PCI bus, each with its place there: 1 to 31.
     pub devices: Vec<(u8, Box<dyn virtio::Device>)>,
+    /// The sound card for Android 11, with its place on the bus.
+    pub old_sound: Option<(u8, Option<Box<dyn Speaker>>)>,
     /// For a guest that draws.
     pub graphics: Option<Graphics>,
 }
@@ -207,6 +211,7 @@ pub struct Machine {
     partition: Arc<Partition>,
     processors: Vec<Vcpu>,
     workers: Vec<Worker>,
+    old_sound: Option<Shared<Hda>>,
     board: Board,
     serial: Shared<Serial>,
     switch: Switch,
@@ -259,21 +264,30 @@ impl Machine {
             bus.add(slot, transport);
             workers.push(worker);
         }
-        let area = spec.graphics.map(|Graphics { renderer, services }| {
+        let old_sound = spec.old_sound.map(|(slot, speaker)| {
+            let address = layout::DEVICES + u64::from(slot) * u64::from(virtio::pci::SIZE);
+            let card = Arc::new(Mutex::new(Hda::new(address as u32, memory.clone(), interrupts.clone(), speaker)));
+            devices.add(address, u64::from(hda::SIZE), card.clone());
+            bus.add(slot, card.clone());
+            card
+        });
+        let area = if let Some(Graphics { renderer, services }) = spec.graphics {
             let start = memory.end().next_multiple_of(shared::AREA_SIZE);
             let area = Arc::new(Area::new(start, Arc::new(ToPartition(Arc::clone(&partition)))));
             let timelines = Arc::new(Timelines::new(line(layout::FENCES_INTERRUPT)));
             renderer.connect(Arc::new(Sides { memory: memory.clone(), area: area.clone(), timelines: timelines.clone() }));
-            let pipe = Pipe::new(memory.clone(), services, line(layout::PIPE_INTERRUPT));
-            devices.add(layout::PIPE, pipe::SIZE, Arc::new(Mutex::new(pipe)));
+            let pipe = Pipe::start(memory.clone(), services, line(layout::PIPE_INTERRUPT))?;
+            devices.add(layout::PIPE, pipe::SIZE, pipe);
             let fences = Fences::new(memory.clone(), renderer.clone(), timelines);
             devices.add(layout::FENCES, fences::SIZE, Arc::new(Mutex::new(fences)));
             let address = layout::DEVICES + u64::from(layout::SHARED_MEMORY_SLOT) * u64::from(virtio::pci::SIZE);
             let shared = Arc::new(Mutex::new(SharedMemory::new(address as u32, memory.clone(), area, renderer)));
             devices.add(address, u64::from(shared::REGISTERS_SIZE), shared.clone());
             bus.add(layout::SHARED_MEMORY_SLOT, shared);
-            start
-        });
+            Some(start)
+        } else {
+            None
+        };
         ports.add(u64::from(pci::PORTS), u64::from(pci::PORTS_SIZE), Arc::new(Mutex::new(bus)));
 
         memory.write(layout::FIRMWARE_START, &power::FIRMWARE)?;
@@ -295,7 +309,7 @@ impl Machine {
         let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default();
         let clock = Clock::new(processors[0].tsc()?, partition.tsc_frequency()?, now);
 
-        Ok(Self { partition, processors, workers, board: Board { memory, ports, devices, io_apic, clock }, serial, switch })
+        Ok(Self { partition, processors, workers, old_sound, board: Board { memory, ports, devices, io_apic, clock }, serial, switch })
     }
 
     /// Ends the machine from outside while it runs.
@@ -310,9 +324,10 @@ impl Machine {
 
     /// Runs the machine until it ends.
     pub fn run(self) -> Ending {
-        let Self { partition, processors, workers, board, switch, .. } = self;
+        let Self { partition, processors, workers, old_sound, board, switch, .. } = self;
         let count = processors.len() as u32;
-        let bells: Vec<_> = workers.iter().map(Worker::bell).collect();
+        let sound_bell = old_sound.as_ref().map(|card| lock(card).bell());
+        let bells: Vec<_> = workers.iter().map(Worker::bell).chain(sound_bell.clone()).collect();
         let over = AtomicBool::new(false);
         std::thread::scope(|scope| {
             for (index, mut worker) in workers.into_iter().enumerate() {
@@ -323,6 +338,18 @@ impl Machine {
                         let _end = EndOnPanic(switch);
                         while !over.load(Ordering::Acquire) {
                             worker.turn();
+                        }
+                    })
+                    .expect("Windows starts a thread for every device");
+            }
+            if let (Some(card), Some(bell)) = (&old_sound, &sound_bell) {
+                let (over, switch) = (&over, &switch);
+                std::thread::Builder::new()
+                    .name("sound card".to_string())
+                    .spawn_scoped(scope, move || {
+                        let _end = EndOnPanic(switch);
+                        while !over.load(Ordering::Acquire) {
+                            Hda::turn(card, &**bell);
                         }
                     })
                     .expect("Windows starts a thread for every device");

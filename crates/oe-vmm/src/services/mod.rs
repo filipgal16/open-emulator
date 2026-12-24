@@ -4,6 +4,7 @@
 //! mostly through [sockets](crate::virtio::vsock), in older ones and for drawing through
 //! [pipes](crate::goldfish::pipe). Either way the first thing they send is the name of a service.
 
+pub mod adb;
 pub mod clipboard;
 mod drawing;
 mod messages;
@@ -11,6 +12,7 @@ mod messages;
 use std::sync::Arc;
 
 use crate::goldfish::Renderer;
+use adb::Visitors;
 use clipboard::Clipboard;
 
 /// Our end of one channel. It closes when it is dropped.
@@ -18,13 +20,21 @@ pub trait Service: Send {
     /// Takes what the guest sent, and adds what there is to say to `answer`. `false` hangs up.
     fn hear(&mut self, data: &[u8], answer: &mut Vec<u8>) -> bool;
 
-    /// For a service that also speaks unasked: how to tell its carrier that it has something to say. A carrier
-    /// that cannot be woken, like the pipe, never calls this.
+    /// For a service that also speaks unasked: how to tell its carrier that it has something to say, or has room
+    /// again.
     fn attach(&mut self, _wake: Wake) {}
 
     /// Adds what there is to say unasked, in whole messages. The carrier asks when it is woken and the guest has
-    /// been given everything before, so what a guest does not take stays here and does not pile up.
-    fn say(&mut self, _message: &mut Vec<u8>) {}
+    /// been given everything before, so what a guest does not take stays here and does not pile up. `false` hangs
+    /// up, and says nothing more.
+    fn say(&mut self, _message: &mut Vec<u8>) -> bool {
+        true
+    }
+
+    /// Whether the guest may go on writing. Only the pipe asks: a socket tells the guest its room by itself.
+    fn has_room(&self) -> bool {
+        true
+    }
 }
 
 /// Wakes a service's carrier, from any thread. It only rings a bell, and never waits.
@@ -76,19 +86,23 @@ impl Service for Reception {
         self.wake = Some(wake);
     }
 
-    fn say(&mut self, message: &mut Vec<u8>) {
-        if let Some(service) = &mut self.service {
-            service.say(message);
-        }
+    fn say(&mut self, message: &mut Vec<u8>) -> bool {
+        self.service.as_mut().is_none_or(|service| service.say(message))
+    }
+
+    fn has_room(&self) -> bool {
+        self.service.as_ref().is_none_or(|service| service.has_room())
     }
 }
 
 /// The services of this machine. `properties` are settings that Android fetches while it starts, `clipboard`
-/// is the one it shares with the PC, and `started` is called when it has started.
+/// is the one it shares with the PC, `visitors` are the programs on the PC that want to talk to Android 11's adb,
+/// and `started` is called when Android has started.
 pub fn directory(
     renderer: Option<Arc<dyn Renderer>>,
     properties: Vec<(String, String)>,
     clipboard: Arc<Clipboard>,
+    visitors: Arc<Visitors>,
     started: impl Fn() + Send + Sync + 'static,
 ) -> Directory {
     let started = Arc::new(started);
@@ -102,6 +116,9 @@ pub fn directory(
             "qemud:fingerprintlisten" => messages::fingers(),
             "qemud:camera" => Box::new(messages::Cameras::default()),
             "clipboard" => clipboard.channel(),
+            "qemud:gps" => Box::new(messages::Satellites),
+            "qemud:gsm" => Box::new(messages::Modem::default()),
+            "qemud:adb:5555" => visitors.channel(),
             "QemuMiscPipe" => Box::new(messages::Progress::new(started.clone())),
             _ => return None,
         })
@@ -122,7 +139,8 @@ mod tests {
     fn programs_find_their_service_by_name() {
         let notes = Arc::new(Notes::default());
         let clipboard = Clipboard::new(|_| {});
-        let services = directory(Some(notes.clone()), Vec::new(), clipboard.clone(), || {});
+        let visitors = Arc::new(Visitors::default());
+        let services = directory(Some(notes.clone()), Vec::new(), clipboard.clone(), visitors.clone(), || {});
         let mut program = Reception::new(services.clone());
         assert_eq!(talk(&mut program, b"pipe:GLProcess"), (true, vec![]));
         assert_eq!(talk(&mut program, b"Pipe\0\x64\0\0\0"), (true, 7u64.to_le_bytes().to_vec()));
@@ -134,7 +152,7 @@ mod tests {
 
         assert!(!talk(&mut Reception::new(services.clone()), b"pipe:opengles\0").0, "we draw through shared memory");
         assert!(!talk(&mut Reception::new(services.clone()), &[b'a'; NAME_MOST + 1]).0);
-        let without = directory(None, Vec::new(), clipboard, || {});
+        let without = directory(None, Vec::new(), clipboard, visitors, || {});
         assert!(!talk(&mut Reception::new(without), b"refcount\0").0, "nobody draws here");
     }
 }

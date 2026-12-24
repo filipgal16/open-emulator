@@ -9,14 +9,14 @@
 //! limited by both sides saying how much they have room for.
 
 use std::collections::{HashMap, VecDeque};
-use std::io::{Read, Write};
 use std::net::{Shutdown, TcpStream};
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::mpsc::{Receiver, Sender, SyncSender, TryRecvError, channel, sync_channel};
+use std::sync::mpsc::{Receiver, Sender, TryRecvError, channel};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use crate::services::{Directory, Reception, Service};
+use crate::streams::{self, Incoming, Outgoing};
 use crate::virtio::queue::{Chain, Queue};
 use crate::virtio::{Bell, Device, Kind, Settings};
 
@@ -32,9 +32,6 @@ const FROM_GUEST: usize = 1;
 
 /// How much the guest may send before we have passed it on.
 const ROOM: u32 = 1 << 20;
-/// How much is read from Windows at a time, and how many of those wait for the guest.
-const PIECE: usize = 1 << 16;
-const PIECES_WAITING: usize = 8;
 /// How many answers may wait for the guest.
 const WAITING_MOST: usize = 1024;
 /// How many connections the guest may have to our services, and how much a service may have said that the
@@ -155,9 +152,9 @@ struct Stream {
     /// When we called the guest for it.
     called: Instant,
     /// What Windows sent. There from the moment the guest has accepted.
-    incoming: Option<Receiver<Vec<u8>>>,
+    incoming: Option<Incoming>,
     /// What the guest sent, on its way to Windows.
-    outgoing: Option<Sender<Vec<u8>>>,
+    outgoing: Option<Outgoing>,
 }
 
 impl Drop for Stream {
@@ -378,7 +375,10 @@ impl Vsock {
                 match &mut connection.peer {
                     Peer::Service(service) => {
                         let mut message = Vec::new();
-                        service.say(&mut message);
+                        if !service.say(&mut message) {
+                            closed = Some(*ports);
+                            break;
+                        }
                         connection.rest = message.into();
                     }
                     Peer::Windows(Stream { incoming: Some(incoming), .. }) => match incoming.try_recv() {
@@ -411,10 +411,13 @@ impl Vsock {
             return true;
         }
         if let Some(ports) = closed {
-            // Windows' side has hung up. The guest answers with a reset, which removes the connection.
-            self.tell(ports, operation::SHUTDOWN, BOTH_WAYS);
             if let Some(Connection { peer: Peer::Windows(stream), .. }) = self.connections.get_mut(&ports) {
+                // Windows' side has hung up. The guest answers with a reset, which removes the connection.
                 stream.incoming = None;
+                self.tell(ports, operation::SHUTDOWN, BOTH_WAYS);
+            } else {
+                self.tell(ports, operation::RESET, 0);
+                self.connections.remove(&ports);
             }
         }
         closed.is_some()
@@ -441,42 +444,17 @@ fn head(ports: Ports, connection: &mut Connection, operation: u16, flags: u32) -
 /// Starts the two threads of a connection to Windows.
 fn join(stream: &mut Stream, passed_on: &Arc<AtomicU32>, bell: Option<Arc<dyn Bell>>) -> std::io::Result<()> {
     let bell = bell.ok_or(std::io::ErrorKind::NotConnected)?;
-    let (mut from_windows, mut to_windows) = (stream.stream.try_clone()?, stream.stream.try_clone()?);
-    let (incoming, receiver) = sync_channel(PIECES_WAITING);
-    let (outgoing, sent) = channel::<Vec<u8>>();
-    let passed_on = passed_on.clone();
-    let their_bell = bell.clone();
-    let named = |name: &str| std::thread::Builder::new().name(name.to_string());
-    named("from Windows").spawn(move || {
-        read_all(&mut from_windows, incoming, &*bell);
-        // Without a sender the device sees the end; wake it to look.
-        bell.ring();
-    })?;
-    named("to Windows").spawn(move || {
-        while let Ok(data) = sent.recv() {
-            if to_windows.write_all(&data).is_err() {
-                break;
-            }
-            let before = passed_on.fetch_add(data.len() as u32, Ordering::AcqRel);
-            // Ring only when the device has something to tell the guest.
-            if (before.wrapping_add(data.len() as u32) ^ before) & !(ROOM / 4 - 1) != 0 {
-                their_bell.ring();
-            }
+    let (their_bell, passed_on) = (bell.clone(), passed_on.clone());
+    let sent = move |size| {
+        let before = passed_on.fetch_add(size as u32, Ordering::AcqRel);
+        // Ring only when the device has something to tell the guest.
+        if (before.wrapping_add(size as u32) ^ before) & !(ROOM / 4 - 1) != 0 {
+            their_bell.ring();
         }
-        let _ = to_windows.shutdown(Shutdown::Both);
-    })?;
-    (stream.incoming, stream.outgoing) = (Some(receiver), Some(outgoing));
+    };
+    let (incoming, outgoing) = streams::carry(&stream.stream, move || bell.ring(), sent)?;
+    (stream.incoming, stream.outgoing) = (Some(incoming), Some(outgoing));
     Ok(())
-}
-
-fn read_all(stream: &mut TcpStream, incoming: SyncSender<Vec<u8>>, bell: &dyn Bell) {
-    let mut buffer = vec![0; PIECE];
-    while let Ok(size @ 1..) = stream.read(&mut buffer) {
-        if incoming.send(buffer[..size].to_vec()).is_err() {
-            return;
-        }
-        bell.ring();
-    }
 }
 
 impl Device for Vsock {
@@ -532,6 +510,7 @@ impl Device for Vsock {
 
 #[cfg(test)]
 mod tests {
+    use std::io::{Read, Write};
     use std::net::{Ipv4Addr, TcpListener};
 
     use super::*;

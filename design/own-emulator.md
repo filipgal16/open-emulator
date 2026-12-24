@@ -225,7 +225,8 @@ emulator until milestone 8.
   line; or, if the owner decides so, Android 14 in its place and a way to carry people's data over.
 - **Done when** a list of twenty popular apps and games behaves as on Google's emulator, and every
   Android version the app offers runs on ours.
-- **So far (24 December 2026):** sound and the shared clipboard work with Android 14.
+- **So far (24 December 2026):** sound and the shared clipboard work with Android 14. Android 11 starts on our
+  machine too, all four of its images, with sound, touch, keys and Wi-Fi.
 
 ### 7. It starts at once
 

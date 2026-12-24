@@ -1,8 +1,8 @@
-//! Boots Google's Android 14 image, unmodified, types into its shell, calls its adb, and looks at its screen.
+//! Boots Google's images of Android 14 and 11, unmodified, types into their shell, calls adb, and looks at the screen.
 //!
 //! The tests need the Windows Hypervisor Platform, the image, and for the screen the graphics library of Google's
 //! emulator. Where one is missing they say so and pass: CI has none. `OPEN_VMM_IMAGE` and `OPEN_VMM_GRAPHICS` name
-//! other folders.
+//! other folders, `OPEN_VMM_OLD_IMAGE` that of Android 11.
 #![cfg(all(windows, target_arch = "x86_64"))]
 
 use std::ffi::OsStr;
@@ -26,6 +26,15 @@ fn folder(variable: &str, beside: &str, file: &str) -> Result<PathBuf, String> {
 fn image() -> Result<PathBuf, String> {
     oe_whp::availability().map_err(|error| error.to_string())?;
     folder("OPEN_VMM_IMAGE", "system-images/android-34/google_apis/x86_64", "system.img")
+}
+
+fn old_image() -> Result<PathBuf, String> {
+    oe_whp::availability().map_err(|error| error.to_string())?;
+    folder("OPEN_VMM_OLD_IMAGE", "system-images/android-30/default/x86_64", "system.img")
+}
+
+fn graphics() -> Result<PathBuf, String> {
+    folder("OPEN_VMM_GRAPHICS", "emulator", "lib64/libgfxstream_backend.dll")
 }
 
 /// A machine whose serial port is ours. It ends with the test.
@@ -136,7 +145,11 @@ fn android_starts_and_keeps_what_it_writes() {
     android.wait_for("kept-42");
     android.type_line("until grep -q wlan0: /proc/net/dev; do sleep 1; done; echo radio-$((40+2))");
     android.wait_for("radio-42");
-    // adb starts at about the same time. Until then nobody answers.
+    adb_answers(&android);
+}
+
+/// adb starts at about the same time as Android's shell. Until then nobody answers.
+fn adb_answers(android: &Android) {
     let end = Instant::now() + Duration::from_secs(30);
     let answer = loop {
         match call_adb(android.adb_port) {
@@ -144,14 +157,40 @@ fn android_starts_and_keeps_what_it_writes() {
             answer => break answer,
         }
     };
-    // This image lets everybody in (`ro.adb.secure` is 0). Another would ask who we are.
+    // These images let everybody in (`ro.adb.secure` is 0). Another would ask who we are.
     assert!(matches!(answer.as_deref(), Some("CNXN" | "AUTH")), "adb answers: {answer:?}");
+}
+
+/// What Android 11 has in place of what the other tests try: its adb, its sound card, and the files that a new
+/// phone finds on its disk.
+#[test]
+fn android_11_starts_too() {
+    let (image, graphics) = match old_image().and_then(|image| Ok((image, graphics()?))) {
+        Ok(folders) => folders,
+        Err(reason) => return eprintln!("skipped: {reason}"),
+    };
+    let data = tempfile::tempdir().unwrap();
+    let key = data.path().join("key");
+    std::fs::write(&key, "the-key me@pc").unwrap();
+    // Not `--sound`: a clock takes the place of the speaker, and nobody hears the test.
+    // Its adb comes through the pipe, which is there for the graphics.
+    let more = ["--memory".as_ref(), "3072".as_ref(), "--graphics".as_ref(), graphics.as_os_str(), "--adb-key".as_ref(), key.as_os_str()];
+    let mut android = Android::start(&image, &data.path().join("phone"), &more);
+    android.wait_for("starting service 'zygote'");
+    let check: Vec<_> = android.text.lines().filter(|line| line.contains("e2fsck: ")).collect();
+    assert!(!check.is_empty() && !check.iter().any(|line| line.contains("MODIFIED")), "nothing to repair: {check:?}");
+    adb_answers(&android);
+    android.type_line("su 0 cat /data/misc/adb/adb_keys; su 0 ls /data/misc/wifi; echo files-$((40+2))");
+    android.wait_for("files-42");
+    assert!(android.text.contains("the-key") && android.text.contains("WifiConfigStore.xml"), "{}", android.text);
+    android.type_line("su 0 cat /proc/asound/cards; echo cards-$((40+2))");
+    android.wait_for("cards-42");
+    assert!(android.text.contains("HDA Intel"), "{}", android.text);
 }
 
 #[test]
 fn we_see_what_android_shows() {
-    let folders = image().and_then(|image| Ok((image, folder("OPEN_VMM_GRAPHICS", "emulator", "lib64/libgfxstream_backend.dll")?)));
-    let (image, graphics) = match folders {
+    let (image, graphics) = match image().and_then(|image| Ok((image, graphics()?))) {
         Ok(folders) => folders,
         Err(reason) => return eprintln!("skipped: {reason}"),
     };

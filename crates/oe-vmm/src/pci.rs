@@ -88,6 +88,11 @@ impl Config {
         at + 2
     }
 
+    /// Keeps capabilities away from everything before `offset`.
+    pub fn leave_room(&mut self, offset: u8) {
+        self.next_capability = self.next_capability.max(offset);
+    }
+
     /// Lets the guest change some bits.
     pub fn allow(&mut self, offset: u8, bits: &[u8]) {
         self.writable[usize::from(offset)..][..bits.len()].copy_from_slice(bits);

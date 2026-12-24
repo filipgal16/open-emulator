@@ -12,7 +12,7 @@ use crate::sdk::open_vmm::{self, PROGRAM};
 
 const SUFFIX: &str = "_own";
 /// The Androids that our machine can run.
-const VERSIONS: &[u32] = &[34];
+const VERSIONS: &[u32] = &[30, 34];
 /// How many GB a new phone has for apps and files. It takes as much of the disk as is used.
 const ROOM_GB: u32 = 8;
 
@@ -28,6 +28,8 @@ struct Command<'a> {
     graphics: &'a Path,
     name: &'a str,
     adb_port: u16,
+    /// The public half of adb's key, for an Android that asks who is calling.
+    adb_key: Option<&'a Path>,
     device: &'a DeviceIdentity,
     tuning: &'a GuestTuning,
 }
@@ -43,6 +45,9 @@ impl Command<'_> {
         add("--pictures", &self.name);
         add("--control", &self.name);
         add("--adb-port", &self.adb_port.to_string());
+        if let Some(key) = self.adb_key {
+            add("--adb-key", &key);
+        }
         add("--processors", &self.tuning.cores.to_string());
         add("--memory", &self.tuning.ram_mb.to_string());
         if let (Some(width), Some(height), Some(density)) = (self.device.lcd_width, self.device.lcd_height, self.device.lcd_density) {
@@ -58,9 +63,10 @@ impl Command<'_> {
 impl SdkEngine {
     /// Has Android remember our machine's Wi-Fi, which is its only way to the internet. Google's image does so in
     /// its own first setup, but not once our settings say that the setup is done, and not after somebody has reset
-    /// the network settings.
+    /// the network settings. Not every Android lets us be root, and Android 11 does not ask for it.
     pub(super) async fn join_wifi(&self, serial: &str) {
-        const JOIN: &str = "cmd wifi list-networks | grep -q AndroidWifi || su 0 cmd wifi connect-network AndroidWifi open";
+        const JOIN: &str = "cmd wifi list-networks | grep -q AndroidWifi \
+            || su 0 cmd wifi connect-network AndroidWifi open || cmd wifi connect-network AndroidWifi open";
         let joined = self.adb().shell(serial, JOIN, Arc::new(|_, _| {}), Duration::from_secs(20)).await;
         if !joined.is_ok_and(|joined| joined.success()) {
             self.log("Android could not be told to use the machine's Wi-Fi");
@@ -96,7 +102,13 @@ impl SdkEngine {
         avd_state(self.layout(), avd_name).join("open-vmm.log")
     }
 
-    pub(super) fn launch_own(&self, profile: &GuestProfile, recipe: Option<&RomRecipe>, tuning: &GuestTuning) -> Result<Launch> {
+    pub(super) async fn launch_own(
+        &self,
+        profile: &GuestProfile,
+        recipe: Option<&RomRecipe>,
+        tuning: &GuestTuning,
+        on_log: LogHandler,
+    ) -> Result<Launch> {
         let avd_name = &profile.avd_name;
         let program = std::env::current_exe()?.with_file_name(PROGRAM);
         if !program.exists() {
@@ -111,12 +123,20 @@ impl SdkEngine {
         // A phone keeps its data when the ROM changes, and is prepared again.
         let is_ready = self.state().provisioning || self.is_provisioned(profile, recipe).is_some();
         let image = system_image_path(self.layout(), &profile.image_tag, profile.api_level);
+        // adb makes its key when it runs for the first time. Android 11 takes it only while the phone is new: without
+        // it, one from the Play Store image would never let the app in.
+        self.adb().start_server(on_log).await;
+        let adb_key = adb_key().filter(|key| key.is_file());
+        if adb_key.is_none() {
+            self.log("Android may refuse adb: its key was not found");
+        }
         let command = Command {
             image: image.parent().unwrap_or(Path::new("")),
             folder: &folder,
             graphics: &self.layout().sdk_root.join("emulator"),
             name: &self.machine_name(avd_name),
             adb_port,
+            adb_key: adb_key.as_deref(),
             device: &self.device()?,
             tuning,
         };
@@ -204,9 +224,10 @@ mod tests {
         assert!(is_ours(&name) && !is_ours(&compat().avd_name));
         assert!(name.starts_with(&compat().avd_name));
 
-        // Android 11 stays with Google's emulator, whatever is chosen.
-        ours.set_profile(Some("openemu".into()));
-        assert_eq!(ours.profile().unwrap().avd_name, load_profile(&android_root(), "openemu").unwrap().avd_name);
+        // Android 11 too.
+        ours.set_profile(Some("play".into()));
+        let play = load_profile(&android_root(), "play").unwrap().avd_name;
+        assert_eq!(ours.profile().unwrap().avd_name, format!("{play}{SUFFIX}"));
     }
 
     /// Changing the setting while Android runs must not start a second one, nor lose the first.
@@ -234,6 +255,7 @@ mod tests {
             graphics: Path::new("C:/emulator"),
             name: "open-emulator-1",
             adb_port: 5557,
+            adb_key: Some(Path::new("C:/me/adbkey.pub")),
             device: &engine.device().unwrap(),
             tuning: &tuning,
         };
@@ -241,6 +263,7 @@ mod tests {
         let value = |option: &str| arguments.iter().position(|argument| argument == option).map(|at| arguments[at + 1].as_str());
         assert_eq!(value("--android"), Some("C:/a b/image"));
         assert_eq!((value("--processors"), value("--memory"), value("--adb-port")), (Some("6"), Some("4096"), Some("5557")));
+        assert_eq!(value("--adb-key"), Some("C:/me/adbkey.pub"));
         assert_eq!((value("--pictures"), value("--control")), (Some("open-emulator-1"), Some("open-emulator-1")));
         assert!(["--sound", "--clipboard"].iter().all(|option| arguments.iter().any(|argument| argument == option)));
         // Square, so that Android can take the window's shape.

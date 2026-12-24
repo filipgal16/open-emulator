@@ -77,6 +77,41 @@ impl Service for Cameras {
     }
 }
 
+/// The satellites, from which nothing is heard. Without anybody at the other end, Android's side of it crashes
+/// and starts again, for ever.
+pub struct Satellites;
+
+impl Service for Satellites {
+    fn hear(&mut self, _: &[u8], _: &mut Vec<u8>) -> bool {
+        true
+    }
+}
+
+/// The part of a phone that makes calls. It takes orders like an old modem, one on each line. This one is there
+/// and can do nothing, as in a tablet.
+#[derive(Default)]
+pub struct Modem {
+    heard: Vec<u8>,
+}
+
+impl Service for Modem {
+    fn hear(&mut self, data: &[u8], answer: &mut Vec<u8>) -> bool {
+        self.heard.extend(data);
+        let mut taken = 0;
+        while let Some(end) = self.heard[taken..].iter().position(|byte| *byte == b'\r') {
+            // The first order only says how to answer.
+            let known = self.heard[taken..].starts_with(b"ATE0");
+            answer.extend_from_slice(if known { b"OK\r" } else { b"ERROR\r" });
+            if answer.len() > ANSWER_MOST {
+                return false;
+            }
+            taken += end + 1;
+        }
+        self.heard.drain(..taken);
+        self.heard.len() <= WORD_MOST
+    }
+}
+
 /// Settings that Android fetches while it starts. A message with nothing but a zero ends the list.
 pub fn boot_properties(properties: Vec<(String, String)>) -> Box<dyn Service> {
     texts(move |text| {
@@ -199,5 +234,14 @@ mod tests {
         assert_eq!(talk(&mut progress, &messages[20..]), (true, messages[14..].to_vec()));
         assert_eq!(count.load(Ordering::Relaxed), 1);
         assert!(!talk(&mut progress, &[0xFF; 4]).0);
+    }
+
+    #[test]
+    fn the_modem_is_there_and_can_do_nothing() {
+        let (mut modem, mut answer) = (Modem::default(), Vec::new());
+        assert!(modem.hear(b"ATE0Q0V1\rAT+CR", &mut answer));
+        assert!(modem.hear(b"EG=2\r", &mut answer));
+        assert_eq!(answer, b"OK\rERROR\r");
+        assert!(!modem.hear(&[b'A'; WORD_MOST + 1], &mut answer), "an order without an end");
     }
 }

@@ -3,11 +3,12 @@
 //! The image stays as it is. What the device writes goes to files in a folder of its own, which this
 //! makes when the device starts for the first time.
 
+use std::fs::File;
 use std::io::{Error, Result};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use oe_formats::mkfs;
+use oe_formats::mkfs::{self, Entry};
 
 use crate::disk::{self, Image};
 use crate::virtio;
@@ -50,6 +51,8 @@ pub struct Ready {
     pub kernel: Vec<u8>,
     pub ramdisk: Vec<u8>,
     pub command_line: String,
+    /// It has no sockets to us, so its adb calls us through a pipe.
+    pub old: bool,
     /// The disks, each with its place on the PCI bus.
     pub disks: Vec<(u8, Box<dyn virtio::Device>)>,
 }
@@ -94,35 +97,101 @@ const DRAWING: [(&str, &str); 5] = [
     ("androidboot.qemu.vsync", "60"),
 ];
 
+/// Both of these for Android 11. There each setting comes twice: as `ro.kernel.<name>`, and as `ro.boot.<name>`
+/// if it starts with `androidboot.`.
+const OLD_SETTINGS: [(&str, &str); 9] = [
+    ("qemu", "1"),
+    ("android.qemud", "1"),
+    ("androidboot.hardware", "ranchu"),
+    ("androidboot.boot_devices", "pci0000:00/0000:00:03.0"),
+    ("androidboot.serialno", "EMULATOR37X1X11X0"),
+    ("androidboot.veritymode", "enforcing"),
+    ("qemu.dalvik.vm.heapsize", "576m"),
+    ("qemu.virtiowifi", "1"),
+    ("qemu.settings.system.screen_off_timeout", "2147483647"),
+];
+const OLD_DRAWING: [(&str, &str); 6] = [
+    ("qemu.gles", "1"),
+    ("qemu.gltransport", "asg"),
+    ("androidboot.hardware.gltransport", "asg"),
+    ("qemu.opengles.version", "196608"),
+    ("qemu.uirenderer", "skiagl"),
+    ("qemu.vsync", "60"),
+];
+
+/// The last version of Android, by the number of its interfaces, that is "old" here: it reads its settings from
+/// the kernel's command line and not from behind the ramdisk, and knows no [sockets](crate::virtio::vsock) to
+/// us, only [pipes](crate::goldfish::pipe).
+const OLD: u32 = 30;
+
 impl Android {
+    /// The user's key alone. The file also says whose it is, which is none of Android's business.
+    fn key(&self) -> Option<&str> {
+        self.adb_key.as_deref()?.split_whitespace().next()
+    }
+
+    /// Makes the disk of a new device. An old Android finds two things there that it does not take from its
+    /// settings: the key of the user's adb, and the Wi-Fi network that the image comes with. Android itself sees to
+    /// it that everything there is labelled.
+    fn furnish(&self, disk: &mut File, size: u64, old: bool) -> Result<()> {
+        const SYSTEM: u16 = 1000;
+        const WIFI: u16 = 1010;
+        const SHELL: u16 = 2000;
+        const MISC: u16 = 9998;
+        let entry = |path, mode, user, group, content| Entry { path, mode, user, group, content };
+        let key = self.key().map(|key| format!("{key}\n"));
+        let network = read(&self.image.join("data/misc/wifi/WifiConfigStore.xml")).ok();
+        let mut entries = Vec::new();
+        if old {
+            entries.push(entry("/misc", 0o1771, SYSTEM, MISC, None));
+            if let Some(key) = &key {
+                entries.push(entry("/misc/adb", 0o2750, SYSTEM, SHELL, None));
+                entries.push(entry("/misc/adb/adb_keys", 0o640, SYSTEM, SHELL, Some(key.as_bytes())));
+            }
+            if let Some(network) = &network {
+                entries.push(entry("/misc/wifi", 0o770, WIFI, WIFI, None));
+                entries.push(entry("/misc/wifi/WifiConfigStore.xml", 0o660, SYSTEM, WIFI, Some(network)));
+            }
+        }
+        mkfs::ext4(disk, size, &identity()?, &entries)
+    }
+
     /// Reads the image, and makes the device's own disks if there are none yet.
     pub fn prepare(&self) -> Result<Ready> {
         std::fs::create_dir_all(&self.data)?;
         let [cache, userdata, metadata] = ["cache.img", "userdata.img", "metadata.img"].map(|name| self.data.join(name));
         once(&cache, |new| disk::create(new, CACHE_SIZE).map(drop))?;
         once(&metadata, |new| std::fs::copy(self.image.join("encryptionkey.img"), new).map(drop))?;
+        let properties = read(&self.image.join("build.prop")).unwrap_or_default();
+        let old = version(&properties).is_some_and(|version| version <= OLD);
         once(&userdata, |new| {
             let size = self.room.next_multiple_of(mkfs::GROUP).max(mkfs::GROUP);
-            mkfs::ext4(&mut disk::create(new, size)?, size, &identity()?)
+            self.furnish(&mut disk::create(new, size)?, size, old)
         })?;
 
-        let drawing = self.screen.iter().flat_map(|_| DRAWING.iter());
+        let (always, drawing) = if old { (&OLD_SETTINGS[..], &OLD_DRAWING[..]) } else { (&SETTINGS[..], &DRAWING[..]) };
+        let drawing = self.screen.iter().flat_map(|_| drawing);
         let mut settings: Vec<(String, String)> =
-            SETTINGS.iter().chain(drawing).map(|(name, value)| ((*name).to_string(), (*value).to_string())).collect();
+            always.iter().chain(drawing).map(|(name, value)| ((*name).to_string(), (*value).to_string())).collect();
         settings.extend(checksums(&read(&self.image.join("VerifiedBootParams.textproto")).unwrap_or_default()));
-        // The first word is the key. The second says whose it is, which is none of Android's business.
-        if let Some(key) = self.adb_key.as_deref().and_then(|key| key.split_whitespace().next()) {
+        if let Some(key) = self.key().filter(|_| !old) {
             settings.push(("androidboot.qemu.adb.pubkey".to_string(), key.to_string()));
         }
         let mut ramdisk = read(&self.image.join("ramdisk.img"))?;
-        append_settings(&mut ramdisk, &settings);
+        let mut command_line = COMMAND_LINE.to_string();
+        if old {
+            command_line.extend(settings.iter().map(|(name, value)| format!(" {name}={value}")));
+        } else {
+            append_settings(&mut ramdisk, &settings);
+        }
 
         let disk = |slot, name: &str, image: Image| (slot, Box::new(Disk::new(image, name)) as Box<dyn virtio::Device>);
         let original = |name: &str| open(&self.image.join(name), Image::read_only);
         Ok(Ready {
             kernel: read(&self.image.join("kernel-ranchu"))?,
             ramdisk,
-            command_line: COMMAND_LINE.to_string(),
+            command_line,
+            old,
             disks: vec![
                 disk(SYSTEM, "system", original("system.img")?),
                 disk(CACHE, "cache", open(&cache, Image::writable)?),
@@ -158,6 +227,12 @@ fn once(path: &Path, make: impl FnOnce(&Path) -> Result<()>) -> Result<()> {
         make(new)?;
         std::fs::rename(new, path)
     })
+}
+
+/// The version of Android in an image, by the number of its interfaces.
+fn version(properties: &[u8]) -> Option<u32> {
+    let text = String::from_utf8_lossy(properties);
+    text.lines().find_map(|line| line.trim().strip_prefix("ro.build.version.sdk=")?.parse().ok())
 }
 
 fn identity() -> Result<mkfs::Identity> {
@@ -214,6 +289,30 @@ mod tests {
         let file = b"# comment\nmajor_version: 2\nparam: \"androidboot.vbmeta.size=6656\"\nparam: \"androidboot.vbmeta.hash_alg=sha256\"\n";
         let expected = [("androidboot.vbmeta.size", "6656"), ("androidboot.vbmeta.hash_alg", "sha256")];
         assert_eq!(checksums(file), expected.map(|(name, value)| (name.to_string(), value.to_string())));
+    }
+
+    #[test]
+    fn android_11_is_told_on_the_command_line() {
+        let folder = tempfile::tempdir().unwrap();
+        let image = folder.path().to_path_buf();
+        for name in ["kernel-ranchu", "ramdisk.img", "system.img", "vendor.img", "encryptionkey.img"] {
+            std::fs::write(image.join(name), [1; 1024]).unwrap();
+        }
+        std::fs::write(image.join("VerifiedBootParams.textproto"), "param: \"androidboot.vbmeta.size=6144\"\n").unwrap();
+        std::fs::write(image.join("build.prop"), "a=b\r\nro.build.version.sdk=30\r\n").unwrap();
+        let screen = Some(Screen { width: 720, height: 1280, density: 320 });
+        let android = Android { image, data: folder.path().join("device"), room: 1, adb_key: Some("the-key me@pc".to_string()), screen };
+        let ready = android.prepare().unwrap();
+        assert_eq!(ready.ramdisk, [1; 1024]);
+        for setting in ["qemu=1", "androidboot.hardware=ranchu", "qemu.gltransport=asg", "androidboot.vbmeta.size=6144"] {
+            assert!(ready.command_line.split(' ').any(|word| word == setting), "{setting}");
+        }
+        assert!(ready.old && ready.command_line.len() < 2048, "Linux 5.4 takes no longer one");
+        // It does not look for the key there, but on its disk.
+        assert!(!ready.command_line.contains("the-key"));
+        drop(ready);
+        let disk = std::fs::read(android.data.join("userdata.img")).unwrap();
+        assert!(disk.chunks(4096).any(|block| block.starts_with(b"the-key\n\0")));
     }
 
     #[test]

@@ -130,7 +130,7 @@ impl Service for Channel {
         }
     }
 
-    fn say(&mut self, message: &mut Vec<u8>) {
+    fn say(&mut self, message: &mut Vec<u8>) -> bool {
         let mut state = self.clipboard.state();
         if state.channels == self.number
             && state.unsent
@@ -140,6 +140,7 @@ impl Service for Channel {
             message.extend(text.as_bytes());
             state.unsent = false;
         }
+        true
     }
 }
 

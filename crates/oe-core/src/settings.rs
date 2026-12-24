@@ -80,7 +80,7 @@ pub struct Settings {
     /// Let the emulator show its own window, toolbar and all, instead of keeping it hidden and
     /// showing Android inside ours. Off by default.
     pub emulator_window: bool,
-    /// Run Android 14 on our own machine, `open-vmm`, instead of Google's emulator. Off while it is being tried out.
+    /// Run Android on our own machine, `open-vmm`, instead of Google's emulator. Off while it is being tried out.
     pub own_machine: bool,
 }
 
