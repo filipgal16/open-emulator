@@ -41,7 +41,11 @@ impl Screen {
     /// What Android asks for while it starts, besides the size, which it learns from the renderer.
     pub fn properties(&self) -> Vec<(String, String)> {
         // The second says that the phone has no buttons, so Android draws its own.
-        let properties = [("qemu.sf.lcd_density", self.density.to_string()), ("qemu.hw.mainkeys", "0".to_string())];
+        let properties = [
+            ("qemu.sf.lcd_density", self.density.to_string()),
+            ("qemu.hw.mainkeys", "0".to_string()),
+            ("qemu.sf.fake_camera", "back".to_string()),
+        ];
         properties.map(|(name, value)| (name.to_string(), value)).to_vec()
     }
 }
@@ -80,7 +84,7 @@ const CACHE_SIZE: u64 = 66 << 20;
 const COMMAND_LINE: &str = "8250.nr_uarts=1 console=ttyS0,115200 printk.devkmsg=on loop.max_part=7";
 
 /// What Android itself is told, besides what comes with the image.
-const SETTINGS: [(&str, &str); 8] = [
+const SETTINGS: [(&str, &str); 9] = [
     ("androidboot.hardware", "ranchu"),
     ("androidboot.boot_devices", "pci0000:00/0000:00:03.0 pci0000:00/0000:00:06.0"),
     ("androidboot.serialno", "EMULATOR37X1X11X0"),
@@ -90,6 +94,8 @@ const SETTINGS: [(&str, &str); 8] = [
     ("androidboot.dalvik.vm.heapsize", "576m"),
     // Its Wi-Fi is the one of `virtio::wifi`.
     ("androidboot.qemu.virtiowifi", "1"),
+    // It has a camera that shows a picture of its own. Apps that find none at all may crash.
+    ("androidboot.qemu.legacy_fake_camera", "1"),
 ];
 
 /// What it is told when there is a screen: drawing commands go through shared memory, there is OpenGL ES 3.0,
@@ -104,7 +110,7 @@ const DRAWING: [(&str, &str); 5] = [
 
 /// Both of these for Android 11. There each setting comes twice: as `ro.kernel.<name>`, and as `ro.boot.<name>`
 /// if it starts with `androidboot.`.
-const OLD_SETTINGS: [(&str, &str); 9] = [
+const OLD_SETTINGS: [(&str, &str); 10] = [
     ("qemu", "1"),
     ("android.qemud", "1"),
     ("androidboot.hardware", "ranchu"),
@@ -114,6 +120,7 @@ const OLD_SETTINGS: [(&str, &str); 9] = [
     ("qemu.dalvik.vm.heapsize", "576m"),
     ("qemu.virtiowifi", "1"),
     ("qemu.settings.system.screen_off_timeout", "2147483647"),
+    ("qemu.legacy_fake_camera", "1"),
 ];
 const OLD_DRAWING: [(&str, &str); 6] = [
     ("qemu.gles", "1"),

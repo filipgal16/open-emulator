@@ -137,6 +137,7 @@ pub fn directory(
             "qemud:boot-properties" => messages::boot_properties(properties.clone()),
             "qemud:fingerprintlisten" => messages::fingers(),
             "qemud:camera" => Box::new(messages::Cameras::default()),
+            "FakeRotatingCameraSensor" => Box::new(messages::Posture::default()),
             "clipboard" => clipboard.channel(),
             "qemud:gps" => Box::new(messages::Satellites),
             "qemud:gsm" => Box::new(messages::Modem::default()),
