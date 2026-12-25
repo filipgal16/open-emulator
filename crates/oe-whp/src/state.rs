@@ -252,6 +252,7 @@ mod tests {
     use std::sync::Arc;
     use std::time::{Duration, Instant};
 
+    use super::State;
     use crate::{Access, Config, LongMode, Outside, Partition, Stop, Vcpu};
 
     // The guest: counts for ever, in an ordinary register and in the upper half of a wide one. At rsi it leaves both
@@ -397,6 +398,19 @@ mod tests {
         threads.into_iter().map(|thread| thread.join().unwrap()).collect()
     }
 
+    /// A processor may leave out the part for the old way to calculate with fractions as long as that is as it was
+    /// at the start. This writes it out.
+    fn whole(mut state: State) -> State {
+        const WHAT_IS_THERE: usize = 512;
+        if state.wide[WHAT_IS_THERE] & 1 == 0 {
+            state.wide[WHAT_IS_THERE] |= 1;
+            state.wide[..24].fill(0);
+            state.wide[32..160].fill(0);
+            state.wide[..2].copy_from_slice(&0x037F_u16.to_le_bytes());
+        }
+        state
+    }
+
     #[test]
     fn processors_go_on_in_another_partition() {
         if let Err(reason) = crate::availability() {
@@ -426,7 +440,7 @@ mod tests {
             partition.stop_time().unwrap();
             for (processor, state) in processors.iter_mut().zip(&states) {
                 processor.load(state).unwrap();
-                assert_eq!(processor.save().unwrap(), *state, "it knows it all");
+                assert_eq!(whole(processor.save().unwrap()), whole(state.clone()), "it knows it all");
             }
             partition.go_on().unwrap();
         }
