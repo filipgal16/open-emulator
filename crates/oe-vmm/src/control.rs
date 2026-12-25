@@ -5,10 +5,14 @@
 //! | `touch 0 540 960 512 1 40 80 0` | for each finger its number, its place, and how hard it presses; zero lifts it |
 //! | `key GoHome` | presses the key with this name |
 //! | `type a line\nand another` | types a text; `\n` is a new line, and `\\` a backslash |
-//! | `state` | answers `open-vmm 1`, the number of this process, and the port for adb or 0 |
+//! | `state` | answers `open-vmm 2`, the number of this process, the port for adb or 0, and one more word |
 //! | `stop` | ends the machine at once, like a pulled plug |
+//! | `save` | writes the machine down and ends it. The next one with the same options goes on from there |
 //!
-//! Only `state` has an answer.
+//! The answer to `state` begins with `open-vmm 1` if the machine cannot be saved. The word at its end is `saves` while
+//! the machine writes itself down, and else `goes-on` if it was saved before, or `starts`.
+//!
+//! `save` only has an answer if it does not work, and the machine goes on: `no`, and why. No other order has one.
 
 use std::io::{BufRead, BufReader, Read, Result, Write};
 use std::sync::{Arc, Mutex};
@@ -17,9 +21,9 @@ use crate::bus::lock;
 use crate::power::{Ending, Switch};
 use crate::virtio::input::{Finger, Keys, Touch};
 
-/// What `state` answers first. The number changes with the orders, because the program that asks may be newer
-/// than this one.
-const GREETING: &str = "open-vmm 1";
+/// What `state` answers first. The number says which orders there are, because the program that asks may be newer
+/// than this one. The second knows how to save.
+const GREETINGS: [&str; 2] = ["open-vmm 1", "open-vmm 2"];
 
 /// Carries out orders.
 #[derive(Clone)]
@@ -28,6 +32,9 @@ pub struct Control {
     pub keys: Arc<Keys>,
     pub adb_port: Option<u16>,
     pub switch: Switch,
+    pub can_save: bool,
+    /// Whether it has gone on from where it was saved.
+    pub is_saved: bool,
 }
 
 impl Control {
@@ -57,11 +64,25 @@ impl Control {
                     Some(())
                 }
                 "state" => {
-                    let answer = format!("{GREETING} {} {}\n", std::process::id(), self.adb_port.unwrap_or(0));
+                    let greeting = GREETINGS[usize::from(self.can_save)];
+                    let does = match () {
+                        () if self.switch.is_saving() => "saves",
+                        () if self.is_saved => "goes-on",
+                        () => "starts",
+                    };
+                    let answer = format!("{greeting} {} {} {does}\n", std::process::id(), self.adb_port.unwrap_or(0));
                     Some(caller.get_mut().write_all(answer.as_bytes())?)
                 }
                 "stop" => {
                     self.switch.end(Ending::Stopped);
+                    Some(())
+                }
+                "save" if self.can_save => {
+                    // Nobody would lift them when the machine goes on.
+                    lock(&self.touch).lift();
+                    if let Some(refusal) = self.switch.save() {
+                        caller.get_mut().write_all(format!("no {refusal}\n").as_bytes())?;
+                    }
                     Some(())
                 }
                 _ => None,
@@ -139,8 +160,8 @@ mod tests {
 
     fn machine() -> (Control, Input, Input) {
         let ((screen, touch), (keyboard, keys)) = (touch_screen(100, 200), keyboard());
-        let control = Control { touch: Arc::new(Mutex::new(touch)), keys: Arc::new(keys), adb_port: Some(5555), switch: Switch::default() };
-        (control, screen, keyboard)
+        let (touch, keys, switch) = (Arc::new(Mutex::new(touch)), Arc::new(keys), Switch::default());
+        (Control { touch, keys, adb_port: Some(5555), switch, can_save: true, is_saved: true }, screen, keyboard)
     }
 
     fn say(control: &Control, orders: &str) -> String {
@@ -158,9 +179,36 @@ mod tests {
         say(&control, "key GoBack\ntype a\\nb\\\\\n");
         let pressed: Vec<_> = keyboard.events().into_iter().filter(|event| event.2 == 1).map(|event| event.1).collect();
         assert_eq!(pressed, [158, 30, 28, 48, 43]);
-        assert_eq!(say(&control, "state\nstate"), format!("open-vmm 1 {} 5555\n", std::process::id()).repeat(2));
+        assert_eq!(say(&control, "state\nstate"), format!("open-vmm 2 {} 5555 goes-on\n", std::process::id()).repeat(2));
         assert!(!control.switch.ended());
         say(&control, "stop\n");
+        assert_eq!(control.switch.wait(), Ending::Stopped);
+    }
+
+    #[test]
+    fn a_machine_is_saved_if_it_can_be() {
+        let (mut control, ..) = machine();
+        (control.can_save, control.is_saved) = (false, false);
+        assert_eq!(say(&control, "save\nstate\n"), format!("open-vmm 1 {} 5555 starts\n", std::process::id()));
+        assert!(!control.switch.ended());
+        control.can_save = true;
+        // The first time it goes on. The second time somebody pulls the plug all the same.
+        let there = control.clone();
+        let machine = std::thread::spawn(move || {
+            assert_eq!(there.switch.wait(), Ending::Save);
+            let state = say(&there, "state\n");
+            there.switch.go_on("the disk is full".to_string());
+            state
+        });
+        assert_eq!(say(&control, "save\n"), "no the disk is full\n");
+        assert!(machine.join().unwrap().ends_with(" saves\n") && !control.switch.ended());
+        let there = control.clone();
+        let other = std::thread::spawn(move || {
+            assert_eq!(there.switch.wait(), Ending::Save);
+            say(&there, "stop\n")
+        });
+        assert_eq!((say(&control, "save\n"), other.join().unwrap()), Default::default());
+        control.switch.go_on("too late".to_string());
         assert_eq!(control.switch.wait(), Ending::Stopped);
     }
 

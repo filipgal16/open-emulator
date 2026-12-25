@@ -14,6 +14,7 @@ use std::sync::{Arc, Mutex};
 
 use crate::bus::{self, Device};
 use crate::memory::{GuestMemory, OutOfRange};
+use crate::record::{Kept, Record};
 use crate::services::{Directory, Reception, Service};
 
 pub const SIZE: u64 = 0x2000;
@@ -87,6 +88,16 @@ struct Channel {
 }
 
 impl Channel {
+    /// Channel `id`, newly opened, with its page and the number of buffers that has room for.
+    fn open(id: u32, page: u64, buffers: u32, services: &Directory, wakes: &Sender<u32>) -> Self {
+        let mut service = Reception::new(services.clone());
+        let wakes = wakes.clone();
+        service.attach(Arc::new(move || {
+            let _ = wakes.send(id);
+        }));
+        Self { page, buffers, service: Some(service), unread: VecDeque::new(), reader_waits: false, writer_waits: false }
+    }
+
     /// The buffers of the current command: their addresses and sizes, [`PIECE`] bytes in all at most.
     fn buffers(&self, memory: &GuestMemory) -> Result<Vec<(u64, usize)>, OutOfRange> {
         let mut buffers = Vec::new();
@@ -276,14 +287,7 @@ impl Pipe {
             if buffers > BUFFERS_MOST || self.channels.len() >= CHANNELS_MOST {
                 return self.memory.write(page + RESULT, &INVALID.to_le_bytes());
             }
-            let mut service = Reception::new(self.services.clone());
-            let wakes = self.wakes.clone();
-            service.attach(Arc::new(move || {
-                let _ = wakes.send(id);
-            }));
-            let (service, unread) = (Some(service), VecDeque::new());
-            let channel = Channel { page, buffers, service, unread, reader_waits: false, writer_waits: false };
-            self.channels.insert(id, channel);
+            self.channels.insert(id, Channel::open(id, page, buffers, &self.services, &self.wakes));
             self.memory.write(page + RESULT, &0i32.to_le_bytes())?;
         }
         Ok(())
@@ -313,6 +317,26 @@ impl Pipe {
             (self.line)(false);
         }
         count
+    }
+}
+
+impl Kept for Pipe {
+    fn keep(&mut self, record: &mut Record) {
+        record.keep([&mut self.listed, &mut self.list, &mut self.list_room, &mut self.opening]);
+        let mut ids: Vec<u32> = self.channels.keys().copied().collect();
+        ids.keep(record);
+        for id in ids {
+            let new = || Channel::open(id, 0, 0, &self.services, &self.wakes);
+            let channel = self.channels.entry(id).or_insert_with(new);
+            record.keep([&mut channel.page, &mut channel.buffers, &mut channel.unread]);
+            record.keep([&mut channel.reader_waits, &mut channel.writer_waits]);
+            let mut is_open = channel.service.is_some();
+            is_open.keep(record);
+            channel.service.take_if(|_| !is_open);
+            if let Some(service) = &mut channel.service {
+                service.keep(record);
+            }
+        }
     }
 }
 
@@ -352,6 +376,17 @@ impl Device for Pipe {
             _ => {}
         }
     }
+
+    /// The interrupt may have come just after the wires were written down. And a service that did not come back as it
+    /// was has something to say.
+    fn resume(&mut self) {
+        if !self.listed.is_empty() {
+            (self.line)(true);
+        }
+        for id in self.channels.keys() {
+            let _ = self.wakes.send(*id);
+        }
+    }
 }
 
 #[cfg(test)]
@@ -360,9 +395,14 @@ mod tests {
     use std::sync::atomic::{AtomicBool, Ordering};
 
     use super::*;
+    use crate::record::test;
 
     /// Repeats what it hears, and hangs up at "bye".
     struct Echo;
+
+    impl Kept for Echo {
+        fn keep(&mut self, _: &mut Record) {}
+    }
 
     impl Service for Echo {
         fn hear(&mut self, data: &[u8], answer: &mut Vec<u8>) -> bool {
@@ -387,7 +427,7 @@ mod tests {
 
     impl Driver {
         fn new() -> Self {
-            let (memory, up) = (GuestMemory::new(1 << 20), Arc::new(AtomicBool::new(false)));
+            let (memory, up) = (GuestMemory::new(1 << 20).unwrap(), Arc::new(AtomicBool::new(false)));
             let services: Directory = Arc::new(|name| (name == "echo").then(|| Box::new(Echo) as Box<dyn Service>));
             let line = up.clone();
             let (mut device, woken) = Pipe::new(memory.clone(), services, Box::new(move |on| line.store(on, Ordering::Relaxed)));
@@ -538,6 +578,10 @@ mod tests {
         wake: Arc<Mutex<Option<crate::services::Wake>>>,
     }
 
+    impl Kept for Door {
+        fn keep(&mut self, _: &mut Record) {}
+    }
+
     impl Service for Door {
         fn hear(&mut self, _: &[u8], _: &mut Vec<u8>) -> bool {
             true
@@ -558,6 +602,27 @@ mod tests {
         fn has_room(&self) -> bool {
             self.open.load(Ordering::Relaxed)
         }
+    }
+
+    #[test]
+    fn channels_go_on_after_the_machine_was_saved() {
+        let (mut before, mut after) = (Driver::new(), Driver::new());
+        for id in [3, 4, 5] {
+            before.open(id);
+        }
+        assert_eq!(before.write(3, b"echo\0hello!!!!"), 14);
+        assert_eq!((before.write(4, b"ec"), before.command(4, command::WAKE_ON_READ)), (2, 0));
+        assert_eq!((before.write(5, b"echo\0"), before.write(5, b"bye")), (5, 3));
+        test::pass(&mut before.device, &mut after.device);
+        after.device.resume();
+        let mut woken: Vec<u32> = after.woken.try_iter().collect();
+        woken.sort();
+        assert_eq!(woken, [3, 4, 5]);
+        assert_eq!(after.transfer(3, command::READ, 7, 2), 9);
+        assert_eq!(after.memory.read_array(DATA), Ok(*b"hello!!"));
+        // The rest of the name, and then the guest hears what it waits for.
+        assert_eq!((after.write(4, b"ho\0now"), after.list()), (6, vec![(4, BECAUSE_READ)]));
+        assert_eq!((after.write(5, b"more"), after.transfer(5, command::READ, 7, 1)), (FAILED, 3));
     }
 
     #[test]

@@ -3,8 +3,8 @@
 //! The device has a large range of the guest's addresses, the [`Area`], with nothing behind them at first.
 //! A program in the guest opens the device and says what for:
 //!
-//! - **Drawing.** It gets a [`Channel`]: memory of the renderer's, which appears in the area. From then on
-//!   the program writes its commands there, and touches a register only when the renderer has fallen asleep.
+//! - **Drawing.** It gets a [`Channel`], whose memory appears in the area. From then on the program writes its
+//!   commands there, and touches a register only when the renderer has fallen asleep.
 //! - **Memory** for pictures that Android draws without the graphics card. The program takes a block of the
 //!   area and we put memory behind it. Later it tells the renderer the block's address.
 
@@ -12,16 +12,18 @@ use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex};
 
 use crate::bus::{Device, lock};
-use crate::goldfish::{Channel, Renderer};
+use crate::goldfish::{CHANNEL_SIZE, Channel, RINGS_SIZE, Renderer};
 use crate::memory::{GuestMemory, PAGE, Pages};
 use crate::pci::{Config, Function, Identity};
+use crate::record::{Kept, Record};
 
 /// How much of the guest's addresses the registers and the area take.
 pub const REGISTERS_SIZE: u32 = 0x1000;
 pub const AREA_SIZE: u64 = 16 << 30;
 
-/// How much memory Android's own drawing may take. A buffer for a phone's screen is about 10 MB.
-const MEMORY_MOST: u64 = 2 << 30;
+/// How much memory may be behind the area: 1 GB if there are as many channels as there can be, and the rest for
+/// Android's own drawing. A buffer for a phone's screen is about 10 MB.
+const MEMORY_MOST: u64 = 3 << 30;
 
 // The guest may not make us keep count of more than this, far more than Android ever asks for.
 const BLOCKS_MOST: usize = 16384;
@@ -63,12 +65,18 @@ struct Blocks {
     lent: HashMap<u64, Vec<Arc<Pages>>>,
 }
 
+#[derive(Default)]
 struct Block {
     size: u64,
-    /// The guest sees memory here.
-    shown: bool,
-    /// The memory, unless it is a channel's.
+    /// The memory that the guest sees here.
     pages: Option<Arc<Pages>>,
+}
+
+impl Kept for Block {
+    fn keep(&mut self, record: &mut Record) {
+        self.size.keep(record);
+        record.pages(&mut self.pages, self.size);
+    }
 }
 
 impl Area {
@@ -95,7 +103,7 @@ impl Area {
         if AREA_SIZE - offset < size {
             return None;
         }
-        blocks.taken.insert(offset, Block { size, shown: false, pages: None });
+        blocks.taken.insert(offset, Block { size, pages: None });
         Some((offset, size))
     }
 
@@ -107,49 +115,56 @@ impl Area {
     }
 
     /// Puts new memory behind a block, all zeros.
-    fn fill(&self, offset: u64) -> bool {
+    fn fill(&self, offset: u64) -> Option<Arc<Pages>> {
         let mut blocks = lock(&self.blocks);
         let used = blocks.memory;
-        let Some(block) = blocks.taken.get_mut(&offset) else { return false };
-        if block.shown || block.size > MEMORY_MOST - used {
-            return false;
+        let block = blocks.taken.get_mut(&offset)?;
+        if block.pages.is_some() || block.size > MEMORY_MOST - used {
+            return None;
         }
-        let Some(pages) = Pages::new(block.size) else { return false };
+        let pages = Arc::new(Pages::new(block.size)?);
         // SAFETY: the block keeps the pages until `empty`, which hides them first.
         if !unsafe { self.stage.show(pages.start(), self.start + offset, block.size) } {
-            return false;
+            return None;
         }
-        (block.shown, block.pages) = (true, Some(Arc::new(pages)));
-        blocks.memory = used + block.size;
-        true
+        block.pages = Some(pages.clone());
+        blocks.memory = used + pages.size();
+        Some(pages)
     }
 
     /// Takes away what is behind a block. False if there is no such block.
     fn empty(&self, offset: u64) -> bool {
         let mut blocks = lock(&self.blocks);
         let Some(block) = blocks.taken.get_mut(&offset) else { return false };
-        if std::mem::take(&mut block.shown) {
-            self.stage.hide(self.start + offset, block.size);
-        }
-        if block.pages.take().is_some() {
-            blocks.memory -= blocks.taken[&offset].size;
+        if let Some(pages) = block.pages.take() {
+            self.stage.hide(self.start + offset, pages.size());
+            blocks.memory -= pages.size();
         }
         true
     }
 
-    /// Shows a channel's memory. It has to be freed before the channel is dropped.
-    fn show(&self, channel: &dyn Channel) -> Option<u64> {
-        let (host, size) = channel.memory();
-        let (offset, _) = self.take(size)?;
-        // SAFETY: the memory is the channel's, which outlives the block, as the caller promises.
-        let shown = unsafe { self.stage.show(host, self.start + offset, size) };
-        if let Some(block) = lock(&self.blocks).taken.get_mut(&offset) {
-            block.shown = shown;
+    /// The memory behind a block.
+    fn pages(&self, offset: u64) -> Option<Arc<Pages>> {
+        lock(&self.blocks).taken.get(&offset)?.pages.clone()
+    }
+
+    /// Keeps all blocks, and what is in them.
+    fn keep(&self, record: &mut Record) {
+        let mut blocks = lock(&self.blocks);
+        blocks.taken.keep(record);
+        if !record.is_read() {
+            return;
         }
-        if !shown {
-            self.free(offset);
+        let mut memory = 0;
+        for (offset, block) in &blocks.taken {
+            let Some(pages) = &block.pages else { continue };
+            // SAFETY: as in `fill`.
+            if !unsafe { self.stage.show(pages.start(), self.start + offset, block.size) } {
+                record.short();
+            }
+            memory += block.size;
         }
-        shown.then_some(offset)
+        blocks.memory = memory;
     }
 
     /// See [`Guest::borrow`](crate::goldfish::Guest::borrow).
@@ -225,8 +240,6 @@ mod drawing {
     pub const WAKE: u64 = 3;
 }
 
-/// A channel's memory begins with the rings that say what is where in the buffer behind them.
-const RINGS_SIZE: u64 = 3 * PAGE;
 const DRAWING_VERSION: u64 = 1;
 
 /// What a program that takes memory may ask.
@@ -246,7 +259,7 @@ struct User {
 enum Purpose {
     Unknown,
     /// With the channel, and where its memory appears.
-    Drawing(Option<(Box<dyn Channel>, u64)>),
+    Drawing(Option<(Arc<dyn Channel>, u64)>),
     Memory,
 }
 
@@ -328,6 +341,15 @@ impl SharedMemory {
         }
     }
 
+    /// All channels for drawing.
+    pub fn channels(&self) -> Vec<Arc<dyn Channel>> {
+        let channel = |user: &User| match &user.purpose {
+            Purpose::Drawing(Some((channel, _))) => Some(channel.clone()),
+            _ => None,
+        };
+        self.users.values().filter_map(channel).collect()
+    }
+
     /// How many programs have a channel for drawing.
     fn drawing(&self) -> usize {
         self.users.values().filter(|user| matches!(user.purpose, Purpose::Drawing(Some(_)))).count()
@@ -354,22 +376,19 @@ impl SharedMemory {
             }
             (Purpose::Drawing(channel), drawing::WHERE_IS_RING) => {
                 if channel.is_none() && room_to_draw {
-                    *channel = self.renderer.open_channel().and_then(|new| {
-                        let offset = self.area.show(&*new)?;
-                        Some((new, offset))
-                    });
+                    *channel = open_channel(&self.area, &*self.renderer);
                 }
                 channel.as_ref().map_or((0, REFUSED), |(_, offset)| (RINGS_SIZE, *offset))
             }
-            (Purpose::Drawing(Some((channel, offset))), drawing::WHERE_IS_BUFFER) => {
-                (channel.memory().1 - RINGS_SIZE, *offset + RINGS_SIZE)
+            (Purpose::Drawing(Some((_, offset))), drawing::WHERE_IS_BUFFER) => {
+                (CHANNEL_SIZE - RINGS_SIZE, *offset + RINGS_SIZE)
             }
             (Purpose::Drawing(_), drawing::VERSION) => (size.min(DRAWING_VERSION), DONE),
             (Purpose::Drawing(Some((channel, _))), drawing::WAKE) => {
                 channel.wake();
                 (size, DONE)
             }
-            (Purpose::Memory, FILL) => (size, if self.area.fill(block) { DONE } else { REFUSED }),
+            (Purpose::Memory, FILL) => (size, if self.area.fill(block).is_some() { DONE } else { REFUSED }),
             (Purpose::Memory, EMPTY) => (size, if self.area.empty(block) { DONE } else { REFUSED }),
             _ => {
                 trace!("message {what} to the shared memory");
@@ -378,6 +397,55 @@ impl SharedMemory {
         };
         // The page was there a moment ago.
         let _ = self.memory.write(page + 8, &[size, answer].map(u64::to_le_bytes).concat());
+    }
+}
+
+/// Opens a channel with new memory in the area. Returns where that is, too.
+fn open_channel(area: &Area, renderer: &dyn Renderer) -> Option<(Arc<dyn Channel>, u64)> {
+    let (offset, _) = area.take(CHANNEL_SIZE)?;
+    let channel = area.fill(offset).and_then(|memory| renderer.open_channel(memory, None));
+    if channel.is_none() {
+        area.free(offset);
+    }
+    Some((channel?, offset))
+}
+
+/// With all channels. The renderer saves its own things after this, but loads them before.
+impl Kept for SharedMemory {
+    fn keep(&mut self, record: &mut Record) {
+        self.area.keep(record);
+        record.keep([&mut self.config, &mut self.registers, &mut self.last_handle]);
+        // Who draws, and with what: where the channel's memory is, and what the renderer knows.
+        type User = (u32, (u64, (u8, Option<(u64, Vec<u8>)>)));
+        let write = |(handle, user): (&u32, &self::User)| {
+            let purpose = match &user.purpose {
+                Purpose::Unknown => (0, None),
+                Purpose::Memory => (1, None),
+                Purpose::Drawing(channel) => (2, channel.as_ref().map(|(channel, offset)| (*offset, channel.save()))),
+            };
+            (*handle, (user.page, purpose))
+        };
+        let mut users: Vec<User> = self.users.iter().map(write).collect();
+        users.keep(record);
+        if !record.is_read() {
+            return;
+        }
+        for (handle, (page, (purpose, channel))) in users {
+            let open = |(offset, saved): (u64, Vec<u8>)| {
+                let memory = self.area.pages(offset).filter(|memory| memory.size() == CHANNEL_SIZE);
+                let channel = memory.and_then(|memory| self.renderer.open_channel(memory, Some(&saved)));
+                if channel.is_none() {
+                    record.damaged();
+                }
+                Some((channel?, offset))
+            };
+            let purpose = match purpose {
+                0 => Purpose::Unknown,
+                1 => Purpose::Memory,
+                _ => Purpose::Drawing(channel.and_then(open)),
+            };
+            self.users.insert(handle, self::User { page, purpose });
+        }
     }
 }
 
@@ -425,6 +493,7 @@ impl Device for SharedMemory {
 mod tests {
     use super::*;
     use crate::goldfish::test::Notes;
+    use crate::record::test;
 
     const START: u64 = 0x4_0000_0000;
     const MESSAGES: u64 = 0x3000;
@@ -454,7 +523,7 @@ mod tests {
 
     impl Driver {
         fn new() -> Self {
-            let (memory, seen, notes) = (GuestMemory::new(1 << 20), Arc::new(Seen::default()), Arc::new(Notes::default()));
+            let (memory, seen, notes) = (GuestMemory::new(1 << 20).unwrap(), Arc::new(Seen::default()), Arc::new(Notes::default()));
             let area = Arc::new(Area::new(START, seen.clone()));
             Self { device: SharedMemory::new(0xC001_0000, memory.clone(), area, notes.clone()), memory, seen, notes }
         }
@@ -578,7 +647,7 @@ mod tests {
     fn a_guest_cannot_take_blocks_without_end() {
         let mut driver = Driver::new();
         // All but one, put there directly, because taking them one by one is slow.
-        let taken = (0..BLOCKS_MOST as u64 - 1).map(|n| (n * PAGE, Block { size: PAGE, shown: false, pages: None }));
+        let taken = (0..BLOCKS_MOST as u64 - 1).map(|n| (n * PAGE, Block { size: PAGE, pages: None }));
         lock(&driver.device.area.blocks).taken.extend(taken);
         let last = driver.take(PAGE);
         driver.set(BLOCK_SIZE, PAGE);
@@ -599,6 +668,38 @@ mod tests {
     }
 
     #[test]
+    fn everything_is_there_again_after_it_was_saved() {
+        let (mut before, mut after) = (Driver::new(), Driver::new());
+        let (idle, memory, drawing) = (before.open(purpose::MEMORY), before.open(purpose::MEMORY), before.open(purpose::DRAWING));
+        assert_eq!(before.close(idle), 0);
+        let (empty, block) = (before.take(PAGE), before.take(2 * PAGE));
+        assert_eq!(before.ask(memory, START + block, 2 * PAGE, FILL).1, DONE);
+        let (_, channel) = before.ask(drawing, 0, 0, drawing::WHERE_IS_RING);
+        for (offset, fill) in [(block, 3), (channel, 4)] {
+            // SAFETY: nobody else uses the memory of these two.
+            unsafe { before.device.area.pages(offset).unwrap().start().add(PAGE as usize).write(fill) };
+        }
+        test::pass(&mut before.device, &mut after.device);
+        assert_eq!(after.notes.take(), ["open a thread"]);
+        let sizes = |driver: &Driver| lock(&driver.seen.0).iter().map(|(at, (_, size))| (*at, *size)).collect::<Vec<_>>();
+        assert_eq!(sizes(&after), [(START + block, 2 * PAGE), (START + channel, CHANNEL_SIZE)]);
+        assert_eq!(sizes(&after), sizes(&before));
+        for (offset, fill) in [(block, 3), (channel, 4)] {
+            // SAFETY: as above.
+            assert_eq!(unsafe { *after.device.area.pages(offset).unwrap().start().add(PAGE as usize) }, fill);
+        }
+        assert_eq!(lock(&after.device.area.blocks).memory, 2 * PAGE + CHANNEL_SIZE);
+        // The programs go on with the numbers they have.
+        assert_eq!(after.ask(drawing, 0, 0, drawing::WHERE_IS_RING), (RINGS_SIZE, channel));
+        assert_eq!(after.ask(drawing, 0, 0, drawing::WAKE).1, DONE);
+        assert_eq!(after.ask(memory, START + empty, PAGE, FILL).1, DONE);
+        assert_eq!(after.ask(idle, 0, 0, 0), (0, 0), "it was closed");
+        assert_eq!(after.close(drawing), 0);
+        assert_eq!(after.notes.take(), ["wake", "closed"]);
+        assert_eq!(after.open(purpose::MEMORY), drawing + 1);
+    }
+
+    #[test]
     fn a_number_in_use_is_not_given_out_again() {
         let mut driver = Driver::new();
         assert_eq!((driver.command(command::OPEN), driver.get(HANDLE)), (0, 1));
@@ -608,29 +709,21 @@ mod tests {
         assert_eq!((driver.command(command::OPEN), driver.get(HANDLE)), (0, 2));
     }
 
-    /// A channel without memory, to fill the device with.
-    struct Idle;
-
-    impl Channel for Idle {
-        fn memory(&self) -> (*mut u8, u64) {
-            (std::ptr::null_mut(), 0)
-        }
-
-        fn wake(&self) {}
-    }
-
     #[test]
     fn only_so_many_programs_draw_at_once() {
         let mut driver = Driver::new();
+        let (idle, offset) = open_channel(&driver.device.area, &*driver.notes).unwrap();
         for handle in 1000..999 + DRAWING_MOST as u32 {
-            let purpose = Purpose::Drawing(Some((Box::new(Idle), u64::MAX)));
+            let purpose = Purpose::Drawing(Some((idle.clone(), offset)));
             driver.device.users.insert(handle, User { page: 0, purpose });
         }
         let (last, one_more) = (driver.open(purpose::DRAWING), driver.open(purpose::DRAWING));
-        assert_eq!(driver.ask(last, 0, 0, drawing::WHERE_IS_RING), (RINGS_SIZE, 0));
+        // Behind the one above.
+        let there = (RINGS_SIZE, CHANNEL_SIZE);
+        assert_eq!(driver.ask(last, 0, 0, drawing::WHERE_IS_RING), there);
         assert_eq!(driver.ask(one_more, 0, 0, drawing::WHERE_IS_RING), (0, REFUSED));
-        assert_eq!(driver.ask(last, 0, 0, drawing::WHERE_IS_RING), (RINGS_SIZE, 0), "it has its channel");
+        assert_eq!(driver.ask(last, 0, 0, drawing::WHERE_IS_RING), there, "it has its channel");
         assert_eq!(driver.close(last), 0);
-        assert_eq!(driver.ask(one_more, 0, 0, drawing::WHERE_IS_RING), (RINGS_SIZE, 0));
+        assert_eq!(driver.ask(one_more, 0, 0, drawing::WHERE_IS_RING), there);
     }
 }

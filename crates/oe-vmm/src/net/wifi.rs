@@ -5,6 +5,7 @@ use std::time::{Duration, Instant};
 
 use super::ROUTER_MAC;
 use super::packet::{ETHERNET, Mac};
+use crate::record::{Kept, Record};
 
 /// The network that Google's Android images join by themselves.
 const NAME: &[u8] = b"AndroidWifi";
@@ -54,12 +55,20 @@ pub struct AccessPoint {
     /// Who has joined.
     phone: Option<Mac>,
     number: u16,
-    since: Instant,
+    /// What its clock showed at a moment, in microseconds.
+    clock: (u64, Instant),
 }
 
 impl Default for AccessPoint {
     fn default() -> Self {
-        Self { phone: None, number: 0, since: Instant::now() }
+        Self { phone: None, number: 0, clock: (0, Instant::now()) }
+    }
+}
+
+impl Kept for AccessPoint {
+    fn keep(&mut self, record: &mut Record) {
+        self.clock = (self.time(), Instant::now());
+        record.keep([&mut self.phone, &mut self.number, &mut self.clock.0]);
     }
 }
 
@@ -73,6 +82,10 @@ pub fn is_for_us(frame: &[u8]) -> bool {
 }
 
 impl AccessPoint {
+    fn time(&self) -> u64 {
+        self.clock.0 + self.clock.1.elapsed().as_micros() as u64
+    }
+
     /// Takes a frame that the phone sent. What there is to say to it goes to `answers`. Returns the packet for the
     /// network that was in it, which then has the head it would have on a cable.
     pub fn hear<'a>(&mut self, frame: &'a mut [u8], answers: &mut Vec<Vec<u8>>) -> Option<&'a [u8]> {
@@ -134,14 +147,13 @@ impl AccessPoint {
 
     fn describe(&mut self, kind: u8, to: Mac) -> Vec<u8> {
         let head = self.head(kind, 0, to);
-        let time = self.since.elapsed().as_micros() as u64;
         let name = [&[0, NAME.len() as u8], NAME].concat();
         // Nothing is kept for a phone that sleeps.
         const NOTHING_WAITS: [u8; 6] = [5, 4, 0, 1, 0, 0];
         const NO_OLD_PHONES_HERE: [u8; 3] = [42, 1, 0];
         [
             &head[..],
-            &time.to_le_bytes(),
+            &self.time().to_le_bytes(),
             &RHYTHM.to_le_bytes(),
             &ABILITIES,
             &name,

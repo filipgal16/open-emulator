@@ -16,6 +16,7 @@ use crate::bus::{Device, lock};
 use crate::ioapic::{Message, Processors};
 use crate::memory::{GuestMemory, OutOfRange};
 use crate::pci::{Config, Function, Identity};
+use crate::record::{Kept, Record};
 use crate::speaker::{AHEAD, Format, Speaker, Ticker, Voice};
 use crate::virtio::{Bell, PlainBell};
 
@@ -112,6 +113,14 @@ struct Stream {
     started: bool,
 }
 
+/// A stream that ran starts again by itself, and goes on in the same buffer.
+impl Kept for Stream {
+    fn keep(&mut self, record: &mut Record) {
+        record.keep([&mut self.control, &mut self.done, &mut self.position, &mut self.length, &mut self.last]);
+        record.keep([&mut self.format, &mut self.list, &mut self.buffers, &mut self.buffer, &mut self.offset]);
+    }
+}
+
 impl Stream {
     fn runs(&self) -> bool {
         self.control & STREAM_RUN != 0
@@ -171,7 +180,8 @@ pub struct Hda {
     memory: GuestMemory,
     processors: Arc<dyn Processors>,
     bell: Arc<dyn Bell>,
-    since: Instant,
+    /// What the clock showed at a moment.
+    clock: (u32, Instant),
     codec: Codec,
     control: u32,
     awake: u8,
@@ -214,7 +224,7 @@ impl Hda {
             memory,
             processors,
             bell,
-            since: Instant::now(),
+            clock: (0, Instant::now()),
             codec: Codec::default(),
             control: 0,
             awake: 0,
@@ -233,6 +243,11 @@ impl Hda {
             voice,
             microphone: None,
         }
+    }
+
+    /// The clock, which ticks 24 million times a second.
+    fn ticks(&self) -> u32 {
+        self.clock.0.wrapping_add((self.clock.1.elapsed().as_nanos() * 24 / 1000) as u32)
     }
 
     pub fn bell(&self) -> Arc<dyn Bell> {
@@ -311,6 +326,7 @@ impl Hda {
         if std::mem::take(&mut self.streams[number].started) {
             if number == OUTPUT { self.voice.close() } else { self.microphone = None }
         }
+        self.streams[number].buffers.clear();
     }
 
     /// What the device's thread does: starts what the guest has started, and moves samples.
@@ -336,7 +352,10 @@ impl Hda {
 
     fn start(&mut self, number: usize) -> io::Result<()> {
         let stream = &mut self.streams[number];
-        stream.load(&self.memory).map_err(io::Error::other)?;
+        // They are there already if the machine was saved while the stream ran.
+        if stream.buffers.is_empty() {
+            stream.load(&self.memory).map_err(io::Error::other)?;
+        }
         let format = stream.samples();
         if number == OUTPUT {
             self.voice.open(format)?;
@@ -406,8 +425,7 @@ impl Hda {
         put(CODECS_AWAKE, &[self.awake]);
         put(INTERRUPTS_ON, &self.interrupts_on.to_le_bytes());
         put(INTERRUPTS, &self.causes().to_le_bytes());
-        // It ticks 24 million times a second.
-        put(CLOCK, &((self.since.elapsed().as_nanos() * 24 / 1000) as u32).to_le_bytes());
+        put(CLOCK, &self.ticks().to_le_bytes());
         put(ORDERS_LOW, &self.orders.to_le_bytes());
         put(ORDERS_WRITTEN, &[self.orders_written]);
         put(ORDERS_READ, &self.orders_read.to_le_bytes());
@@ -536,6 +554,17 @@ impl Function for Hda {
     }
 }
 
+impl Kept for Hda {
+    fn keep(&mut self, record: &mut Record) {
+        self.clock = (self.ticks(), Instant::now());
+        record.keep([&mut self.config, &mut self.clock.0, &mut self.codec, &mut self.streams]);
+        record.keep([&mut self.control, &mut self.awake, &mut self.interrupts_on, &mut self.positions]);
+        record.keep([&mut self.orders, &mut self.orders_written, &mut self.orders_read, &mut self.orders_control]);
+        record.keep([&mut self.answers, &mut self.answers_written, &mut self.answers_count]);
+        record.keep([&mut self.answers_control, &mut self.answers_status]);
+    }
+}
+
 impl Device for Hda {
     fn read(&mut self, offset: u64, data: &mut [u8]) {
         data.fill(0);
@@ -586,6 +615,13 @@ impl Default for Codec {
             sockets: [0, 0, 0, 0x40, 0, 0x20],
             amplifiers: [2; 6],
         }
+    }
+}
+
+impl Kept for Codec {
+    fn keep(&mut self, record: &mut Record) {
+        let Self { volumes, formats, streams, power, sockets, amplifiers } = self;
+        record.keep([volumes, formats, streams, power, sockets, amplifiers]);
     }
 }
 
@@ -724,6 +760,7 @@ mod tests {
     use std::time::Duration;
 
     use super::*;
+    use crate::record;
     use crate::speaker::test::FakeSpeaker;
 
     /// Counts the interrupts.
@@ -755,7 +792,7 @@ mod tests {
     impl Guest {
         /// A guest that has set up the controller as Linux does.
         fn new(speaker: Option<&FakeSpeaker>) -> Self {
-            let (memory, interrupts) = (GuestMemory::new(1 << 20), Arc::new(Counter::default()));
+            let (memory, interrupts) = (GuestMemory::new(1 << 20).unwrap(), Arc::new(Counter::default()));
             let speaker = speaker.map(|speaker| Box::new(speaker.clone()) as Box<dyn Speaker>);
             let device = Hda::new(0xC000_0000, memory.clone(), interrupts.clone(), speaker);
             let mut guest = Self { device, memory, interrupts, written: 0 };
@@ -821,6 +858,32 @@ mod tests {
             self.device.write(stream + STREAM_CONTROL, &[(STREAM_RUN | STREAM_TELL) as u8]);
             self.device.work();
         }
+    }
+
+    #[test]
+    fn a_stream_goes_on_in_the_same_buffer_after_the_machine_was_saved() {
+        let (before, after) = (FakeSpeaker::default(), FakeSpeaker::default());
+        let mut guest = Guest::new(Some(&before));
+        guest.order(CONVERTER_OUT, 0x7_0650);
+        guest.run(OUT);
+        // The silence in front is all the speaker needs. Then it wants one buffer and a half.
+        lock(&before.0).waiting -= PERIOD * 3 / 2;
+        guest.device.work();
+        assert_eq!(guest.get(OUT + STREAM_POSITION), PERIOD as u32 * 3 / 2);
+        let mut again = Guest::new(Some(&after));
+        record::test::pass(&mut guest.device, &mut again.device);
+        again.memory = guest.memory.clone();
+        again.device.memory = guest.memory.clone();
+        again.written = guest.written;
+        assert_eq!(again.order(CONVERTER_OUT, 0xF_0600), 0x50);
+        assert_eq!(again.get(OUT + STREAM_POSITION), PERIOD as u32 * 3 / 2);
+        again.device.work();
+        let silence = std::mem::take(&mut *lock(&after.0)).samples.len();
+        assert_eq!(silence, 3 * PERIOD);
+        lock(&after.0).waiting = 2 * PERIOD;
+        again.device.work();
+        assert_eq!(lock(&after.0).samples, [[2; PERIOD / 2], [3; PERIOD / 2]].concat());
+        assert_eq!(again.get(OUT + STREAM_POSITION), PERIOD as u32 * 5 / 2);
     }
 
     #[test]

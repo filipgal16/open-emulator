@@ -37,10 +37,13 @@ pub mod memory;
 pub mod net;
 pub mod pci;
 pub mod power;
+pub mod record;
 #[cfg(windows)]
 pub mod renderer;
+pub mod saved;
 pub mod serial;
 pub mod services;
 pub mod speaker;
 pub mod streams;
+mod together;
 pub mod virtio;

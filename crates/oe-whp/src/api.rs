@@ -15,13 +15,14 @@ use crate::{Error, Result};
 type Void = core::ffi::c_void;
 
 macro_rules! functions {
-    ($($library:ident { $($name:ident($($argument:ty),* $(,)?);)* })*) => {
+    ($(#[$about:meta])* $all:ident: $($library:ident { $($name:ident($($argument:ty),* $(,)?);)* })*) => {
+        $(#[$about])*
         #[allow(non_snake_case)]
-        pub(crate) struct Api {
+        pub(crate) struct $all {
             $($(pub $name: unsafe extern "system" fn($($argument),*) -> HRESULT,)*)*
         }
 
-        impl Api {
+        impl $all {
             fn load() -> Result<Self> {
                 Ok(Self {
                     $($($name: {
@@ -42,6 +43,7 @@ macro_rules! functions {
 }
 
 functions! {
+    Api:
     platform {
         WHvGetCapability(WHV_CAPABILITY_CODE, *mut Void, u32, *mut u32);
         WHvCreatePartition(*mut WHV_PARTITION_HANDLE);
@@ -66,6 +68,27 @@ functions! {
         WHvEmulatorDestroyEmulator(*const Void);
         WHvEmulatorTryIoEmulation(*const Void, *const Void, *const WHV_VP_EXIT_CONTEXT, *const WHV_X64_IO_PORT_ACCESS_CONTEXT, *mut WHV_EMULATOR_STATUS);
         WHvEmulatorTryMmioEmulation(*const Void, *const Void, *const WHV_VP_EXIT_CONTEXT, *const WHV_MEMORY_ACCESS_CONTEXT, *mut WHV_EMULATOR_STATUS);
+    }
+}
+
+functions! {
+    /// For saving a machine. Without them it still runs.
+    Saving:
+    platform {
+        WHvSuspendPartitionTime(WHV_PARTITION_HANDLE);
+        WHvResumePartitionTime(WHV_PARTITION_HANDLE);
+        WHvGetVirtualProcessorXsaveState(WHV_PARTITION_HANDLE, u32, *mut Void, u32, *mut u32);
+        WHvSetVirtualProcessorXsaveState(WHV_PARTITION_HANDLE, u32, *const Void, u32);
+        WHvGetVirtualProcessorInterruptControllerState2(WHV_PARTITION_HANDLE, u32, *mut Void, u32, *mut u32);
+        WHvSetVirtualProcessorInterruptControllerState2(WHV_PARTITION_HANDLE, u32, *const Void, u32);
+    }
+}
+
+functions! {
+    /// For more speed.
+    Fetching:
+    platform {
+        WHvAdviseGpaRange(WHV_PARTITION_HANDLE, *const WHV_MEMORY_RANGE_ENTRY, u32, WHV_ADVISE_GPA_RANGE_CODE, *const Void, u32);
     }
 }
 
@@ -94,4 +117,16 @@ fn find(module: HMODULE, name: &'static str) -> Option<unsafe extern "system" fn
 pub(crate) fn api() -> Result<&'static Api> {
     static API: OnceLock<Result<Api>> = OnceLock::new();
     API.get_or_init(Api::load).as_ref().map_err(Clone::clone)
+}
+
+/// As above.
+pub(crate) fn saving() -> Result<&'static Saving> {
+    static SAVING: OnceLock<Result<Saving>> = OnceLock::new();
+    SAVING.get_or_init(Saving::load).as_ref().map_err(Clone::clone)
+}
+
+/// As above.
+pub(crate) fn fetching() -> Result<&'static Fetching> {
+    static FETCHING: OnceLock<Result<Fetching>> = OnceLock::new();
+    FETCHING.get_or_init(Fetching::load).as_ref().map_err(Clone::clone)
 }

@@ -6,6 +6,7 @@ use std::collections::VecDeque;
 use std::io::Write;
 use std::sync::Arc;
 
+use crate::record::{Kept, Record};
 use crate::virtio::queue::Queue;
 use crate::virtio::{Device, Kind, Settings};
 
@@ -66,6 +67,12 @@ impl Console {
 /// the first port and the rest.
 fn output_queue(port: usize) -> usize {
     if port == 0 { 1 } else { 3 + 2 * port }
+}
+
+impl Kept for Console {
+    fn keep(&mut self, record: &mut Record) {
+        self.waiting.keep(record);
+    }
 }
 
 impl Device for Console {

@@ -12,11 +12,13 @@ mod messages;
 use std::sync::Arc;
 
 use crate::goldfish::Renderer;
+use crate::record::{Kept, Record};
 use adb::Visitors;
 use clipboard::Clipboard;
 
-/// Our end of one channel. It closes when it is dropped.
-pub trait Service: Send {
+/// Our end of one channel. It closes when it is dropped. After the machine was saved, it is opened anew by its name,
+/// and then reads what it has [kept](Kept).
+pub trait Service: Kept + Send {
     /// Takes what the guest sent, and adds what there is to say to `answer`. `false` hangs up.
     fn hear(&mut self, data: &[u8], answer: &mut Vec<u8>) -> bool;
 
@@ -58,6 +60,33 @@ impl Reception {
     pub fn new(services: Directory) -> Self {
         Self { services, name: Vec::new(), service: None, wake: None }
     }
+
+    /// Finds the service with the name that was heard. Says whether there is one.
+    fn open(&mut self) -> bool {
+        let name = String::from_utf8_lossy(&self.name);
+        let name = name.strip_prefix("pipe:").unwrap_or(&name);
+        self.service = (self.services)(name);
+        match (&mut self.service, &self.wake) {
+            (Some(service), Some(wake)) => service.attach(wake.clone()),
+            (None, _) => trace!("a call for {name:?}"),
+            _ => {}
+        }
+        self.service.is_some()
+    }
+}
+
+impl Kept for Reception {
+    fn keep(&mut self, record: &mut Record) {
+        self.name.keep(record);
+        let mut is_open = self.service.is_some();
+        is_open.keep(record);
+        if record.is_read() && is_open && !self.open() {
+            record.damaged();
+        }
+        if let Some(service) = &mut self.service {
+            service.keep(record);
+        }
+    }
 }
 
 impl Service for Reception {
@@ -70,14 +99,7 @@ impl Service for Reception {
             return self.name.len() <= NAME_MOST;
         };
         self.name.extend(&data[..end]);
-        let name = String::from_utf8_lossy(&self.name);
-        let name = name.strip_prefix("pipe:").unwrap_or(&name);
-        self.service = (self.services)(name);
-        match (&mut self.service, &self.wake) {
-            (Some(service), Some(wake)) => service.attach(wake.clone()),
-            (None, _) => trace!("a call for {name:?}"),
-            _ => {}
-        }
+        self.open();
         let rest = &data[end + 1..];
         self.service.as_mut().is_some_and(|service| rest.is_empty() || service.hear(rest, answer))
     }
@@ -149,6 +171,16 @@ mod tests {
         assert_eq!(talk(&mut picture, &5u32.to_le_bytes()), (true, vec![]));
         drop((program, picture));
         assert_eq!(notes.take(), ["begin", "end 7", "free 5"]);
+
+        // A program and a picture that go on after the machine was saved.
+        for (name, word, end) in [("GLProcessPipe", 100u32, "end 7"), ("refcount", 5, "free 5")] {
+            let (mut before, mut after) = (Reception::new(services.clone()), Reception::new(services.clone()));
+            talk(&mut before, &[name.as_bytes(), b"\0", &word.to_le_bytes()].concat());
+            notes.take();
+            crate::record::test::pass(&mut before, &mut after);
+            drop(after);
+            assert_eq!(notes.take(), [end]);
+        }
 
         assert!(!talk(&mut Reception::new(services.clone()), b"pipe:opengles\0").0, "we draw through shared memory");
         assert!(!talk(&mut Reception::new(services.clone()), &[b'a'; NAME_MOST + 1]).0);

@@ -1,14 +1,17 @@
 //! The library's functions, as its header `virtio-gpu-gfxstream-renderer.h` declares them.
 
-use std::ffi::{c_char, c_void};
+use std::ffi::{CStr, c_char};
 use std::os::windows::ffi::OsStrExt;
 use std::path::Path;
+use std::sync::OnceLock;
 
 use windows_sys::Win32::Foundation::HMODULE;
-use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
+use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress, LoadLibraryW};
+use windows_sys::core::w;
 
 use crate::Error;
-use crate::hooks::Object;
+use crate::cpp::Object;
+use crate::hooks::Table;
 
 /// One setting for the start. The numbers are the header's `STREAM_RENDERER_PARAM_`.
 #[repr(C)]
@@ -32,24 +35,6 @@ pub struct Message {
     /// 1 for an error, 2 for a warning, 3 and 4 for less.
     pub kind: u32,
     pub text: *const c_char,
-}
-
-#[repr(C)]
-pub struct Blob {
-    pub memory: u32,
-    pub flags: u32,
-    pub id: u64,
-    pub size: u64,
-}
-
-#[repr(C)]
-pub struct Command {
-    pub context: u32,
-    /// In bytes.
-    pub size: u32,
-    pub words: *mut u32,
-    pub fence_count: u32,
-    pub fences: *mut c_void,
 }
 
 macro_rules! functions {
@@ -86,15 +71,7 @@ macro_rules! functions {
 
 functions! {
     stream_renderer_init(*const Parameter, u64) -> i32;
-    stream_renderer_context_create(u32, u32, *const c_char, u32) -> i32;
-    stream_renderer_context_destroy(u32);
-    stream_renderer_create_blob(u32, u32, *const Blob, *const c_void, u32, *const c_void) -> i32;
-    stream_renderer_ctx_attach_resource(i32, i32);
-    stream_renderer_ctx_detach_resource(i32, i32);
-    stream_renderer_resource_map(u32, *mut *mut c_void, *mut u64) -> i32;
-    stream_renderer_resource_unref(u32);
-    stream_renderer_submit_cmd(*mut Command) -> i32;
-    initLibrary(*mut *mut Object) -> *mut *mut Object;
+    initLibrary(*mut *mut Object<Table>) -> *mut *mut Object<Table>;
 }
 
 fn open(file: &Path) -> Result<HMODULE, Error> {
@@ -102,4 +79,80 @@ fn open(file: &Path) -> Result<HMODULE, Error> {
     // SAFETY: the name ends in a zero. The library stays loaded for good.
     let module = unsafe { LoadLibraryW(name.as_ptr()) };
     if module.is_null() { Err(Error::Load(std::io::Error::last_os_error())) } else { Ok(module) }
+}
+
+/// Windows' own OpenGL, through which the library draws.
+pub mod opengl {
+    use std::ffi::c_void;
+
+    use super::*;
+
+    type Finish = unsafe extern "system" fn();
+
+    /// Sends off everything that this thread wants drawn, and waits for it. Without anything to draw on, it does
+    /// nothing.
+    pub fn finish() {
+        static FINISH: OnceLock<Option<Finish>> = OnceLock::new();
+        let finish = FINISH.get_or_init(|| {
+            // SAFETY: both names end in a zero, and the library loaded this for good.
+            let address = unsafe { GetProcAddress(GetModuleHandleW(w!("opengl32.dll")), c"glFinish".as_ptr().cast()) };
+            // SAFETY: the signature is the one that every OpenGL header declares.
+            address.map(|address| unsafe { std::mem::transmute::<unsafe extern "system" fn() -> isize, Finish>(address) })
+        });
+        if let Some(finish) = finish {
+            // SAFETY: any thread may call it at any time.
+            unsafe { finish() };
+        }
+    }
+
+    /// What we ask of the graphics card's driver itself, past the library.
+    pub struct Driver {
+        /// Gives an attribute one value for all corners.
+        pub set_attribute: unsafe extern "system" fn(u32, *const [f32; 4]),
+        pub ask_attribute: unsafe extern "system" fn(u32, u32, *mut i32),
+        /// Has an attribute read from the buffer in use.
+        pub set_pointer: unsafe extern "system" fn(u32, i32, u32, u8, i32, *const c_void),
+        pub get_integer: unsafe extern "system" fn(u32, *mut i32),
+        pub get_error: unsafe extern "system" fn() -> u32,
+        pub generate_buffers: unsafe extern "system" fn(i32, *mut u32),
+        pub bind_buffer: unsafe extern "system" fn(u32, u32),
+        pub fill_buffer: unsafe extern "system" fn(u32, isize, *const c_void, u32),
+        /// These ask about one of the places that attributes read from, and give it a buffer. Older drivers have no
+        /// such places.
+        pub ask_place: Option<unsafe extern "system" fn(u32, u32, *mut i32)>,
+        pub bind_corners: Option<unsafe extern "system" fn(u32, u32, isize, i32)>,
+    }
+
+    /// The driver's functions, for a thread that has a context: only then does Windows give them out.
+    pub fn driver() -> Option<&'static Driver> {
+        static DRIVER: OnceLock<Driver> = OnceLock::new();
+        if DRIVER.get().is_none() {
+            // SAFETY: the names end in a zero. The signatures are the ones that every OpenGL header declares. Some
+            // drivers have small numbers instead of an address for what they do not know.
+            let driver = unsafe {
+                let windows = GetModuleHandleW(w!("opengl32.dll"));
+                let get_integer = GetProcAddress(windows, c"glGetIntegerv".as_ptr().cast())?;
+                let get_error = GetProcAddress(windows, c"glGetError".as_ptr().cast())?;
+                let find = GetProcAddress(windows, c"wglGetProcAddress".as_ptr().cast())?;
+                let find: unsafe extern "system" fn(*const c_char) -> isize = std::mem::transmute(find);
+                let find = |name: &CStr| Some(find(name.as_ptr())).filter(|address| !(-1..=3).contains(address));
+                Driver {
+                    set_attribute: std::mem::transmute::<isize, unsafe extern "system" fn(u32, *const [f32; 4])>(find(c"glVertexAttrib4fv")?),
+                    ask_attribute: std::mem::transmute::<isize, unsafe extern "system" fn(u32, u32, *mut i32)>(find(c"glGetVertexAttribiv")?),
+                    set_pointer: std::mem::transmute::<isize, unsafe extern "system" fn(u32, i32, u32, u8, i32, *const c_void)>(find(c"glVertexAttribPointer")?),
+                    get_integer: std::mem::transmute::<unsafe extern "system" fn() -> isize, unsafe extern "system" fn(u32, *mut i32)>(get_integer),
+                    get_error: std::mem::transmute::<unsafe extern "system" fn() -> isize, unsafe extern "system" fn() -> u32>(get_error),
+                    generate_buffers: std::mem::transmute::<isize, unsafe extern "system" fn(i32, *mut u32)>(find(c"glGenBuffers")?),
+                    bind_buffer: std::mem::transmute::<isize, unsafe extern "system" fn(u32, u32)>(find(c"glBindBuffer")?),
+                    fill_buffer: std::mem::transmute::<isize, unsafe extern "system" fn(u32, isize, *const c_void, u32)>(find(c"glBufferData")?),
+                    ask_place: find(c"glGetIntegeri_v")
+                        .map(|address| std::mem::transmute::<isize, unsafe extern "system" fn(u32, u32, *mut i32)>(address)),
+                    bind_corners: find(c"glBindVertexBuffer")
+                        .map(|address| std::mem::transmute::<isize, unsafe extern "system" fn(u32, u32, isize, i32)>(address)),
+                }
+            };
+            return Some(DRIVER.get_or_init(|| driver));
+        }
+        DRIVER.get()
+    }
 }

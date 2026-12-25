@@ -15,12 +15,12 @@ name = "open-vmm"
 path = "src/main.rs"
 
 [dependencies]
+crc32fast = { workspace = true }
 getrandom = { workspace = true }
 mio = { workspace = true }
 oe-formats = { workspace = true }
 
 [dev-dependencies]
-crc32fast = { workspace = true }
 tempfile = { workspace = true }
 
 [target.'cfg(windows)'.dependencies]

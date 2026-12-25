@@ -7,7 +7,8 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use crate::net::packet::{ETHERNET, IP, Mac};
-use crate::net::{Card, NameServer, Router};
+use crate::net::{self, Card, NameServer, Router};
+use crate::record::{Kept, Record};
 use crate::virtio::queue::{Chain, Queue};
 use crate::virtio::{Bell, Device, Kind, Settings};
 
@@ -101,6 +102,12 @@ impl Card for ToGuest<'_> {
         }
         self.queue.push_all(used);
         true
+    }
+}
+
+impl Kept for NetworkCard {
+    fn keep(&mut self, record: &mut Record) {
+        net::keep(&mut self.router, record);
     }
 }
 

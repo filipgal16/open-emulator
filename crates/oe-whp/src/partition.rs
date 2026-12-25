@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use windows_sys::Win32::System::Hypervisor::*;
 
-use crate::api::{Api, api};
+use crate::api::{Api, api, fetching, saving};
 use crate::{Result, Vcpu, capability, check};
 
 /// What has to be known before the machine exists.
@@ -137,6 +137,19 @@ impl Partition {
         check("WHvMapGpaRange", unsafe { (self.api.WHvMapGpaRange)(self.handle, host.cast(), address, size, flags) })
     }
 
+    /// Puts memory that was [mapped](Partition::map) at hand. Without this the hypervisor looks up each page only when
+    /// the guest first touches it, and every time the guest waits ten times as long as this takes for one page.
+    pub fn fetch(&self, address: u64, size: u64) -> Result<()> {
+        let range = WHV_MEMORY_RANGE_ENTRY { GuestAddress: address, SizeInBytes: size };
+        let advice = WHV_ADVISE_GPA_RANGE_POPULATE { Flags: Default::default(), AccessType: WHvMemoryAccessWrite };
+        // SAFETY: there is one range, and the advice is of the kind that goes with this code.
+        let result = unsafe {
+            let (advice, size) = ((&raw const advice).cast(), size_of_val(&advice) as u32);
+            (fetching()?.WHvAdviseGpaRange)(self.handle, &range, 1, WHvAdviseGpaRangeCodePopulate, advice, size)
+        };
+        check("WHvAdviseGpaRange", result)
+    }
+
     /// Holds on to `owner` for as long as the partition exists. For whatever owns mapped memory.
     pub fn keep(&self, owner: impl Send + 'static) {
         self.kept.lock().unwrap_or_else(PoisonError::into_inner).push(Box::new(owner));
@@ -194,6 +207,18 @@ impl Partition {
         // SAFETY: any thread may call it at any time.
         let result = unsafe { (self.api.WHvCancelRunVirtualProcessor)(self.handle, index, 0) };
         check("WHvCancelRunVirtualProcessor", result)
+    }
+
+    /// Stops the guest's time: the counters of all processors, and their timers. None of them may run.
+    pub fn stop_time(&self) -> Result<()> {
+        // SAFETY: the partition exists.
+        check("WHvSuspendPartitionTime", unsafe { (saving()?.WHvSuspendPartitionTime)(self.handle) })
+    }
+
+    /// Has the guest's time go on from where it stands.
+    pub fn go_on(&self) -> Result<()> {
+        // SAFETY: the partition exists.
+        check("WHvResumePartitionTime", unsafe { (saving()?.WHvResumePartitionTime)(self.handle) })
     }
 
     /// How many times a second the guest's time stamp counter ticks.

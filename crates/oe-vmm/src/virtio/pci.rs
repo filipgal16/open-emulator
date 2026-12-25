@@ -10,6 +10,7 @@ use crate::bus::{self, Shared, lock};
 use crate::ioapic::{Message, Processors};
 use crate::memory::GuestMemory;
 use crate::pci::{Config, Function, Identity};
+use crate::record::{Kept, Record};
 use crate::virtio::queue::{Place, Queue};
 use crate::virtio::{Bell, Device, Settings};
 
@@ -75,6 +76,12 @@ impl Vectors {
     }
 }
 
+impl Kept for Vectors {
+    fn keep(&mut self, record: &mut Record) {
+        record.keep([&mut self.entries, &mut self.pending, &mut self.on, &mut self.covered]);
+    }
+}
+
 /// One interrupt of a device.
 #[derive(Clone)]
 pub struct Line {
@@ -95,6 +102,8 @@ struct Started {
     features: u64,
     /// The device has not seen these queues yet.
     new: bool,
+    /// The machine was saved. Whether the guest had heard of everything that was done is not known.
+    again: bool,
     queues: Vec<Queue>,
 }
 
@@ -104,6 +113,12 @@ struct QueueSetup {
     most: u16,
     vector: u16,
     enabled: bool,
+}
+
+impl Kept for QueueSetup {
+    fn keep(&mut self, record: &mut Record) {
+        record.keep([&mut self.place, &mut self.most, &mut self.vector, &mut self.enabled]);
+    }
 }
 
 /// A device's registers.
@@ -141,6 +156,9 @@ impl Worker {
             if std::mem::take(&mut started.new) {
                 self.device.start(started.features);
             }
+            if std::mem::take(&mut started.again) {
+                started.queues.iter().for_each(Queue::alert);
+            }
             self.device.work(&mut started.queues);
         } else {
             self.device.stop();
@@ -149,6 +167,18 @@ impl Worker {
 
     pub fn bell(&self) -> Arc<dyn Bell> {
         self.bell.clone()
+    }
+}
+
+/// The device itself. Its registers are kept before it.
+impl Kept for Worker {
+    fn keep(&mut self, record: &mut Record) {
+        if record.is_read()
+            && let Some(started) = &*lock(&self.active)
+        {
+            self.device.start(started.features);
+        }
+        self.device.keep(record);
     }
 }
 
@@ -304,13 +334,16 @@ impl Transport {
             self.status &= !FEATURES_OK;
         }
         if started && self.status & FEATURES_OK != 0 {
-            let queues = self.queues.iter().map(|queue| {
-                let line = Line { vectors: self.vectors.clone(), vector: queue.vector };
-                Queue::new(queue.place, self.memory.clone(), line, self.accepted & EVENT_INDEX != 0).enabled(queue.enabled)
-            });
-            *lock(&self.active) = Some(Started { features: self.accepted, new: true, queues: queues.collect() });
+            let queues = self.queues.iter().map(|queue| self.queue(queue)).collect();
+            *lock(&self.active) = Some(Started { features: self.accepted, new: true, again: false, queues });
             self.bell.ring();
         }
+    }
+
+    fn queue(&self, setup: &QueueSetup) -> Queue {
+        let line = Line { vectors: self.vectors.clone(), vector: setup.vector };
+        let event_index = self.accepted & EVENT_INDEX != 0;
+        Queue::new(setup.place, self.memory.clone(), line, event_index).enabled(setup.enabled)
     }
 
     /// A word of the interrupt table.
@@ -344,6 +377,22 @@ impl Function for Transport {
         let mut vectors = lock(&self.vectors);
         (vectors.on, vectors.covered) = (control & 1 << 15 != 0, control & 1 << 14 != 0);
         vectors.catch_up();
+    }
+}
+
+impl Kept for Transport {
+    fn keep(&mut self, record: &mut Record) {
+        record.keep([&mut self.config, &mut *lock(&self.vectors), &mut self.settings_vector, &mut self.status]);
+        record.keep([&mut self.accepted, &mut self.offered_half, &mut self.accepted_half]);
+        record.keep([&mut self.selected, &mut self.queues]);
+        let done = |started: &Started| started.queues.iter().map(Queue::done).collect();
+        let mut done: Option<Vec<u16>> = lock(&self.active).as_ref().map(done);
+        done.keep(record);
+        if record.is_read() {
+            let queues = |done: Vec<u16>| self.queues.iter().zip(done).map(|(setup, done)| self.queue(setup).after(done)).collect();
+            *lock(&self.active) =
+                done.map(|done| Started { features: self.accepted, new: false, again: true, queues: queues(done) });
+        }
     }
 }
 
@@ -390,6 +439,7 @@ pub(crate) mod tests {
 
     use super::*;
     use crate::bus::Device as _;
+    use crate::record::test;
     use crate::virtio::{Kind, PlainBell};
 
     /// Counts interrupts.
@@ -418,6 +468,10 @@ pub(crate) mod tests {
     /// Hands every request back with "ok" in it.
     struct Polite(Arc<AtomicU32>);
 
+    impl Kept for Polite {
+        fn keep(&mut self, _: &mut Record) {}
+    }
+
     impl Device for Polite {
         fn kind(&self) -> Kind {
             Kind::Random
@@ -444,7 +498,11 @@ pub(crate) mod tests {
     }
 
     fn device() -> (Transport, Worker, GuestMemory, Arc<Counter>, Arc<AtomicU32>) {
-        let (memory, interrupts, features) = (GuestMemory::new(1 << 20), Arc::new(Counter::default()), Arc::default());
+        device_with(GuestMemory::new(1 << 20).unwrap())
+    }
+
+    fn device_with(memory: GuestMemory) -> (Transport, Worker, GuestMemory, Arc<Counter>, Arc<AtomicU32>) {
+        let (interrupts, features) = (Arc::new(Counter::default()), Arc::default());
         let polite = Box::new(Polite(Arc::clone(&features)));
         let (transport, worker) =
             Transport::new(polite, 0xC000_0000, memory.clone(), interrupts.clone(), Arc::new(PlainBell::default()));
@@ -457,25 +515,23 @@ pub(crate) mod tests {
         u64::from_le_bytes(data)
     }
 
-    #[test]
-    fn a_driver_sets_the_device_up_and_uses_it() {
-        let (mut transport, mut worker, memory, interrupts, features) = device();
-        // What Linux does, in its order.
+    /// Does what Linux does, in its order.
+    fn set_up(transport: &mut Transport) {
         transport.write(20, &[0]);
         transport.write(20, &[3]);
         transport.write(0, &1u32.to_le_bytes());
-        assert_eq!(get(&mut transport, 4, 4), 1, "the modern standard");
+        assert_eq!(get(transport, 4, 4), 1, "the modern standard");
         transport.write(8, &1u32.to_le_bytes());
         transport.write(12, &1u32.to_le_bytes());
         transport.write(8, &0u32.to_le_bytes());
         transport.write(12, &1u32.to_le_bytes());
         transport.write(20, &[11]);
-        assert_eq!(get(&mut transport, 20, 1), 11);
-        assert_eq!(get(&mut transport, SETTINGS, 8), u64::from_le_bytes(*b"settings"));
+        assert_eq!(get(transport, 20, 1), 11);
+        assert_eq!(get(transport, SETTINGS, 8), u64::from_le_bytes(*b"settings"));
         transport.write(22, &0u16.to_le_bytes());
-        assert_eq!((get(&mut transport, 18, 2), get(&mut transport, 24, 2)), (1, 8));
+        assert_eq!((get(transport, 18, 2), get(transport, 24, 2)), (1, 8));
         transport.write(26, &9u16.to_le_bytes());
-        assert_eq!(get(&mut transport, 26, 2), 0xFFFF, "there is no vector 9");
+        assert_eq!(get(transport, 26, 2), 0xFFFF, "there is no vector 9");
         transport.write(26, &1u16.to_le_bytes());
         for (offset, address) in [(32, 0u64), (40, 0x100), (48, 0x200)] {
             transport.write(offset, &(address as u32).to_le_bytes());
@@ -486,10 +542,20 @@ pub(crate) mod tests {
         let control = transport.vectors_control;
         transport.write_config(control, &0x8000u16.to_le_bytes());
         transport.write(20, &[15]);
+    }
 
-        // One request: two bytes to fill.
+    /// Offers a request of two bytes to fill, always the same, for the `count`th time.
+    fn offer(memory: &GuestMemory, count: u16) {
         memory.write(0, &[&0x1000u64.to_le_bytes()[..], &2u32.to_le_bytes(), &2u16.to_le_bytes(), &[0, 0]].concat()).unwrap();
-        memory.store_u16(0x102, 1).unwrap();
+        memory.write(0x1000, &[0; 2]).unwrap();
+        memory.store_u16(0x102, count).unwrap();
+    }
+
+    #[test]
+    fn a_driver_sets_the_device_up_and_uses_it() {
+        let (mut transport, mut worker, memory, interrupts, features) = device();
+        set_up(&mut transport);
+        offer(&memory, 1);
         transport.write(BELLS, &0u16.to_le_bytes());
         worker.turn();
         assert_eq!(features.load(Ordering::SeqCst), 1);
@@ -500,10 +566,41 @@ pub(crate) mod tests {
 
         transport.write(20, &[0]);
         assert_eq!(get(&mut transport, 20, 1), 0);
-        memory.store_u16(0x102, 2).unwrap();
+        offer(&memory, 2);
         transport.write(BELLS, &0u16.to_le_bytes());
         worker.turn();
         assert_eq!(memory.load_u16(0x202), Ok(1), "a device that was reset leaves memory alone");
+    }
+
+    #[test]
+    fn a_device_goes_on_after_the_machine_was_saved() {
+        let (mut transport, mut worker, memory, ..) = device();
+        set_up(&mut transport);
+        transport.write(VECTORS + 16 + 12, &0u32.to_le_bytes());
+        offer(&memory, 1);
+        transport.write(BELLS, &0u16.to_le_bytes());
+        worker.turn();
+        // Another request, which the device never gets to see.
+        offer(&memory, 2);
+        let mut record = test::write(|record| {
+            transport.keep(record);
+            worker.keep(record);
+        });
+        let (mut transport, mut worker, memory, interrupts, features) = device_with(memory);
+        transport.keep(&mut record);
+        worker.keep(&mut record);
+        assert_eq!(record.check(), Ok(()));
+        assert_eq!((get(&mut transport, 20, 1), get(&mut transport, 40, 8)), (15, 0x100));
+        assert_eq!((features.load(Ordering::SeqCst), interrupts.count()), (1, 0), "started, and nothing more yet");
+        transport.write(BELLS, &0u16.to_le_bytes());
+        worker.turn();
+        assert_eq!((memory.read_array(0x1000), memory.load_u16(0x202)), (Ok(*b"ok"), Ok(2)));
+        assert!(interrupts.count() > 0);
+        // One that was never set up stays so.
+        let ((mut before, ..), (mut after, mut worker, ..)) = (device(), device());
+        test::pass(&mut before, &mut after);
+        assert!(lock(&worker.active).is_none());
+        test::write(|record| worker.keep(record));
     }
 
     /// A bell that only counts, so that a missing ring fails a test instead of hanging it.
@@ -520,6 +617,10 @@ pub(crate) mod tests {
 
     /// Notes that it was told to stop.
     struct Stoppable(Arc<AtomicU32>);
+
+    impl Kept for Stoppable {
+        fn keep(&mut self, _: &mut Record) {}
+    }
 
     impl Device for Stoppable {
         fn kind(&self) -> Kind {
@@ -544,7 +645,7 @@ pub(crate) mod tests {
     fn a_reset_wakes_the_device_to_stop_what_it_runs() {
         let (stops, bell) = (Arc::new(AtomicU32::default()), Arc::new(CountingBell::default()));
         let device = Box::new(Stoppable(stops.clone()));
-        let (memory, interrupts) = (GuestMemory::new(1 << 20), Arc::new(Counter::default()));
+        let (memory, interrupts) = (GuestMemory::new(1 << 20).unwrap(), Arc::new(Counter::default()));
         let (mut transport, mut worker) = Transport::new(device, 0xC000_0000, memory, interrupts, bell.clone());
         transport.write(20, &[0]);
         assert_eq!(bell.0.load(Ordering::SeqCst), 1);

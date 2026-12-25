@@ -2,10 +2,16 @@
 
 use std::sync::Arc;
 
+use crate::record::{Kept, Record};
 use crate::virtio::queue::Queue;
 use crate::virtio::{Device, Kind, Settings};
 
 pub struct Random;
+
+/// It remembers nothing.
+impl Kept for Random {
+    fn keep(&mut self, _: &mut Record) {}
+}
 
 impl Device for Random {
     fn kind(&self) -> Kind {

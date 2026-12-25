@@ -3,6 +3,7 @@
 use std::sync::Arc;
 
 use crate::disk::{Image, SECTOR};
+use crate::record::{Kept, Record};
 use crate::virtio::queue::{Chain, Queue};
 use crate::virtio::{Device, Kind, Settings};
 
@@ -85,6 +86,11 @@ impl Disk {
         }
         true
     }
+}
+
+/// It is done with every request at once.
+impl Kept for Disk {
+    fn keep(&mut self, _: &mut Record) {}
 }
 
 impl Device for Disk {

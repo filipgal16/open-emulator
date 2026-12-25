@@ -14,7 +14,8 @@ use std::time::Instant;
 
 use crate::net::packet::{self, ETHERNET, Mac};
 use crate::net::wifi::{self, AccessPoint, BEAT, FREQUENCY};
-use crate::net::{Card, NameServer, Router};
+use crate::net::{self, Card, NameServer, Router};
+use crate::record::{Kept, Record};
 use crate::virtio::queue::{Chain, Queue};
 use crate::virtio::{Bell, Device, Kind, Settings};
 
@@ -72,7 +73,7 @@ struct Air {
     point: AccessPoint,
     /// Messages for the guest, and buffers from it for the next ones.
     waiting: VecDeque<Vec<u8>>,
-    spare: Vec<Chain>,
+    spare: VecDeque<Chain>,
     last_beacon: Instant,
     /// Tells the pieces of one split packet from those of the next.
     identification: u16,
@@ -84,7 +85,7 @@ impl Wifi {
             radio: None,
             point: AccessPoint::default(),
             waiting: VecDeque::new(),
-            spare: Vec::new(),
+            spare: VecDeque::new(),
             last_beacon: Instant::now(),
             identification: 0,
         };
@@ -225,7 +226,7 @@ impl Card for ToPhone<'_> {
             if chain.writable() == 0 {
                 self.queue.push(chain);
             } else {
-                self.air.spare.push(chain);
+                self.air.spare.push_back(chain);
             }
         }
         let mut used: Vec<Chain> = self.air.spare.drain(..pieces).collect();
@@ -250,6 +251,15 @@ impl Card for ToPhone<'_> {
         }
         self.queue.push_all(used);
         true
+    }
+}
+
+/// The phone stays joined to the access point.
+impl Kept for Wifi {
+    fn keep(&mut self, record: &mut Record) {
+        let Air { radio, point, waiting, identification, .. } = &mut self.air;
+        record.keep([radio, point, waiting, identification]);
+        net::keep(&mut self.router, record);
     }
 }
 
@@ -313,7 +323,7 @@ impl Device for Wifi {
             self.air.waiting.push_back([frame_head(radio, beacon.len()), beacon].concat());
         }
         while !self.air.waiting.is_empty()
-            && let Some(mut chain) = self.air.spare.pop().or_else(|| queue.pop())
+            && let Some(mut chain) = self.air.spare.pop_front().or_else(|| queue.pop())
         {
             if let Some(message) = self.air.waiting.pop_front() {
                 let _ = chain.write(&message);
@@ -414,6 +424,16 @@ mod tests {
         // More pieces than the queue has buffers.
         assert!(card.send(&packet(65515), [b"", b""], None), "lost");
         assert_eq!((driver.finished(), card.air.spare.len()), (None, 0));
+    }
+
+    #[test]
+    fn the_phone_stays_joined_after_the_machine_was_saved() {
+        let (mut before, mut after) = (Wifi::new(Box::new(|| None)), Wifi::new(Box::new(|| None)));
+        hear(&mut before, &joining(FREQUENCY));
+        before.air.waiting.push_back(vec![1, 2, 3]);
+        crate::record::test::pass(&mut before, &mut after);
+        assert_eq!((after.air.radio, after.air.waiting), (Some(PHONE), [vec![1, 2, 3]].into()));
+        assert!(after.air.point.carry([8, 0]).is_some());
     }
 
     #[test]

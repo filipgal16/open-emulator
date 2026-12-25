@@ -165,7 +165,7 @@ mod tests {
 
     #[test]
     fn the_guest_can_follow_the_tables() {
-        let memory = GuestMemory::new(layout::HIGH_MEMORY);
+        let memory = GuestMemory::new(layout::HIGH_MEMORY).unwrap();
         let root = write(&memory, 4, Some(16 << 30)).unwrap();
         let sum = |address: u64, size: u32| {
             let mut data = vec![0; size as usize];
