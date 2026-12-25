@@ -119,7 +119,8 @@ impl Plain {
         let layout = Layout::from_size_align(size, PAGE as usize).ok()?;
         // SAFETY: the size is not zero.
         let start = unsafe { alloc_zeroed(layout) };
-        (!start.is_null()).then_some(Self { start, layout })
+        // Not with `then_some`: that would make one without memory first, and give the memory back.
+        if start.is_null() { None } else { Some(Self { start, layout }) }
     }
 
     fn start(&self) -> *mut u8 {
