@@ -88,7 +88,7 @@ impl Control {
                 _ => None,
             };
             if understood.is_none() {
-                eprintln!("open-vmm: there is no order {order:?}");
+                note!("there is no order {order:?}");
             }
             line.clear();
         }

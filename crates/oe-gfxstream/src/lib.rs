@@ -25,6 +25,7 @@ mod textures;
 
 use std::ffi::{CStr, c_void};
 use std::fs::File;
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -251,7 +252,9 @@ unsafe extern "C" fn log(_: *mut c_void, message: *const Message) {
     // SAFETY: the library hands over one message, whose text ends in a zero.
     unsafe {
         if (*message).kind <= WARNING && !(*message).text.is_null() {
-            eprintln!("gfxstream: {}", CStr::from_ptr((*message).text).to_string_lossy().trim());
+            let text = CStr::from_ptr((*message).text).to_string_lossy();
+            // `eprintln!` would end the machine if there is no room for the line.
+            let _ = writeln!(std::io::stderr(), "gfxstream: {}", text.trim());
         }
     }
 }

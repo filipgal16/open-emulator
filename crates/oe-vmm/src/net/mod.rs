@@ -14,6 +14,7 @@ use std::collections::{HashMap, VecDeque};
 use std::io::{Error, ErrorKind, Read, Result, Write};
 use std::net::{Ipv4Addr, Shutdown, SocketAddr, SocketAddrV4};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -157,7 +158,9 @@ impl Watcher {
             while !watched.over.load(Ordering::Acquire) {
                 let ticking = watched.ticking.load(Ordering::Acquire);
                 match poll.poll(&mut events, ticking.then_some(TICK).or(rhythm)) {
-                    Err(error) if error.kind() != ErrorKind::Interrupted => return,
+                    Err(error) if error.kind() != ErrorKind::Interrupted => {
+                        return note!("Android's network has ended: {error}");
+                    }
                     _ => {}
                 }
                 let news: Vec<_> = events.iter().map(|event| event.token()).filter(|token| *token != WAKER).collect();
@@ -190,6 +193,45 @@ pub type NameServer = Box<dyn FnMut() -> Option<Ipv4Addr> + Send>;
 
 /// How long an answer to that holds. A laptop moves from one network to another.
 const NAMES_PATIENCE: Duration = Duration::from_secs(10);
+/// How long everything else may wait for the answer if there is none yet. It normally takes a millisecond.
+const NAMES_MOMENT: Duration = Duration::from_millis(500);
+
+/// Asks for the name server on a thread of its own, because nobody knows how long Windows takes.
+struct Names {
+    ask: Sender<()>,
+    told: Receiver<Option<Ipv4Addr>>,
+    known: Option<Ipv4Addr>,
+    asked: Option<Instant>,
+    /// The last question has no answer yet.
+    is_open: bool,
+}
+
+impl Names {
+    fn new(mut find: NameServer) -> Result<Self> {
+        let (ask, questions) = channel();
+        let (tell, told) = channel();
+        std::thread::Builder::new()
+            .name("name server".to_string())
+            .spawn(move || while questions.recv().is_ok() && tell.send(find()).is_ok() {})?;
+        Ok(Self { ask, told, known: None, asked: None, is_open: false })
+    }
+
+    fn server(&mut self, now: Instant) -> Option<Ipv4Addr> {
+        let mut patience = Duration::ZERO;
+        if !self.is_open && self.asked.is_none_or(|asked| now.duration_since(asked) >= NAMES_PATIENCE) {
+            (self.is_open, self.asked) = (self.ask.send(()).is_ok(), Some(now));
+            if self.known.is_none() {
+                patience = NAMES_MOMENT;
+            }
+        }
+        if self.is_open
+            && let Ok(answer) = self.told.recv_timeout(patience)
+        {
+            (self.known, self.is_open) = (answer, false);
+        }
+        self.known
+    }
+}
 
 /// Puts a connection in line for work, unless it is there already.
 fn line_up(busy: &mut VecDeque<Way>, way: Way, stream: &mut Outside) {
@@ -217,10 +259,8 @@ pub fn keep(router: &mut Option<Router>, record: &mut Record) {
 pub struct Router {
     watcher: Watcher,
     guest_mac: Mac,
-    find_names: NameServer,
-    /// The name server of this PC, and when we asked for it.
-    names: Option<Ipv4Addr>,
-    asked_names: Option<Instant>,
+    names: Names,
+    only_named: bool,
     next_token: usize,
     connections: HashMap<Way, (Token, Connection<Outside>)>,
     ways: HashMap<Token, Way>,
@@ -237,13 +277,16 @@ pub struct Router {
 impl Router {
     /// `find_names` tells which server the guest's questions for names go to. `bell` rings when Windows has
     /// something for the guest, and at least once per `rhythm` if there is one.
-    pub fn new(guest_mac: Mac, find_names: NameServer, bell: Arc<dyn Bell>, rhythm: Option<Duration>) -> Result<Self> {
-        Ok(Self {
-            watcher: Watcher::new(bell, rhythm)?,
+    ///
+    /// Without its threads there is no network, but there is still a machine.
+    pub fn new(guest_mac: Mac, find_names: NameServer, bell: Arc<dyn Bell>, rhythm: Option<Duration>) -> Option<Self> {
+        let threads = Watcher::new(bell, rhythm).and_then(|watcher| Ok((watcher, Names::new(find_names)?)));
+        let (watcher, names) = threads.map_err(|error| note!("there is no network: {error}")).ok()?;
+        Some(Self {
+            watcher,
             guest_mac,
-            find_names,
-            names: None,
-            asked_names: None,
+            names,
+            only_named: false,
             next_token: 1,
             connections: HashMap::new(),
             ways: HashMap::new(),
@@ -254,6 +297,15 @@ impl Router {
             answers: VecDeque::new(),
             buffer: vec![0; 1 << 16],
         })
+    }
+
+    /// Gives an address only to those who say what kind of client they are.
+    ///
+    /// Android's own does. Google's images start a second one beside it that does not. If that is the first to put the
+    /// address on the card, Android takes the network for ready and makes its routes. Then its own client sets the
+    /// address anew, and Linux throws all routes away without a word: Android stays connected, and reaches nobody.
+    pub fn only_named(self) -> Self {
+        Self { only_named: true, ..self }
     }
 
     /// Forgets everything, because the guest has started again.
@@ -277,13 +329,7 @@ impl Router {
     fn real(&mut self, address: Ipv4Addr, now: Instant) -> Option<Ipv4Addr> {
         match address {
             ROUTER => Some(Ipv4Addr::LOCALHOST),
-            NAME_SERVER => {
-                if self.asked_names.is_none_or(|asked| now.duration_since(asked) >= NAMES_PATIENCE) {
-                    self.names = (self.find_names)();
-                    self.asked_names = Some(now);
-                }
-                self.names
-            }
+            NAME_SERVER => self.names.server(now),
             _ if address.is_broadcast() || address.is_multicast() || address.is_unspecified() || address.is_loopback() => None,
             // The rest of the guest's own network is empty.
             _ if address.to_bits() & MASK.to_bits() == ROUTER.to_bits() & MASK.to_bits() => None,
@@ -441,7 +487,7 @@ impl Router {
         let Some(data) = ip.content.get(packet::UDP..size) else { return };
         const DHCP: u16 = 67;
         if to == DHCP {
-            if let Some(offer) = dhcp_answer(data) {
+            if let Some(offer) = dhcp_answer(data, self.only_named) {
                 let heads = self.udp_heads(ROUTER, GUEST, DHCP, 68, offer.len());
                 self.answer([heads, offer].concat());
             }
@@ -517,7 +563,7 @@ impl Router {
             };
             port.used = now;
             let known = match *from.ip() {
-                address if port.asks_names && Some(address) == self.names => NAME_SERVER,
+                address if port.asks_names && Some(address) == self.names.known => NAME_SERVER,
                 Ipv4Addr::LOCALHOST => ROUTER,
                 address => address,
             };
@@ -615,22 +661,25 @@ impl<C: Card> Link for ToCard<'_, C> {
     }
 }
 
-/// Answers the guest's question for its address: always the same one.
-fn dhcp_answer(question: &[u8]) -> Option<Vec<u8>> {
+/// Answers the guest's question for its address: always the same one. If `only_named`, only to a client that says what
+/// it is.
+fn dhcp_answer(question: &[u8], only_named: bool) -> Option<Vec<u8>> {
     const OPTIONS: usize = 240;
     const MARK: [u8; 4] = [99, 130, 83, 99];
     if question.len() < OPTIONS || question[0] != 1 || question[236..240] != MARK {
         return None;
     }
     let mut options = &question[OPTIONS..];
-    let mut kind = None;
+    let (mut kind, mut is_named) = (None, false);
     while let [code, rest @ ..] = options {
         options = match (code, rest) {
             (0, _) => rest,
             (255, _) => break,
             (_, [size, content @ ..]) if content.len() >= usize::from(*size) => {
-                if (*code, *size) == (53, 1) {
-                    kind = Some(content[0]);
+                match (*code, *size) {
+                    (53, 1) => kind = Some(content[0]),
+                    (60, 1..) => is_named = true,
+                    _ => {}
                 }
                 &content[usize::from(*size)..]
             }
@@ -641,9 +690,15 @@ fn dhcp_answer(question: &[u8]) -> Option<Vec<u8>> {
     const OFFER: u8 = 2;
     const REQUEST: u8 = 3;
     const GRANTED: u8 = 5;
+    if only_named && !is_named {
+        return None;
+    }
     let answer_kind = match kind? {
         DISCOVER => OFFER,
-        REQUEST => GRANTED,
+        REQUEST => {
+            note!("the guest has its address");
+            GRANTED
+        }
         _ => return None,
     };
     let mut answer = question[..OPTIONS].to_vec();
@@ -732,8 +787,17 @@ mod tests {
 
     impl Test {
         fn new(names: Option<Ipv4Addr>) -> Self {
+            let mut test = Self::asking(Box::new(move || names));
+            // A slow PC may need longer for this than a question waits.
+            while test.router.names.server(Instant::now()) != names {
+                std::thread::yield_now();
+            }
+            test
+        }
+
+        fn asking(find_names: NameServer) -> Self {
             let bell: Arc<dyn Bell> = Arc::new(PlainBell::default());
-            Self { router: Router::new(MAC, Box::new(move || names), bell.clone(), None).unwrap(), bell }
+            Self { router: Router::new(MAC, find_names, bell.clone(), None).unwrap(), bell }
         }
 
         /// Sends a packet and returns the first one that comes back.
@@ -771,14 +835,66 @@ mod tests {
         let answer = test.ask(&question(ROUTER));
         assert_eq!((&answer[..6], &answer[22..28], &answer[28..32]), (&MAC[..], &ROUTER_MAC[..], &ROUTER.octets()[..]));
 
-        let mut discover = vec![0; 240];
-        discover[0] = 1;
-        discover[236..240].copy_from_slice(&[99, 130, 83, 99]);
-        discover.extend([12, 2, b'h', b'i', 53, 1, 1, 255]);
-        let answer = test.ask(&udp(Ipv4Addr::BROADCAST, 67, &discover));
+        let answer = test.ask(&asks_for_an_address(&[12, 2, b'h', b'i']));
         let ip = Ip::parse(&answer[packet::ETHERNET..]).unwrap();
         let offer = &ip.content[packet::UDP..];
         assert_eq!((packet::address(offer, 16), &offer[240..243]), (GUEST, &[53, 1, 2][..]));
+    }
+
+    /// The first question of a client that wants an address, with these facts about itself.
+    fn asks_for_an_address(facts: &[u8]) -> Vec<u8> {
+        let mut question = vec![0; 240];
+        question[0] = 1;
+        question[236..240].copy_from_slice(&[99, 130, 83, 99]);
+        udp(Ipv4Addr::BROADCAST, 67, &[&question, facts, &[53, 1, 1, 255]].concat())
+    }
+
+    #[test]
+    fn only_androids_own_client_gets_an_address_on_the_wifi() {
+        let mut router = Test::new(None).router.only_named();
+        for (facts, answers) in [(&[55, 2, 1, 3][..], 0), (&[60, 0], 0), (&[60, 3, b'd', b'h', b'c'], 1)] {
+            router.receive(&asks_for_an_address(facts), Instant::now());
+            assert_eq!(router.answers.len(), answers, "{facts:?}");
+        }
+    }
+
+    #[test]
+    fn windows_may_take_its_time_to_name_the_name_server() {
+        let server = std::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        server.set_nonblocking(true).unwrap();
+        let question = udp(NAME_SERVER, server.local_addr().unwrap().port(), b"name?");
+        let (answer, answers) = channel();
+        let mut test = Test::asking(Box::new(move || answers.recv().ok()));
+        let start = Instant::now();
+        for _ in 0..20 {
+            test.router.receive(&question, Instant::now());
+        }
+        assert!(start.elapsed() < NAMES_MOMENT * 3, "the guest has waited for {:?}", start.elapsed());
+        assert!(server.recv_from(&mut [0; 9]).is_err(), "nobody knows yet where to send it");
+        answer.send(Ipv4Addr::LOCALHOST).unwrap();
+        // The guest asks again as long as it has no answer.
+        while server.recv_from(&mut [0; 9]).is_err() {
+            test.router.receive(&question, Instant::now());
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    #[test]
+    fn a_name_server_that_is_not_there_is_not_looked_for_with_every_question() {
+        let times = Arc::new(std::sync::atomic::AtomicU32::new(0));
+        let count = times.clone();
+        let mut names = Names::new(Box::new(move || {
+            count.fetch_add(1, Ordering::Relaxed);
+            None
+        }))
+        .unwrap();
+        let start = Instant::now();
+        assert!((0..20).all(|_| names.server(start).is_none()));
+        assert!(times.load(Ordering::Relaxed) <= 1);
+        // But the PC may be online by now.
+        while times.load(Ordering::Relaxed) < 2 {
+            names.server(start + NAMES_PATIENCE);
+        }
     }
 
     #[test]

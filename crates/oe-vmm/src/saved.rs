@@ -161,7 +161,7 @@ impl Shelf {
             return Ok(None);
         }
         if head.made_of != self.made_of() {
-            eprintln!("open-vmm: what was saved does not fit any more");
+            note!("what was saved does not fit any more");
             return Ok(None);
         }
         let end = head.rest.place.checked_add(head.rest.size as u64);

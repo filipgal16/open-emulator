@@ -44,6 +44,8 @@ mod kind {
     /// With a packet in it. The other kind has two more bytes in its head.
     pub const PACKET: u8 = 0x08;
     pub const PACKET_WITH_PRIORITY: u8 = 0x88;
+    /// These bits are the same in every kind that is only for those who have joined.
+    pub const FAMILY: u8 = 0x0C;
 }
 
 const TO_ACCESS_POINT: u8 = 1;
@@ -82,6 +84,11 @@ pub fn is_for_us(frame: &[u8]) -> bool {
 }
 
 impl AccessPoint {
+    /// Who has joined.
+    pub fn phone(&self) -> Option<Mac> {
+        self.phone
+    }
+
     fn time(&self) -> u64 {
         self.clock.0 + self.clock.1.elapsed().as_micros() as u64
     }
@@ -114,6 +121,11 @@ impl AccessPoint {
                 answers.push([&head[..], &ABILITIES, &WELCOME_AS_THE_FIRST, &RATES, &MORE_RATES].concat());
             }
             kind::LEAVE | kind::GOODBYE if self.phone == Some(from) => self.phone = None,
+            // It believes that it has joined. It would never hear a packet from us, so it has to join again.
+            other if other & kind::FAMILY == kind::PACKET && self.phone != Some(from) => {
+                const YOU_HAVE_NOT_JOINED: [u8; 2] = [7, 0];
+                answers.push([&self.head(kind::GOODBYE, 0, from)[..], &YOU_HAVE_NOT_JOINED].concat());
+            }
             carries @ (kind::PACKET | kind::PACKET_WITH_PRIORITY)
                 if frame[1] & (TO_ACCESS_POINT | FROM_ACCESS_POINT | NOT_FOR_US) == TO_ACCESS_POINT =>
             {
@@ -236,6 +248,13 @@ mod tests {
         let body = [&SNAP[..], &[8, 6], b"who?"].concat();
         let with_priority = [&[0, 0][..], &body].concat();
         let expected = [&[9; 6][..], &PHONE, &[8, 6], b"who?"].concat();
+        // One that has not joined, or was forgotten, is told so.
+        for kind in [kind::PACKET, kind::PACKET_WITH_PRIORITY, 0x48] {
+            let (answers, packet) = hear(&mut point, frame(kind, TO_ACCESS_POINT, ROUTER_MAC, [9; 6], &with_priority));
+            assert_eq!((answers[0][0], &answers[0][4..10], &answers[0][HEAD..]), (kind::GOODBYE, &PHONE[..], &[7, 0][..]));
+            assert_eq!((answers.len(), packet), (1, None));
+        }
+        hear(&mut point, frame(kind::JOIN, 0, ROUTER_MAC, ROUTER_MAC, &[]));
         for (kind, body) in [(kind::PACKET, &body), (kind::PACKET_WITH_PRIORITY, &with_priority)] {
             let (answers, packet) = hear(&mut point, frame(kind, TO_ACCESS_POINT, ROUTER_MAC, [9; 6], body));
             assert_eq!((answers.len(), packet.as_ref()), (0, Some(&expected)));

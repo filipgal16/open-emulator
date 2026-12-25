@@ -219,10 +219,10 @@ impl SdkEngine {
         })
     }
 
-    /// The last thing that our machine said for itself: why it ended.
+    /// The last thing that went wrong with our machine: why it ended.
     pub(super) fn last_words(&self, avd_name: &str) -> Option<String> {
         let log = std::fs::read(self.machine_log(avd_name)).ok()?;
-        String::from_utf8_lossy(&log).lines().rev().find_map(|line| line.strip_prefix("open-vmm: ").filter(|words| !words.starts_with("the rest of the serial")).map(str::to_owned))
+        String::from_utf8_lossy(&log).lines().rev().find_map(|line| line.strip_prefix("open-vmm: ").map(str::to_owned))
     }
 
     /// Has the machine save itself. If that does not work, shuts Android down and waits for the machine to end, for as
@@ -391,7 +391,7 @@ mod tests {
         let engine = engine(dir.path(), true);
         assert_eq!(engine.last_words("A_own"), None);
         engine.state_dir("A_own").unwrap();
-        std::fs::write(engine.machine_log("A_own"), b"[ 0.1] \xFF Linux\r\nopen-vmm: first\nopen-vmm: the disk is full\r\n[ 0.2] end\n").unwrap();
+        std::fs::write(engine.machine_log("A_own"), b"[ 0.1] \xFF Linux\r\nopen-vmm: first\nopen-vmm: the disk is full\r\nopen-vmm after 0.2 s: Android has started\n").unwrap();
         assert_eq!(engine.last_words("A_own").as_deref(), Some("the disk is full"));
     }
 }

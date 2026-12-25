@@ -206,7 +206,7 @@ impl Stage for ToPartition {
         // SAFETY: as the caller promises.
         let shown = unsafe { self.0.map(host, address, size, Access::ReadWriteExecute) };
         if let Err(error) = &shown {
-            eprintln!("open-vmm: no shared memory: {error}");
+            say!("no shared memory: {error}");
         }
         shown.is_ok()
     }
@@ -226,13 +226,16 @@ impl Processors for ToPartition {
         };
         // It fails when the guest names a vector or a processor that does not exist. A PC drops such an
         // interrupt too.
-        let _ = self.0.interrupt(&Interrupt {
+        let sent = self.0.interrupt(&Interrupt {
             vector: message.vector,
             destination: message.destination,
             logical: message.logical,
             level: message.level,
             delivery,
         });
+        if let Err(error) = sent {
+            trace!("interrupt {:#x} for processor {:#x}: {error}", message.vector, message.destination);
+        }
     }
 }
 
@@ -464,7 +467,7 @@ impl Machine {
 
     fn clear_shelf(&self) {
         if let Some(Err(problem)) = self.shelf.as_ref().map(Shelf::clear) {
-            eprintln!("open-vmm: cannot throw away what was saved: {problem}");
+            say!("cannot throw away what was saved: {problem}");
         }
     }
 
@@ -506,7 +509,7 @@ impl Machine {
 
     /// It cannot be saved, and goes on.
     fn refuse(&self, problem: &Error) {
-        eprintln!("open-vmm: it cannot be saved, and goes on: {problem}");
+        say!("it cannot be saved, and goes on: {problem}");
         self.clear_shelf();
         if let Some(drawing) = &self.drawing {
             drawing.go_on();
@@ -659,7 +662,7 @@ fn end_unless_stopped() -> Sender<()> {
     let (stopping, stopped) = channel();
     std::thread::spawn(move || {
         if stopped.recv_timeout(STOPPING_MOST) == Err(RecvTimeoutError::Timeout) {
-            eprintln!("open-vmm: the machine was not saved: it does not stop");
+            say!("the machine was not saved: it does not stop");
             oe_win::process::end(1);
         }
     });

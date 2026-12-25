@@ -113,6 +113,7 @@ fn size(option: &str, value: &str) -> Result<(u32, u32), String> {
 /// Runs the program. The exit code is 0 when the guest switched itself off or was saved, 2 for a mistake on the
 /// command line, and 1 for everything else.
 pub fn run(arguments: Vec<String>) -> ExitCode {
+    std::sync::LazyLock::force(&crate::START);
     if arguments.is_empty() || arguments.iter().any(|argument| argument == "--help" || argument == "-h") {
         print!("{USAGE}");
         return ExitCode::SUCCESS;
@@ -120,13 +121,13 @@ pub fn run(arguments: Vec<String>) -> ExitCode {
     let options = match Options::parse(arguments) {
         Ok(options) => options,
         Err(problem) => {
-            eprintln!("open-vmm: {problem}\n\n{USAGE}");
+            say!("{problem}\n\n{USAGE}");
             return ExitCode::from(2);
         }
     };
     let ended = start(&options);
     if let Err(problem) = &ended {
-        eprintln!("open-vmm: {problem}");
+        say!("{problem}");
     }
     // The graphics library has threads that may still be waiting for the guest.
     #[cfg(windows)]
@@ -139,7 +140,6 @@ pub fn run(arguments: Vec<String>) -> ExitCode {
 fn start(options: &Options) -> Result<(), String> {
     use std::io::{Read, Write};
     use std::sync::{Arc, Mutex, OnceLock};
-    use std::time::Instant;
 
     use oe_win::pipe::Listener;
 
@@ -163,7 +163,6 @@ fn start(options: &Options) -> Result<(), String> {
     use crate::virtio::wifi::{self, Wifi};
 
     crate::TRACE.store(options.trace, std::sync::atomic::Ordering::Relaxed);
-    let start = Instant::now();
     // Before anything is opened for writing: a second machine for the same device fails here.
     let listener = options.control.as_ref().map(|name| Listener::new(name).map_err(|error| format!("cannot listen as {name}: {error}")));
     let listener = listener.transpose()?;
@@ -226,7 +225,7 @@ fn start(options: &Options) -> Result<(), String> {
         }
         let visitors = Arc::new(Visitors::default());
         let services = services::directory(renderer.clone(), properties, clipboard, visitors.clone(), move || {
-            eprintln!("open-vmm: Android has started after {:.1} s", start.elapsed().as_secs_f32());
+            note!("Android has started");
         });
         graphics = renderer.map(|renderer| Graphics { renderer, services: services.clone() });
         let (vsock, caller) = Vsock::new(services);
@@ -294,12 +293,12 @@ fn start(options: &Options) -> Result<(), String> {
         }
     });
     if is_saved {
-        eprintln!("open-vmm: it goes on after {:.1} s", start.elapsed().as_secs_f32());
+        note!("it goes on");
     }
     match machine.run() {
         Ending::PowerOff => Ok(()),
         Ending::Saved => {
-            eprintln!("open-vmm: it is saved");
+            note!("it is saved");
             Ok(())
         }
         Ending::Restart => Err("the guest asked for a restart".to_string()),
@@ -385,7 +384,7 @@ impl<W: std::io::Write> std::io::Write for Limited<W> {
         let size = self.output.write(&data[..data.len().min(self.left)])?;
         self.left -= size;
         if self.left == 0 {
-            self.output.write_all(b"\nopen-vmm: the rest of the serial port's output is left out\n")?;
+            self.output.write_all(b"\n(open-vmm: the rest of the serial port's output is left out)\n")?;
         }
         Ok(size)
     }
@@ -451,7 +450,7 @@ mod tests {
         limited.write_all(b"defg").unwrap();
         limited.write_all(b"hij").unwrap();
         let output = String::from_utf8(limited.output).unwrap();
-        assert!(output.starts_with("abcde\nopen-vmm: ") && output.ends_with("left out\n"), "{output:?}");
+        assert!(output.starts_with("abcde\n(open-vmm: ") && output.ends_with("left out)\n"), "{output:?}");
     }
 
     #[test]

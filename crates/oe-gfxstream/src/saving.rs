@@ -223,7 +223,7 @@ unsafe extern "C" fn load_texture(loader: *const Loader, number: u32, function: 
         }
     }
     if let Err(problem) = stream.finish() {
-        eprintln!("gfxstream: texture {number} is lost: {problem}");
+        let _ = writeln!(std::io::stderr(), "gfxstream: texture {number} is lost: {problem}");
         let _ = TROUBLE.set("a texture from before is lost");
     }
 }

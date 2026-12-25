@@ -49,7 +49,7 @@ impl Renderer for Gfxstream {
         match unsafe { self.0.open_channel(memory.start(), saved) } {
             Ok(channel) => Some(Arc::new(Drawing { channel, _memory: memory })),
             Err(error) => {
-                eprintln!("open-vmm: {error}");
+                say!("{error}");
                 None
             }
         }

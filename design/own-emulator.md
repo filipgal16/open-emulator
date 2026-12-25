@@ -225,9 +225,10 @@ emulator until milestone 8.
   line; or, if the owner decides so, Android 14 in its place and a way to carry people's data over.
 - **Done when** a list of twenty popular apps and games behaves as on Google's emulator, and every
   Android version the app offers runs on ours.
-- **So far (25 December 2026):** everything but the list of apps. Sound, the shared clipboard, the time zone, key
-  mapping and macros work, and so do all five Androids that the app offers. Twenty popular apps need a Google
-  account in the Store, which only the owner can sign in to.
+- **So far (25 December 2026):** everything but the list of apps. Sound, videos, the shared clipboard, the time
+  zone, key mapping and macros work, and so do all five Androids that the app offers. An app that needs a camera
+  finds one with a test picture. Twenty popular apps need a Google account in the Store, which only the owner can
+  sign in to.
 
 ### 7. It starts at once
 
@@ -256,6 +257,20 @@ emulator until milestone 8.
 - **Done when** an ARM Unity game holds 60 frames a second as it does on Google's emulator, on an
   Intel, an AMD and an NVIDIA graphics card. Then new installs get our engine and the emulator is no
   longer downloaded. The old one stays selectable for one release.
+- **The steps** (25 December 2026; the first one may change their order):
+  1. **Measure.** The same Android and the same scenes on Google's emulator and on ours: how many pictures a
+     second and how evenly, how much of the PC's processors, how often the guest has to leave for our program.
+  2. **Fewer copies.** A picture is copied four times on its way from the graphics card back to the graphics card.
+     For an upright phone that is 46 MB, because Android draws on a square panel, and the app's window waits for the
+     last copy. Two of the four can go without a new library.
+  3. **Our own build of `gfxstream`,** at first with nothing changed. It needs a Clang compiler, and ANGLE's shader
+     translator, which the public build leaves out: without it no app draws anything.
+  4. **Pictures that stay on the graphics card.** Two programs can open the same Direct3D texture, and NVIDIA's
+     OpenGL can draw into one. Whether AMD's and Intel's can is to be tried. The way through memory stays for when
+     it does not work.
+  5. **Saving, repaired at the root.** What the library forgets is added in the library. Most of our layer around it
+     can go then, and so can the places in Google's copy that it looks for.
+  6. **Films** are decoded by the PC and no longer by Android, if they cost much.
 
 ### 9. The Android is ours too
 

@@ -68,13 +68,13 @@ pub struct Wifi {
 }
 
 struct Air {
-    /// The radio's own address, known once it has sent something.
+    /// The own address of the radio that has joined. As long as none has, of the last one that sent something.
     radio: Option<Mac>,
     point: AccessPoint,
     /// Messages for the guest, and buffers from it for the next ones.
     waiting: VecDeque<Vec<u8>>,
     spare: VecDeque<Chain>,
-    last_beacon: Instant,
+    last_beat: Instant,
     /// Tells the pieces of one split packet from those of the next.
     identification: u16,
 }
@@ -86,7 +86,7 @@ impl Wifi {
             point: AccessPoint::default(),
             waiting: VecDeque::new(),
             spare: VecDeque::new(),
-            last_beacon: Instant::now(),
+            last_beat: Instant::now(),
             identification: 0,
         };
         Self { find_names: Some(find_names), router: None, air, message: vec![0; MESSAGE_MOST] }
@@ -94,19 +94,25 @@ impl Wifi {
 
     fn hear(&mut self, size: usize, now: Instant) {
         let Some(sent) = Sent::parse(&self.message[..size]) else { return };
-        self.air.radio = Some(sent.radio);
         let frame = &mut self.message[sent.frame.clone()];
         let near = sent.frequency == FREQUENCY;
         self.air.waiting.push_back(sent.confirm(near && wifi::is_for_us(frame)));
-        if !near {
-            return;
-        }
-        let mut answers = Vec::new();
-        if let (Some(packet), Some(router)) = (self.air.point.hear(frame, &mut answers), &mut self.router) {
+        let (before, mut answers) = (self.air.point.phone(), Vec::new());
+        if near
+            && let (Some(packet), Some(router)) = (self.air.point.hear(frame, &mut answers), &mut self.router)
+        {
             router.receive(packet, now);
         }
         for answer in answers {
             self.air.waiting.push_back([frame_head(sent.radio, answer.len()), answer].concat());
+        }
+        let phone = self.air.point.phone();
+        if phone.is_none() || phone != before {
+            self.air.radio = Some(sent.radio);
+        }
+        if phone != before {
+            let did = if phone.is_some() { "joined" } else { "left" };
+            note!("Android has {did} its Wi-Fi");
         }
     }
 }
@@ -281,8 +287,8 @@ impl Device for Wifi {
     }
 
     fn attach(&mut self, bell: Arc<dyn Bell>) {
-        // Without its thread there is no network, but there is still a machine.
-        self.router = self.find_names.take().and_then(|find_names| Router::new(GUEST_MAC, find_names, bell, Some(BEAT)).ok());
+        let router = self.find_names.take().and_then(|find_names| Router::new(GUEST_MAC, find_names, bell, Some(BEAT)));
+        self.router = router.map(Router::only_named);
     }
 
     fn start(&mut self, _: u64) {
@@ -297,6 +303,21 @@ impl Device for Wifi {
 
     fn work(&mut self, queues: &mut [Queue]) {
         let now = Instant::now();
+        // The bell for one beat may ring a little before the last one is over.
+        if now.duration_since(self.air.last_beat) >= BEAT * 3 / 4 {
+            self.air.last_beat = now;
+            // Everything else that gets lost comes again by itself.
+            if queues[TO_GUEST].remind() {
+                note!("Android's Wi-Fi missed an interrupt, and gets it again");
+            }
+            // Something waits only if the guest does not take it. Beacons must not pile up then.
+            if let Some(radio) = self.air.radio
+                && self.air.waiting.is_empty()
+            {
+                let beacon = self.air.point.beacon();
+                self.air.waiting.push_back([frame_head(radio, beacon.len()), beacon].concat());
+            }
+        }
         // A guest that sends and sends without taking our answers has to wait.
         while self.air.waiting.len() < WAITING_MOST
             && let Some(mut chain) = queues[FROM_GUEST].pop()
@@ -314,14 +335,6 @@ impl Device for Wifi {
         queues[FROM_GUEST].signal();
 
         let queue = &mut queues[TO_GUEST];
-        if let Some(radio) = self.air.radio
-            && self.air.waiting.is_empty()
-            && now.duration_since(self.air.last_beacon) >= BEAT
-        {
-            self.air.last_beacon = now;
-            let beacon = self.air.point.beacon();
-            self.air.waiting.push_back([frame_head(radio, beacon.len()), beacon].concat());
-        }
         while !self.air.waiting.is_empty()
             && let Some(mut chain) = self.air.spare.pop_front().or_else(|| queue.pop())
         {
@@ -349,9 +362,14 @@ mod tests {
 
     /// The radio sends the frame of a phone that wants to join.
     fn joining(frequency: u32) -> Vec<u8> {
-        let frame = [&[0; 4][..], &ROUTER_MAC, &PHONE, &ROUTER_MAC, &[0x10, 0]].concat();
+        sending(PHONE, 0, frequency)
+    }
+
+    /// A radio sends a frame with nothing in it.
+    fn sending(radio: Mac, kind: u8, frequency: u32) -> Vec<u8> {
+        let frame = [&[kind, 0, 0, 0][..], &ROUTER_MAC, &radio, &ROUTER_MAC, &[0x10, 0]].concat();
         let facts: [(u16, &[u8]); 6] = [
-            (fact::SENDER, &PHONE),
+            (fact::SENDER, &radio),
             (fact::FRAME, &frame),
             (fact::FLAGS, &[3, 0, 0, 0]),
             (fact::ATTEMPTS, &[7, 3, 1, 3, 0xFF, 0, 0xFF, 0]),
@@ -397,6 +415,36 @@ mod tests {
             hear(&mut wifi, &whole[..size]);
             assert_eq!(wifi.air.point.carry([8, 0]), None, "{size} bytes are not enough to join");
         }
+    }
+
+    #[test]
+    fn packets_go_to_the_radio_that_has_joined() {
+        const OTHER: Mac = [2, 0x15, 0xB2, 0, 1, 0];
+        const SEARCH: u8 = 0x40;
+        const LEAVE: u8 = 0xA0;
+        let mut wifi = Wifi::new(Box::new(|| None));
+        for (radio, kind, joined) in [(OTHER, SEARCH, OTHER), (PHONE, 0, PHONE), (OTHER, SEARCH, PHONE), (PHONE, LEAVE, PHONE), (OTHER, SEARCH, OTHER)] {
+            hear(&mut wifi, &sending(radio, kind, FREQUENCY));
+            assert_eq!(wifi.air.radio, Some(joined));
+        }
+    }
+
+    #[test]
+    fn a_phone_that_sends_all_the_time_still_hears_the_beacon() {
+        const PACKET: u8 = 0x08;
+        let mut wifi = Wifi::new(Box::new(|| None));
+        hear(&mut wifi, &joining(FREQUENCY));
+        let ((from, mut phone), (to, mut air)) = (queue(false), queue(false));
+        phone.offer(&[&sending(PHONE, PACKET, FREQUENCY)], &[]);
+        for _ in 0..2 {
+            air.offer(&[], &[2000]);
+        }
+        let beacon = wifi.air.point.beacon();
+        let whole = frame_head(PHONE, beacon.len()).len() + beacon.len();
+        wifi.air.last_beat -= BEAT;
+        wifi.work(&mut [from, to]);
+        assert_eq!(air.finished(), Some(whole as u32));
+        assert!(air.finished().is_some(), "and its packet is confirmed");
     }
 
     #[test]

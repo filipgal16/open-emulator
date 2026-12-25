@@ -151,7 +151,7 @@ impl Voice {
         self.muted = true;
         if !self.told {
             self.told = true;
-            eprintln!("open-vmm: Android's sound is now silent: {why}");
+            note!("Android's sound is now silent: {why}");
         }
         self.silent.open(self.format)
     }

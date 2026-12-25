@@ -45,6 +45,8 @@ pub struct Queue {
     next_used: u16,
     /// Where `next_used` was when we last thought about an interrupt.
     told: u16,
+    /// What the guest had not taken at the last [`Queue::remind`] begins here.
+    left: Option<u16>,
 }
 
 /// One request: pieces of memory to read, then pieces to fill.
@@ -133,7 +135,7 @@ impl Chain {
 
 impl Queue {
     pub fn new(place: Place, memory: GuestMemory, line: Line, event_index: bool) -> Self {
-        Self { place, memory, line, event_index, enabled: true, next_available: 0, next_used: 0, told: 0 }
+        Self { place, memory, line, event_index, enabled: true, next_available: 0, next_used: 0, told: 0, left: None }
     }
 
     /// Says whether the guest uses this queue at all. One it does not use never has requests.
@@ -155,6 +157,20 @@ impl Queue {
     /// Tells the guest to look at the queue, whether it wants to know or not.
     pub fn alert(&self) {
         self.line.raise();
+    }
+
+    /// Tells the guest again if it has taken nothing since the last call, although there was something, and says whether
+    /// that was so. If one interrupt got lost, the guest would never ask for another. This is for a guest that always
+    /// wants to be told.
+    pub fn remind(&mut self) -> bool {
+        let taken = if self.event_index { self.asks_from().ok() } else { None };
+        let left = taken.filter(|taken| *taken != self.next_used);
+        let again = left.is_some() && left == self.left;
+        self.left = left;
+        if again {
+            self.alert();
+        }
+        again
     }
 
     /// How many requests can be with us at once.
@@ -266,13 +282,17 @@ impl Queue {
     fn wants_interrupt(&self) -> Result<bool, OutOfRange> {
         fence(Ordering::SeqCst);
         if self.event_index {
-            let from = self.memory.load_u16(self.place.available + 4 + 2 * u64::from(self.place.size))?;
-            // Whether entry `from` is among those handed back since we last looked.
-            Ok(self.next_used.wrapping_sub(from).wrapping_sub(1) < self.next_used.wrapping_sub(self.told))
+            // Whether that entry is among those handed back since we last looked.
+            Ok(self.next_used.wrapping_sub(self.asks_from()?).wrapping_sub(1) < self.next_used.wrapping_sub(self.told))
         } else {
             const NEVER: u16 = 1;
             Ok(self.memory.load_u16(self.place.available)? & NEVER == 0)
         }
+    }
+
+    /// The entry from which on the guest wants to be told. It has taken those before it.
+    fn asks_from(&self) -> Result<u16, OutOfRange> {
+        self.memory.load_u16(self.place.available + 4 + 2 * u64::from(self.place.size))
     }
 }
 
@@ -393,6 +413,29 @@ pub(crate) mod tests {
         assert_eq!(round(2, 0), 1, "that was then");
         assert_eq!(round(1, 5), 2, "asked for the sixth");
         assert_eq!(round(2, 9), 2, "asked for the tenth, and this was the eighth");
+    }
+
+    #[test]
+    fn a_guest_that_missed_an_interrupt_is_told_again() {
+        let (mut queue, mut driver) = queue(true);
+        let takes = |driver: &Driver, count: u16| driver.memory.store_u16(PLACE.available + 4 + 2 * 8, count).unwrap();
+        let mut give = |queue: &mut Queue| {
+            driver.offer(&[b"x"], &[]);
+            let chain = queue.pop().unwrap();
+            queue.push(chain);
+            queue.signal();
+        };
+        assert!(!queue.remind());
+        give(&mut queue);
+        assert!(!queue.remind(), "it has had no time yet");
+        give(&mut queue);
+        assert!(queue.remind(), "it took neither");
+        takes(&driver, 1);
+        assert!(!queue.remind(), "it is slow, but at it");
+        takes(&driver, 2);
+        assert!(!queue.remind() && !queue.remind(), "it has everything");
+        // The first of the two interrupts from above, and the one that was to be repeated.
+        assert_eq!(driver.interrupts.count(), 2);
     }
 
     #[test]
