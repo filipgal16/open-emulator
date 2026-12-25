@@ -1,9 +1,11 @@
 //! The engine with our own machine, `open-vmm`, in place of Google's emulator.
 //!
-//! What differs is how it is started, found and stopped, and that it has no snapshots yet. The Android image, the
-//! ROM we build from it, adb, and all that goes through adb are the same. The disks are not: a phone from one
-//! machine cannot go on in the other. So ours keeps its phones in folders of their own, named like Google's with
-//! [`SUFFIX`] behind.
+//! What differs is how it is started, found, saved and stopped. The Android image, the ROM we build from it, adb,
+//! and all that goes through adb are the same. The disks are not: a phone from one machine cannot go on in the
+//! other. So ours keeps its phones in folders of their own, named like Google's with [`SUFFIX`] behind.
+//!
+//! Our machine itself sees to it that what was saved is used only once, and only if nothing has changed that it was
+//! made of: the ROM, the hardware, the graphics, or the machine.
 
 use super::*;
 use crate::process::spawn_detached_to_file;
@@ -15,6 +17,14 @@ const SUFFIX: &str = "_own";
 const VERSIONS: &[u32] = &[30, 34];
 /// How many GB a new phone has for apps and files. It takes as much of the disk as is used.
 const ROOM_GB: u32 = 8;
+/// How long a machine that was saved is given to say whether it goes on. It takes about a second. After this it counts
+/// as one that does, and gets [`RESTORE_WAIT`] for the rest.
+const ANSWER_WAIT: Duration = Duration::from_secs(30);
+/// How long a machine is given to save itself. It takes two seconds, or as long as a slow disk needs for a few GB. If
+/// it hangs, it gives up by itself long before this.
+const SAVE_WAIT: Duration = Duration::from_secs(300);
+/// How long the program of a machine takes to end, once the machine has.
+const END_WAIT: Duration = Duration::from_secs(5);
 
 /// Whether this is the name of a phone on our own machine.
 pub(super) fn is_ours(avd_name: &str) -> bool {
@@ -32,6 +42,8 @@ struct Command<'a> {
     adb_key: Option<&'a Path>,
     device: &'a DeviceIdentity,
     tuning: &'a GuestTuning,
+    /// To start from the beginning, even if it was saved.
+    fresh: bool,
 }
 
 impl Command<'_> {
@@ -56,6 +68,7 @@ impl Command<'_> {
             add("--density", &panel.density.to_string());
         }
         arguments.extend(["--sound".into(), "--clipboard".into()]);
+        arguments.extend(self.fresh.then(|| "--fresh".into()));
         arguments
     }
 }
@@ -73,8 +86,8 @@ impl SdkEngine {
         }
     }
 
-    /// Has Android show the PC's time, unless somebody has chosen a time zone in Android itself. Phones learn it
-    /// from the phone network, which our machine does not have.
+    /// Has Android show the PC's time zone, unless somebody has chosen one in Android itself. Phones learn it from
+    /// the phone network, which our machine does not have.
     pub(super) async fn set_time_zone(&self, serial: &str) {
         let Some(zone) = time_zone() else { return };
         let command = format!("[ \"$(settings get global auto_time_zone)\" = 0 ] || cmd alarm set-timezone {zone}");
@@ -82,6 +95,41 @@ impl SdkEngine {
         if !set.is_ok_and(|set| set.success()) {
             self.log(&format!("Android could not be told the time zone, {zone}"));
         }
+    }
+
+    /// Sets Android's clock after it has gone on: for Android no time has passed since it was saved.
+    pub(super) async fn set_clock(&self, serial: &str) {
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_millis();
+        let command = format!("[ \"$(settings get global auto_time)\" = 0 ] || cmd alarm set-time {now}");
+        let set = self.adb().shell(serial, &command, Arc::new(|_, _| {}), Duration::from_secs(20)).await;
+        if !set.is_ok_and(|set| set.success()) {
+            self.log("Android could not be told the time");
+        }
+    }
+
+    /// Has an Android catch up that was already running when this app was opened. Maybe the app was closed while it was
+    /// just coming back.
+    pub(super) async fn catch_up(&self, avd_name: &str, serial: &str) {
+        if open_vmm::find(&self.machine_name(avd_name)).await.is_some_and(|machine| machine.is_saved) {
+            self.set_clock(serial).await;
+        }
+    }
+
+    /// Waits for a machine that is just saving itself, because the app was closed meanwhile and opened again. Either it
+    /// ends, and the next one goes on from there, or it cannot be saved and is still there.
+    pub(super) async fn wait_until_saved(&self, avd_name: &str) {
+        let (name, deadline) = (self.machine_name(avd_name), Instant::now() + SAVE_WAIT);
+        while Instant::now() < deadline && open_vmm::find(&name).await.is_some_and(|machine| machine.is_saving) {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    }
+
+    /// Whether our machine ended for a reason that lies with this PC, and may go on the next time. It throws away by
+    /// itself what is damaged or does not fit any more. After a crash nobody knows.
+    pub(super) fn can_go_on_later(&self, avd_name: &str) -> bool {
+        const GAVE_A_REASON: i32 = 1;
+        let ended = self.state().emulator.as_mut().and_then(|machine| machine.try_wait().ok()?);
+        is_ours(avd_name) && self.has_snapshot(avd_name) && ended.is_some_and(|status| status.code() == Some(GAVE_A_REASON))
     }
 
     /// The name of this profile's phone, on the machine where it is running now, else on the one chosen in
@@ -118,6 +166,7 @@ impl SdkEngine {
         profile: &GuestProfile,
         recipe: Option<&RomRecipe>,
         tuning: &GuestTuning,
+        cold: bool,
         on_log: LogHandler,
     ) -> Result<Launch> {
         let avd_name = &profile.avd_name;
@@ -141,23 +190,30 @@ impl SdkEngine {
         if adb_key.is_none() {
             self.log("Android may refuse adb: its key was not found");
         }
+        let name = self.machine_name(avd_name);
+        let was_saved = !cold && self.has_snapshot(avd_name);
         let command = Command {
             image: image.parent().unwrap_or(Path::new("")),
             folder: &folder,
             graphics: &self.layout().sdk_root.join("emulator"),
-            name: &self.machine_name(avd_name),
+            name: &name,
             adb_port,
             adb_key: adb_key.as_deref(),
             device: &self.device()?,
             tuning,
+            fresh: cold,
         };
-        self.log(&format!("starting our own machine ({} cores, {} MB, adb on port {adb_port})", tuning.cores, tuning.ram_mb));
+        let how = if was_saved { "saved" } else { "new" };
+        self.log(&format!("starting our own machine ({how}, {} cores, {} MB, adb on port {adb_port})", tuning.cores, tuning.ram_mb));
         self.state_dir(avd_name)?;
         let output = std::fs::File::create(self.machine_log(avd_name))?;
+        let began = Instant::now();
+        let mut process = spawn_detached_to_file(program, RunOptions::args(command.arguments()), output)?;
+        let restoring = was_saved && goes_on(&name, &mut process).await;
         Ok(Launch {
-            began: Instant::now(),
-            process: spawn_detached_to_file(program, RunOptions::args(command.arguments()), output)?,
-            restoring: false,
+            began,
+            process,
+            restoring,
             provisioning_due: (!is_ready).then_some("provisioning: this phone has not been prepared for this Android yet"),
             said: Arc::default(),
         })
@@ -169,7 +225,8 @@ impl SdkEngine {
         String::from_utf8_lossy(&log).lines().rev().find_map(|line| line.strip_prefix("open-vmm: ").filter(|words| !words.starts_with("the rest of the serial")).map(str::to_owned))
     }
 
-    /// Shuts Android down and waits for the machine to end, for as long as `grace`. Then pulls the plug.
+    /// Has the machine save itself. If that does not work, shuts Android down and waits for the machine to end, for as
+    /// long as `grace`. Then pulls the plug.
     pub(super) async fn stop_own(&self, avd_name: &str, on_log: LogHandler, grace: Duration) {
         let name = self.machine_name(avd_name);
         let Some(machine) = open_vmm::find(&name).await else {
@@ -178,7 +235,18 @@ impl SdkEngine {
             return;
         };
         if let Some(serial) = machine.serial() {
-            if self.adb().is_device(&serial).await {
+            // One that is saving itself already does not answer adb.
+            if machine.is_saving || self.adb().is_device(&serial).await {
+                if machine.is_saving || machine.can_save && self.is_worth_saving(&serial).await {
+                    if let Some(refusal) = open_vmm::save(&name, SAVE_WAIT).await {
+                        self.log(&format!("our machine cannot be saved, so Android is shut down: {refusal}"));
+                    } else if wait_for_machine_exit(machine.pid, END_WAIT).await {
+                        if !self.has_snapshot(avd_name) {
+                            self.log(&self.last_words(avd_name).unwrap_or("our machine was not saved".to_owned()));
+                        }
+                        return;
+                    }
+                }
                 let _ = self.adb().shell(&serial, "reboot -p", on_log, Duration::from_secs(10)).await;
                 if wait_for_machine_exit(machine.pid, grace).await {
                     return;
@@ -187,9 +255,19 @@ impl SdkEngine {
             }
         }
         open_vmm::end(&name).await;
-        if !wait_for_machine_exit(machine.pid, Duration::from_secs(5)).await && !end_process(machine.pid) {
+        if !wait_for_machine_exit(machine.pid, END_WAIT).await && !end_process(machine.pid) {
             self.log(&format!("could not end the process {}", machine.pid));
         }
+    }
+
+    /// Whether Android is well enough to come back to. One that has not finished booting, or hangs, would be no better
+    /// the next time. Its disks have to be right by themselves too, in case nobody ever goes on from here.
+    async fn is_worth_saving(&self, serial: &str) -> bool {
+        if self.adb().booted(serial).await != Some(true) {
+            return false;
+        }
+        let written = self.adb().shell(serial, "sync", crate::no_log(), Duration::from_secs(10)).await;
+        written.is_ok_and(|written| written.success())
     }
 }
 
@@ -203,6 +281,19 @@ fn time_zone() -> Option<String> {
     {
         None
     }
+}
+
+/// Whether a machine that has just been started goes on from where it was saved. It can tell as soon as it has
+/// everything together. One that ends before that has failed to.
+async fn goes_on(name: &str, process: &mut DetachedProcess) -> bool {
+    let deadline = Instant::now() + ANSWER_WAIT;
+    while Instant::now() < deadline && matches!(process.child.try_wait(), Ok(None)) {
+        if let Some(machine) = open_vmm::find(name).await {
+            return machine.is_saved;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    true
 }
 
 async fn wait_for_machine_exit(pid: u32, timeout: Duration) -> bool {
@@ -281,6 +372,7 @@ mod tests {
             adb_key: Some(Path::new("C:/me/adbkey.pub")),
             device: &engine.device().unwrap(),
             tuning: &tuning,
+            fresh: true,
         };
         let arguments: Vec<String> = command.arguments().into_iter().map(|argument| argument.into_string().unwrap()).collect();
         let value = |option: &str| arguments.iter().position(|argument| argument == option).map(|at| arguments[at + 1].as_str());
@@ -288,7 +380,7 @@ mod tests {
         assert_eq!((value("--processors"), value("--memory"), value("--adb-port")), (Some("6"), Some("4096"), Some("5557")));
         assert_eq!(value("--adb-key"), Some("C:/me/adbkey.pub"));
         assert_eq!((value("--pictures"), value("--control")), (Some("open-emulator-1"), Some("open-emulator-1")));
-        assert!(["--sound", "--clipboard"].iter().all(|option| arguments.iter().any(|argument| argument == option)));
+        assert!(["--sound", "--clipboard", "--fresh"].iter().all(|option| arguments.iter().any(|argument| argument == option)));
         // Square, so that Android can take the window's shape.
         assert_eq!((value("--screen"), value("--density")), (Some("1280x1280"), Some("427")));
     }

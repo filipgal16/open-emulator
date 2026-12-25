@@ -26,7 +26,7 @@ pub struct DeviceState {
     /// Whether this profile's AVD has been prepared, and so can boot from a snapshot.
     pub provisioned: bool,
     pub snapshot: bool,
-    /// Whether it is on our own machine, which has no snapshots and no window, not on Google's emulator.
+    /// Whether it is on our own machine, which has no window, not on Google's emulator.
     pub own_machine: bool,
     /// True while a start, stop or prepare is in flight: the UI disables its buttons on this.
     pub busy: bool,

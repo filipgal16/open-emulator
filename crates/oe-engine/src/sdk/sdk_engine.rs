@@ -295,6 +295,9 @@ impl SdkEngine {
     }
 
     fn has_snapshot(&self, avd_name: &str) -> bool {
+        if own::is_ours(avd_name) {
+            return open_vmm::is_saved(&avd_dir(self.layout(), avd_name));
+        }
         snapshot_dir(self.layout(), avd_name, SNAPSHOT).exists()
     }
 
@@ -615,6 +618,9 @@ impl SdkEngine {
     /// Deletes the snapshot and nothing else. The guest keeps its setup, which lives in its
     /// userdata, and saves another snapshot the next time it closes.
     fn drop_snapshot(&self, avd_name: &str) -> Result<()> {
+        if own::is_ours(avd_name) {
+            return Ok(open_vmm::forget_saved(&avd_dir(self.layout(), avd_name))?);
+        }
         match std::fs::remove_dir_all(avd_dir(self.layout(), avd_name).join("snapshots")) {
             Err(error) if error.kind() != std::io::ErrorKind::NotFound => Err(error.into()),
             _ => Ok(()),
@@ -738,6 +744,10 @@ impl SdkEngine {
             return done_failing(format!("emulator not installed: expected {}", emulator.display()));
         }
 
+        if own::is_ours(&avd_name) {
+            self.wait_until_saved(&avd_name).await;
+        }
+
         // Warm path: a guest that is already up is not rebooted. Reconnecting to it is the whole
         // reason `start` is safe to call from a button. Adopted on a live pid, not on holding the
         // child handle: after an app restart the handle is gone but the emulator is not, and
@@ -749,7 +759,10 @@ impl SdkEngine {
             };
             self.log(&format!("already running on {existing}: warm path, no reboot"));
             let result = ok(vec![format!("adb_device={existing}")]);
-            self.state().serial = Some(existing);
+            self.state().serial = Some(existing.clone());
+            if own::is_ours(&avd_name) {
+                self.catch_up(&avd_name, &existing).await;
+            }
             return Ok(Attempt::Done(result));
         }
 
@@ -766,7 +779,7 @@ impl SdkEngine {
         }
 
         let launch = if own::is_ours(&avd_name) {
-            self.launch_own(&profile, recipe.as_ref(), &tuning, on_log.clone()).await?
+            self.launch_own(&profile, recipe.as_ref(), &tuning, cold, on_log.clone()).await?
         } else {
             self.launch_google(&profile, recipe.as_ref(), &tuning, cold, on_log.clone()).await?
         };
@@ -806,6 +819,7 @@ impl SdkEngine {
                 }
                 // It is booting from scratch instead, which takes as long as it takes.
                 None if restoring && refused && !ended => restoring = false,
+                None if restoring && ended && self.can_go_on_later(&avd_name) => return closed("Android went on"),
                 None if restoring => {
                     let what = if ended { "closed the emulator".to_owned() } else { format!("hung: no device after {}s", wait.as_secs()) };
                     return Ok(self.give_up_restore(&avd_name, &what, on_log).await);
@@ -864,8 +878,11 @@ impl SdkEngine {
             }
         }
         if own::is_ours(&avd_name) {
-            self.join_wifi(&serial).await;
+            if use_snapshot {
+                self.set_clock(&serial).await;
+            }
             self.set_time_zone(&serial).await;
+            self.join_wifi(&serial).await;
         }
         Ok(Attempt::Done(ok(vec![format!("adb_device={serial}"), "boot_completed=1".into()])))
     }
@@ -885,6 +902,10 @@ impl SdkEngine {
         let hardware_changed = self.forget_other_hardware(profile, tuning)?;
         self.forget_deleted_device(&avd_name)?;
         let provisioning_due = self.provisioning_due(&avd_name, rom_changed, features_changed, hardware_changed);
+        // The snapshot has the disks in it as well: going back to it later would undo all that happens from now on.
+        if cold && !self.state().provisioning {
+            self.drop_snapshot(&avd_name)?;
+        }
 
         self.sync_avd_config(profile, tuning)?;
 
@@ -1096,7 +1117,10 @@ impl SdkEngine {
         // Only this AVD's own emulator, and only while it runs: any other device adb lists is not
         // this guest, and reporting it as this one is what sends provisioning to the wrong place.
         let serial = if pid.is_some() { self.own_serial(avd_name).await } else { None };
-        self.state().serial = serial.clone();
+        let is_found = {
+            let mut state = self.state();
+            std::mem::replace(&mut state.serial, serial.clone()).is_none() && state.emulator.is_none()
+        };
         lines.push(format!("adb_device={}", serial.as_deref().unwrap_or("none")));
 
         if let Some(serial) = serial {
@@ -1106,6 +1130,9 @@ impl SdkEngine {
                 adb.getprop(&serial, "ro.build.version.release"),
                 adb.getprop(&serial, "ro.build.version.sdk"),
             );
+            if is_found && own::is_ours(avd_name) && boot.as_deref() == Some("1") {
+                self.catch_up(avd_name, &serial).await;
+            }
             lines.push(format!("boot_completed={}", boot.as_deref().unwrap_or("unknown")));
             lines.push(format!(
                 "android={} api={}",
@@ -1723,6 +1750,25 @@ mod tests {
             assert!(began.elapsed() < Duration::from_secs(60), "took {:?}", began.elapsed());
             assert!(!engine.has_snapshot(&fast.avd_name), "with_snapshot={with_snapshot}");
         }
+    }
+
+    /// Else the next start would go back to it, and undo everything that was done in Android since.
+    #[tokio::test]
+    async fn a_restart_throws_away_what_was_saved_before_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_, fast) = installed(dir.path());
+        let log = Arc::new(Mutex::new(Vec::<String>::new()));
+        let lines = log.clone();
+        let engine = SdkEngine::new(SdkEngineOptions {
+            profile: Some("fast".into()),
+            on_log: Some(Arc::new(move |line| lines.lock().unwrap().push(line.to_owned()))),
+            ..options_in(dir.path(), Settings::default())
+        });
+        let (_, state) = booted_avd(dir.path(), &engine, &fast);
+        assert!(!engine.start(crate::no_log(), true).await.success(), "this emulator closes at once");
+        let log = log.lock().unwrap().join("\n");
+        assert!(log.contains("starting emulator (cold"), "{log}");
+        assert!(!engine.has_snapshot(&fast.avd_name) && state.join("provisioned_at").exists());
     }
 
     #[test]

@@ -103,6 +103,8 @@ pub enum Message {
     ToggleProfileMenu,
     SetProfile(ProfileId),
     DeviceStart,
+    /// Starts it from the beginning, not where it was left.
+    DeviceRestart,
     DeviceStop,
     DevicePrepare,
     Device(DeviceState),
@@ -280,7 +282,7 @@ pub struct App {
     pub pane: Option<Rectangle>,
     pub embedded: bool,
     pub mirroring: bool,
-    /// Set once a close has been asked for, while the guest's window is handed back.
+    /// Set once a close has been asked for, while the guest's window is handed back and a stop is seen through.
     pub closing: bool,
     pub frame: Option<(image::Handle, u32, u32)>,
     pub pointer: Option<Point>,
@@ -673,16 +675,24 @@ impl App {
                     core.release_guest_window();
                     let _ = done.send(());
                 });
-                let input = self.core.clone();
-                Task::perform(
+                let core = self.core.clone();
+                let close = Task::perform(
                     async move {
                         // Every finger up before the app goes: a key held as the window closes would
                         // otherwise stay down in Android.
-                        let _ = tokio::time::timeout(Duration::from_secs(1), input.release_input()).await;
+                        let _ = tokio::time::timeout(Duration::from_secs(1), core.release_input()).await;
                         let _ = tokio::time::timeout(Duration::from_secs(3), finished).await;
+                        // Cut off halfway, a stop would leave Android running with nothing to show for
+                        // it. It takes a few seconds, and has its own limits.
+                        core.stopped().await;
                     },
                     |()| Message::FinishClose,
-                )
+                );
+                // Nobody has to watch that.
+                match self.window {
+                    Some(id) if self.core.is_stopping() => Task::batch([window::set_mode(id, window::Mode::Hidden), close]),
+                    _ => close,
+                }
             }
             Message::FinishClose => {
                 if let Some(installer) = self.core.update_ready_installer() {
@@ -832,7 +842,8 @@ impl App {
                 }
                 perform(&self.core, move |core| async move { core.device_set_profile(profile).await }, Message::Device)
             }
-            Message::DeviceStart => perform(&self.core, |core| async move { core.device_start().await }, Message::Device),
+            Message::DeviceStart => perform(&self.core, |core| async move { core.device_start(false).await }, Message::Device),
+            Message::DeviceRestart => perform(&self.core, |core| async move { core.device_start(true).await }, Message::Device),
             Message::DeviceStop => perform(&self.core, |core| async move { core.device_stop().await }, Message::Device),
             Message::DevicePrepare => perform(&self.core, |core| async move { core.device_prepare().await }, Message::Device),
             Message::Device(device) => self.set_device(device),

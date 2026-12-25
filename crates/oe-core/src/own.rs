@@ -26,7 +26,6 @@ mod picture {
 
     use bytes::{Bytes, BytesMut};
     use oe_engine::grpc::Frame;
-    use oe_engine::sdk::open_vmm;
     use oe_win::pictures::Viewer;
 
     /// How long to wait for a picture before looking whether anybody still makes them, or wants them.
@@ -42,14 +41,12 @@ mod picture {
         opened();
         let mut copies = Copies::default();
         while !stop.load(Ordering::Acquire) {
-            match viewer.next(PATIENCE) {
-                Some(picture) => {
-                    let (width, height, seq) = (picture.width, picture.height, picture.number);
-                    show(Frame { width, height, rgba: copies.of(picture.pixels), seq });
-                }
+            if let Some(picture) = viewer.next(PATIENCE) {
+                let (width, height, seq) = (picture.width, picture.height, picture.number);
+                show(Frame { width, height, rgba: copies.of(picture.pixels), seq });
+            } else if !viewer.has_maker() {
                 // Whoever looks at the memory keeps it, and its name, from the next machine.
-                None if !open_vmm::is_running(name) => break,
-                None => {}
+                break;
             }
         }
         true
@@ -82,7 +79,6 @@ mod picture {
         use std::sync::mpsc::channel;
 
         use oe_win::pictures::Maker;
-        use oe_win::pipe::Listener;
 
         use super::*;
 
@@ -91,7 +87,6 @@ mod picture {
             let name = format!("oe-core-test-{}", std::process::id());
             let stop = AtomicBool::new(false);
             assert!(!watch(&name, &stop, || panic!("there is nothing"), |_| {}));
-            let machine = Listener::new(&name).unwrap();
             let mut maker = Maker::new(&name, 2, 2).unwrap();
             maker.place().fill(7);
             maker.finish();
@@ -107,7 +102,7 @@ mod picture {
                 let (shown, frames) = channel();
                 let watcher = threads.spawn(|| watch(&name, &stop, || {}, move |frame| shown.send(frame).unwrap()));
                 assert_eq!(frames.recv().unwrap().rgba[..], [7; 16], "the next one starts with the same");
-                drop((machine, maker));
+                drop(maker);
                 assert!(watcher.join().unwrap());
             });
             assert!(Maker::new(&name, 2, 2).is_ok(), "the name is free again");

@@ -72,23 +72,36 @@ impl Band {
     }
 }
 
+/// Prints which windows there are, for [`asked_shape`].
+macro_rules! windows {
+    () => {
+        "dumpsys activity activities | grep -E '\\* (Task|Hist)|mOccludesParent=|equestedOrientation=|mVisibleRequested='"
+    };
+}
+
 /// What the guest is asked about its display: nothing before Android has booted. The window manager
 /// answers long before that, but what it is told then does not last, see [`KEPT`].
 ///
 /// It is told never to turn the screen as well, each time: that takes it 0.06 s, and Android may have
-/// started again since. The command has one name in Android 14 and another in Android 11. The last
-/// line keeps Android 14 from explaining the black beside an app, over the app.
-const ASK: &str = "booted=$(getprop sys.boot_completed); echo booted: $booted; [ x$booted = x1 ] && wm size && wm density && { \
+/// started again since. The command has one name in Android 14 and another in Android 11. The line after
+/// it keeps Android 14 from explaining the black beside an app, over the app. An Android that comes back
+/// where it was left has an app in front already, which asks for its shape.
+const ASK: &str = concat!(
+    "booted=$(getprop sys.boot_completed); echo booted: $booted; [ x$booted = x1 ] && wm size && wm density && { \
     settings put system accelerometer_rotation 0; settings put system user_rotation 0; \
     wm fixed-to-user-rotation enabled || wm set-fix-to-user-rotation enabled; \
-    wm set-letterbox-style --isEducationEnabled false; } >/dev/null 2>&1";
+    wm set-letterbox-style --isEducationEnabled false; } >/dev/null 2>&1; [ x$booted = x1 ] && ",
+    windows!()
+);
 /// Runs in the guest while it is up. Each time a window comes to the front or asks for another shape, it
-/// prints which ones there are, for [`asked_shape`], and then a line with only a dot. Android 14 writes the
-/// last of these events, which Android 11 does not have. At rest, this costs nothing.
-const WATCH: &str = "{ echo; logcat -b events -v raw -T 1 -s wm_create_activity wm_set_resumed_activity wm_on_resume_called \
-    wm_set_requested_orientation; } | while read -r event; do \
-    now=$(dumpsys activity activities | grep -E '\\* (Task|Hist)|mOccludesParent=|equestedOrientation=|mVisibleRequested='); \
-    [ \"$now\" = \"$was\" ] || { echo \"$now\"; echo .; }; was=$now; done";
+/// prints which ones there are, and then a line with only a dot. Android 14 writes the last of these events,
+/// which Android 11 does not have. At rest, this costs nothing.
+const WATCH: &str = concat!(
+    "{ echo; logcat -b events -v raw -T 1 -s wm_create_activity wm_set_resumed_activity wm_on_resume_called \
+    wm_set_requested_orientation; } | while read -r event; do now=$(",
+    windows!(),
+    "); [ \"$now\" = \"$was\" ] || { echo \"$now\"; echo .; }; was=$now; done"
+);
 /// After this long, the guest is listened to anew: until then, all it has printed is kept.
 const WATCH_FOR: Duration = Duration::from_secs(60 * 60);
 /// How often a guest that is still booting is asked again.
@@ -198,7 +211,7 @@ fn shape(viewport: Size, upright: Option<bool>) -> Size {
     }
 }
 
-/// Whether the app in front only works upright, or only lying down, from what [`WATCH`] prints: the windows
+/// Whether the app in front only works upright, or only lying down, from what [`windows`] prints: the windows
 /// from the topmost down. As Android itself decides it, a window that does not cover the screen, such as a
 /// question over an app, leaves it to the one behind it. Those that share the screen are not asked.
 fn asked_shape(windows: &str) -> Option<bool> {
@@ -285,6 +298,8 @@ struct State {
     /// Which guest this is. Bumped by [`GuestDisplay::forget`], so work still running for the last
     /// guest neither acts for the next one nor answers for it.
     guest: u64,
+    /// It is being stopped, or has been: see [`GuestDisplay::leave`].
+    gone: bool,
     /// Work is under way for `guest`.
     running: bool,
     /// The pane in device pixels, or `Some(None)` for the whole panel. `None` in an app that has only
@@ -355,10 +370,21 @@ impl GuestDisplay {
         }
     }
 
-    /// A guest is about to start, or has stopped: the next one is asked afresh.
+    /// A guest is about to start: it is asked afresh.
     pub fn forget(&self) {
+        self.next_guest(false);
+    }
+
+    /// The guest is about to be stopped: nothing is asked of it any more, whatever happens to the pane, until the next
+    /// one starts or one is seen running. A change now would only reach its apps right before they are saved.
+    pub fn leave(&self) {
+        self.next_guest(true);
+    }
+
+    fn next_guest(&self, gone: bool) {
         let mut state = self.state();
         state.guest += 1;
+        state.gone = gone;
         state.running = false;
         state.upright = None;
         state.asked = None;
@@ -400,7 +426,7 @@ impl GuestDisplay {
                 state.resized = Some(tokio::time::Instant::now());
             }
         }
-        self.ensure()
+        self.work()
     }
 
     /// Turns Android's display from lying to upright, or back. It stays that way when the pane gets
@@ -418,7 +444,7 @@ impl GuestDisplay {
             state.upright = (upright != is_upright(viewport)).then_some(upright);
             state.wanted += 1;
         }
-        self.ensure();
+        self.work();
         true
     }
 
@@ -432,7 +458,7 @@ impl GuestDisplay {
             state.asked = asked;
             state.wanted += 1;
         }
-        self.ensure();
+        self.work();
     }
 
     /// Listens to a guest that has booted, in the background, unless that is being done. When it ends, the
@@ -470,10 +496,15 @@ impl GuestDisplay {
     /// every time a booted guest is seen, as nothing starts once it is. The handle is for tests to
     /// wait on; `None` means there was nothing to start.
     pub fn ensure(&self) -> Option<tokio::task::JoinHandle<()>> {
+        self.state().gone = false;
+        self.work()
+    }
+
+    fn work(&self) -> Option<tokio::task::JoinHandle<()>> {
         self.watch();
         let guest = {
             let mut state = self.state();
-            if state.running || state.done == Some(state.wanted) {
+            if state.gone || state.running || state.done == Some(state.wanted) {
                 return None;
             }
             state.running = true;
@@ -701,6 +732,7 @@ impl GuestDisplay {
                 return None;
             }
             state.panel = Some((panel, density));
+            state.asked = asked_shape(&answer);
             state.stale = false;
         }
         self.show(guest, parse_override_size(&answer).unwrap_or(panel))?;
@@ -983,6 +1015,33 @@ mod tests {
         assert!(began.elapsed() < SETTLE / 2, "at once, so the app starts in its shape: {:?}", began.elapsed());
         display.forget();
         assert_eq!(display.state().asked, None, "the next phone has its own apps");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_android_that_comes_back_is_left_in_the_shape_its_app_asks_for() {
+        let (_, android) = guest(Some("820x1280"));
+        let windows = [TASK, &window(true, "PORTRAIT", true)].concat();
+        let asked = android.clone();
+        let engine = Arc::new(FakeEngine::new().answering(move |command| {
+            let mut answer = answer(&asked, command);
+            if command == ASK {
+                answer.stdout.extend(windows.lines().map(str::to_owned));
+            }
+            answer
+        }));
+        let display = display(&engine);
+        display.follow(Some(size(1300, 834))).unwrap().await.unwrap();
+        assert_eq!((changes(&engine), display.state().asked), (vec![], Some(true)));
+        // The user stops it, which the window hears of too.
+        display.leave();
+        assert!(display.follow(Some(size(1300, 834))).is_none(), "a guest that is being stopped is left alone");
+        assert!(display.follow(Some(size(700, 834))).is_none());
+        assert_eq!(shells(&engine), [ASK]);
+        display.forget();
+        display.follow(Some(size(1300, 834))).expect("the next one").await.unwrap();
+        display.leave();
+        display.ensure().expect("one that was seen running").await.unwrap();
+        assert_eq!(shells(&engine), [ASK; 3]);
     }
 
     #[tokio::test(start_paused = true)]

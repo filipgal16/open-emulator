@@ -606,7 +606,6 @@ impl Core {
 
     /// A guest is starting or stopping: nothing about the last one carries over to the next.
     fn forget_guest(&self) {
-        self.display.forget();
         self.macro_stop();
         // Its fingers went with it; the next guest starts with none down.
         let _ = self.mapper.lock().unwrap_or_else(|p| p.into_inner()).release_all();
@@ -614,12 +613,14 @@ impl Core {
         *self.foreground.lock().unwrap_or_else(|p| p.into_inner()) = None;
     }
 
-    pub async fn device_start(self: &Arc<Self>) -> DeviceState {
+    /// Starts Android where it was left, or `from_the_beginning`: for when something there is stuck.
+    pub async fn device_start(self: &Arc<Self>, from_the_beginning: bool) -> DeviceState {
         let core = self.clone();
         self.run_device_action(EmuPhase::Starting, |on_log| async move {
+            core.display.forget();
             core.forget_guest();
             core.detach_guest();
-            let started = core.client.start(on_log, false).await;
+            let started = core.client.start(on_log, from_the_beginning).await;
             core.client.key("KEYCODE_WAKEUP").await;
             if started.success() { Ok(()) } else { Err(err!("{}", started.stderr.join(" "))) }
         })
@@ -629,6 +630,7 @@ impl Core {
     pub async fn device_stop(self: &Arc<Self>) -> DeviceState {
         let core = self.clone();
         self.run_device_action(EmuPhase::Stopping, |on_log| async move {
+            core.display.leave();
             core.forget_guest();
             core.detach_guest();
             core.client.stop(on_log).await;
@@ -637,11 +639,24 @@ impl Core {
         .await
     }
 
+    /// Whether Android is being stopped right now.
+    pub fn is_stopping(&self) -> bool {
+        self.device_runtime().busy == Some(EmuPhase::Stopping)
+    }
+
+    /// Resolves once Android is no longer being stopped.
+    pub async fn stopped(&self) {
+        while self.is_stopping() {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+
     /// First boot and snapshot, so later launches are quick. Safe to re-run.
     pub async fn device_prepare(self: &Arc<Self>) -> DeviceState {
         let core = self.clone();
         self.run_device_action(EmuPhase::Starting, |on_log| async move {
             // A first boot is a new guest, whatever was checked before it.
+            core.display.forget();
             core.forget_guest();
             let status = core.setup.run_fix("provisioned", on_log, |_| {}).await?;
             match status.status {
