@@ -258,32 +258,24 @@ fn worth_applying(shown: Size, next: Geometry) -> bool {
     shown.width.abs_diff(next.width) >= MIN_CHANGE_PX || shown.height.abs_diff(next.height) >= MIN_CHANGE_PX
 }
 
-/// `frame` cut down to `band`, when it is the panel the band is on; otherwise as it came. A band
-/// across the panel's whole width is a run of whole rows, so that is a view of the same bytes; a
-/// band across its height is copied out row by row.
+/// `frame` cut down to `band`, when it is the panel the band is on; otherwise as it came. It is a view
+/// of the same bytes, from the band's first pixel to its last.
 pub fn crop(frame: Frame, band: Band) -> Frame {
-    let stride = frame.width as usize * 4;
+    let stride = frame.stride as usize;
     let fits = (frame.width, frame.height) == (band.panel.width, band.panel.height) && frame.rgba.len() == stride * frame.height as usize;
     if !fits || band.is_whole_panel() || band.width == 0 || band.height == 0 {
         return frame;
     }
-    let (x, y, width, height) = (band.x as usize, band.y as usize, band.width as usize, band.height as usize);
-    let rgba = if x == 0 && width == frame.width as usize {
-        frame.rgba.slice(y * stride..(y + height) * stride)
-    } else {
-        let mut out = Vec::with_capacity(width * height * 4);
-        for row in y..y + height {
-            let start = row * stride + x * 4;
-            out.extend_from_slice(&frame.rgba[start..start + width * 4]);
-        }
-        out.into()
-    };
-    Frame { width: band.width, height: band.height, rgba, seq: frame.seq }
+    let first = band.y as usize * stride + band.x as usize * 4;
+    let last_row = first + (band.height as usize - 1) * stride;
+    let rgba = frame.rgba.slice(first..last_row + band.width as usize * 4);
+    Frame { width: band.width, height: band.height, rgba, ..frame }
 }
 
 /// `frame` as a PNG file, without its alpha: a screen is not see-through.
 pub fn to_png(frame: &Frame) -> Option<Vec<u8>> {
-    let rgb: Vec<u8> = frame.rgba.chunks_exact(4).flat_map(|pixel| [pixel[0], pixel[1], pixel[2]]).collect();
+    let pixels = frame.rows().flat_map(|row| row.chunks_exact(4));
+    let rgb: Vec<u8> = pixels.flat_map(|pixel| [pixel[0], pixel[1], pixel[2]]).collect();
     let mut file = Vec::new();
     let mut encoder = png::Encoder::new(&mut file, frame.width, frame.height);
     encoder.set_color(png::ColorType::Rgb);
@@ -871,25 +863,26 @@ mod tests {
 
     fn frame(width: u32, height: u32) -> Frame {
         let rgba: Vec<u8> = (0..width * height).flat_map(|i| [(i % width) as u8, (i / width) as u8, 0, 255]).collect();
-        Frame { width, height, rgba: rgba.into(), seq: 7 }
+        Frame::new(width, height, rgba.into(), 7)
     }
 
     /// The pixel at `x`, `y` of a frame made by [`frame`]: its own column and row.
     fn pixel(frame: &Frame, x: u32, y: u32) -> (u8, u8) {
-        let at = ((y * frame.width + x) * 4) as usize;
-        (frame.rgba[at], frame.rgba[at + 1])
+        let row = frame.rows().nth(y as usize).unwrap();
+        (row[x as usize * 4], row[x as usize * 4 + 1])
     }
 
     #[test]
     fn a_frame_is_cut_down_to_the_band() {
         let panel = size(8, 8);
         let wide = crop(frame(8, 8), Band { panel, x: 0, y: 2, width: 8, height: 4 });
-        assert_eq!((wide.width, wide.height, wide.rgba.len(), wide.seq), (8, 4, 8 * 4 * 4, 7));
+        assert_eq!((wide.width, wide.height, wide.rows().count(), wide.seq), (8, 4, 4, 7));
         assert_eq!(pixel(&wide, 0, 0), (0, 2), "its first row is the band's");
 
         let tall = crop(frame(8, 8), Band { panel, x: 3, y: 0, width: 2, height: 8 });
-        assert_eq!((tall.width, tall.height, tall.rgba.len()), (2, 8, 2 * 8 * 4));
-        assert_eq!(pixel(&tall, 1, 5), (4, 5));
+        assert_eq!((tall.width, tall.height, tall.rows().count()), (2, 8, 8));
+        assert!(tall.rows().all(|row| row.len() == 2 * 4), "the last one too");
+        assert_eq!((pixel(&tall, 1, 5), pixel(&tall, 1, 7)), ((4, 5), (4, 7)));
     }
 
     #[test]

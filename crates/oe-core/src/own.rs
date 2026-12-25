@@ -43,7 +43,7 @@ mod picture {
         while !stop.load(Ordering::Acquire) {
             if let Some(picture) = viewer.next(PATIENCE) {
                 let (width, height, seq) = (picture.width, picture.height, picture.number);
-                show(Frame { width, height, rgba: copies.of(picture.pixels), seq });
+                show(Frame::new(width, height, copies.of(picture.pixels), seq));
             } else if !viewer.has_maker() {
                 // Whoever looks at the memory keeps it, and its name, from the next machine.
                 break;

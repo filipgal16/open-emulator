@@ -1,24 +1,21 @@
 //! Android's screen in the device pane: the newest frame, put on the graphics card just before it
-//! is drawn.
+//! is drawn, by [`Paint`].
 //!
-//! iced's `image` widget hands an image as large as a frame (720×1280 is 3.6 MB) to a worker
-//! thread to upload, and draws nothing for it until the upload is done. With a new frame in an
-//! `image` every time Android's picture changed, the pane's black showed for a frame each time.
-//! Waiting for the worker before showing a frame costs a frame or more instead: it hears that an
-//! upload is done through a wgpu callback that can wait for the window's next frame, and for
-//! longer when nothing else is drawing. So this widget uploads the frame itself, with iced's
-//! blocking `load_image`, as the window draws: a copy of a few megabytes, after which the frame is
-//! on the GPU and draws at once. A frame already there is not uploaded again, and the one it
-//! replaces is freed as the window draws. The fallback mirror's PNG screenshots, at most four a
-//! second, are decoded here too, as they are drawn.
+//! iced's `image` widget is not used for it. That hands an image as large as a frame (720×1280 is
+//! 3.6 MB) to a worker thread to upload, and draws nothing for it until the upload is done. With a
+//! new frame in an `image` every time Android's picture changed, the pane's black showed for a frame
+//! each time. Only two things are still images: the fallback mirror's PNG screenshots, at most four a
+//! second, and everything on a PC without a graphics card, where iced draws the window by itself. They
+//! are loaded as the window draws, while it waits.
 //!
 //! When Android takes the pane's shape, the picture from before stands at its own shape until
 //! Android has drawn the new one, and the new one fades in over it rather than replacing it at
 //! once: a frame of another size is that, and fades in over [`FADE`].
 
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
-use iced::advanced::image;
+use iced::advanced::image::{self, Renderer as _};
 use iced::advanced::layout::{self, Layout};
 use iced::advanced::mouse;
 use iced::advanced::renderer;
@@ -26,14 +23,61 @@ use iced::advanced::widget::tree::{self, Tree};
 use iced::advanced::widget::Widget;
 use iced::advanced::{Clipboard, Shell};
 use iced::time::Instant;
-use iced::{window, Element, Event, Length, Rectangle, Size};
+use iced::{window, Element, Event, Length, Rectangle, Renderer, Size};
+use iced_renderer::fallback;
+use iced_renderer::wgpu::primitive::Renderer as _;
+use oe_engine::grpc::Frame;
 
 use crate::app::fitted;
+use crate::paint::Paint;
+
+/// A picture of Android's screen.
+#[derive(Debug, Clone)]
+pub struct Picture {
+    pub width: u32,
+    pub height: u32,
+    /// `None` for a screenshot.
+    frame: Option<Frame>,
+    /// The same for iced to draw, once that has been asked for.
+    image: Arc<OnceLock<image::Handle>>,
+}
+
+impl Picture {
+    pub fn of(frame: Frame) -> Self {
+        Self { width: frame.width, height: frame.height, frame: Some(frame), image: Arc::default() }
+    }
+
+    pub fn screenshot(png: Vec<u8>, width: u32, height: u32) -> Self {
+        Self { width, height, frame: None, image: Arc::new(image::Handle::from_bytes(png).into()) }
+    }
+
+    fn image(&self) -> &image::Handle {
+        self.image.get_or_init(|| {
+            let rows: Vec<&[u8]> = self.frame.iter().flat_map(Frame::rows).collect();
+            image::Handle::from_rgba(self.width, self.height, rows.concat())
+        })
+    }
+
+    /// Draws it in the middle of `pane`, as large as it fits. False if it cannot be read.
+    fn draw(&self, renderer: &mut Renderer, pane: Rectangle, opacity: f32) -> bool {
+        let place = placed(pane, self.width, self.height);
+        if let (fallback::Renderer::Primary(card), Some(frame)) = (&mut *renderer, &self.frame) {
+            if let Some(seen) = place.intersection(&pane) {
+                card.draw_primitive(seen, Paint::new(frame.clone(), place, seen, opacity));
+            }
+            return true;
+        }
+        let there = renderer.load_image(self.image()).is_ok();
+        if there {
+            // As iced's `image` draws: smoothly scaled, on whole pixels.
+            renderer.draw_image(image::Image::new(self.image().clone()).snap(true).opacity(opacity), place, pane);
+        }
+        there
+    }
+}
 
 pub struct Screen {
-    frame: image::Handle,
-    width: u32,
-    height: u32,
+    picture: Picture,
 }
 
 /// How long a picture of a new shape takes to fade in over the last one.
@@ -47,29 +91,24 @@ fn faded(elapsed: Duration) -> f32 {
 
 /// A picture being faded out, at its own size, and when the one replacing it came.
 struct Fade {
-    from: image::Handle,
-    width: u32,
-    height: u32,
+    from: Picture,
     start: Instant,
 }
 
 #[derive(Default)]
 struct State {
-    /// The frame drawn last, and its size.
-    drawn: Option<(image::Handle, u32, u32)>,
+    /// The picture drawn last.
+    drawn: Option<Picture>,
     fading: Option<Fade>,
 }
 
-/// Android's screen showing `frame`, `width` by `height` pixels, as large as it fits, centred: where
-/// [`fitted`] puts it, so a click lands where the picture is.
-pub fn screen(frame: image::Handle, width: u32, height: u32) -> Screen {
-    Screen { frame, width, height }
+/// Android's screen showing `picture`, as large as it fits, centred: where [`fitted`] puts it, so a
+/// click lands where the picture is.
+pub fn screen(picture: Picture) -> Screen {
+    Screen { picture }
 }
 
-impl<Message, Theme, Renderer> Widget<Message, Theme, Renderer> for Screen
-where
-    Renderer: image::Renderer<Handle = image::Handle>,
-{
+impl<Message, Theme> Widget<Message, Theme, Renderer> for Screen {
     fn tag(&self) -> tree::Tag {
         tree::Tag::of::<State>()
     }
@@ -82,7 +121,7 @@ where
         Size::new(Length::Fill, Length::Fill)
     }
 
-    /// Notes each frame as it is drawn; one of another size starts a fade from the last, which
+    /// Notes each picture as it is drawn; one of another size starts a fade from the last, which
     /// asks for frames until it is done.
     fn update(
         &mut self,
@@ -97,12 +136,12 @@ where
     ) {
         let Event::Window(window::Event::RedrawRequested(now)) = event else { return };
         let state = tree.state.downcast_mut::<State>();
-        if let Some((from, width, height)) = state.drawn.take()
-            && (width, height) != (self.width, self.height)
+        if let Some(from) = state.drawn.take()
+            && (from.width, from.height) != (self.picture.width, self.picture.height)
         {
-            state.fading = Some(Fade { from, width, height, start: *now });
+            state.fading = Some(Fade { from, start: *now });
         }
-        state.drawn = Some((self.frame.clone(), self.width, self.height));
+        state.drawn = Some(self.picture.clone());
         match &state.fading {
             Some(fade) if now.saturating_duration_since(fade.start) < FADE => shell.request_redraw(),
             _ => state.fading = None,
@@ -123,28 +162,16 @@ where
         _cursor: mouse::Cursor,
         _viewport: &Rectangle,
     ) {
-        // The allocation is not kept: the frame is drawn, and so kept on the GPU, every time the
-        // window draws, until a newer one replaces it. A frame that cannot be read is not drawn,
-        // as before.
-        if renderer.load_image(&self.frame).is_err() {
-            return;
-        }
-        let bounds = layout.bounds();
+        let pane = layout.bounds();
         // The picture being replaced stays under the new one, each at its own shape, until the new
         // one has faded in.
         let mut opacity = 1.0;
         if let Some(fade) = &tree.state.downcast_ref::<State>().fading
-            && renderer.load_image(&fade.from).is_ok()
+            && fade.from.draw(renderer, pane, 1.0)
         {
-            renderer.draw_image(image::Image::new(fade.from.clone()).snap(true), placed(bounds, fade.width, fade.height), bounds);
             opacity = faded(Instant::now().saturating_duration_since(fade.start));
         }
-        // As iced's `image` draws: smoothly scaled, on whole pixels.
-        renderer.draw_image(
-            image::Image::new(self.frame.clone()).snap(true).opacity(opacity),
-            placed(bounds, self.width, self.height),
-            bounds,
-        );
+        self.picture.draw(renderer, pane, opacity);
     }
 }
 
@@ -154,10 +181,7 @@ fn placed(bounds: Rectangle, width: u32, height: u32) -> Rectangle {
     Rectangle { x: bounds.x + fit.x, y: bounds.y + fit.y, ..fit }
 }
 
-impl<'a, Message, Theme, Renderer> From<Screen> for Element<'a, Message, Theme, Renderer>
-where
-    Renderer: image::Renderer<Handle = image::Handle> + 'a,
-{
+impl<Message, Theme> From<Screen> for Element<'_, Message, Theme, Renderer> {
     fn from(screen: Screen) -> Self {
         Element::new(screen)
     }

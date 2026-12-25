@@ -88,7 +88,7 @@ pub fn view(app: &App) -> Element<'_, Message> {
         let overlay: Element<'_, Message> = match &app.frame {
             // Each new frame is put on the graphics card as the window draws it, so the picture
             // never goes missing while a frame is on its way: see `crate::screen`.
-            Some((handle, width, height)) if app.mirroring => mouse_area(screen(handle.clone(), *width, *height))
+            Some(picture) if app.mirroring => mouse_area(screen(picture.clone()))
                 .on_move(Message::PointerMoved)
                 .on_press(Message::PointerDown)
                 .on_release(Message::PointerUp)
@@ -102,13 +102,13 @@ pub fn view(app: &App) -> Element<'_, Message> {
         layers = layers.push(overlay);
         // The app's keys over its screen: always while editing, otherwise when there are some to
         // show and showing them is on.
-        if let Some((_, width, height)) = app.frame.as_ref().filter(|_| showing) {
+        if let Some(picture) = app.frame.as_ref().filter(|_| showing) {
             let editing = app.mapping.panel == Some(Panel::Keys);
             let shown = app.mapping.maps.enabled && app.mapping.maps.show_on_screen && !app.mapping.controls().is_empty();
             if editing || shown {
                 let keys = KeyOverlay {
                     controls: app.mapping.controls(),
-                    frame: (*width, *height),
+                    frame: (picture.width, picture.height),
                     editing,
                     selected: app.mapping.selected,
                     pending: app.mapping.pending,

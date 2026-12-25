@@ -22,6 +22,7 @@ use oe_store::types::{AppDetail, InstallJob, InstallState, PlayGet, SourceId, St
 use tokio::sync::mpsc::UnboundedReceiver;
 
 use crate::mapping::{code_of, MapMessage, MappingUi};
+use crate::screen::Picture;
 use crate::theme::{self, Tokens};
 use crate::views;
 
@@ -284,7 +285,7 @@ pub struct App {
     pub mirroring: bool,
     /// Set once a close has been asked for, while the guest's window is handed back and a stop is seen through.
     pub closing: bool,
-    pub frame: Option<(image::Handle, u32, u32)>,
+    pub frame: Option<Picture>,
     pub pointer: Option<Point>,
     pub pressed: Option<(Point, Instant)>,
     pub apps: Vec<InstalledApp>,
@@ -1316,14 +1317,14 @@ impl App {
             }
             CoreEvent::FrameReady => {
                 if let Some(frame) = self.core.take_frame() {
-                    self.frame = Some((image::Handle::from_rgba(frame.width, frame.height, frame.rgba), frame.width, frame.height));
+                    self.frame = Some(Picture::of(frame));
                 }
                 Task::none()
             }
             CoreEvent::Frame(png) => {
                 let size = png_size(&png);
                 if let Some((width, height)) = size {
-                    self.frame = Some((image::Handle::from_bytes(png), width, height));
+                    self.frame = Some(Picture::screenshot(png, width, height));
                 }
                 Task::none()
             }
@@ -1439,14 +1440,14 @@ impl App {
 
     /// Whether a point of the pane is on the picture of Android's screen.
     fn on_screen(&self, point: Point) -> bool {
-        let (Some((_, width, height)), Some(pane)) = (self.frame.as_ref(), self.pane) else { return false };
-        fitted(pane.width, pane.height, *width as f32, *height as f32).contains(point)
+        let (Some(picture), Some(pane)) = (self.frame.as_ref(), self.pane) else { return false };
+        fitted(pane.width, pane.height, picture.width as f32, picture.height as f32).contains(point)
     }
 
     /// Where a point of the pane is on the picture, in its pixels.
     fn to_picture(&self, point: Point) -> Option<(i32, i32)> {
-        let ((_, width, height), pane) = (self.frame.as_ref()?, self.pane?);
-        let (width, height) = (*width as f32, *height as f32);
+        let (picture, pane) = (self.frame.as_ref()?, self.pane?);
+        let (width, height) = (picture.width as f32, picture.height as f32);
         let fit = fitted(pane.width, pane.height, width, height);
         let x = ((point.x - fit.x) / fit.width * width).clamp(0.0, width - 1.0) as i32;
         let y = ((point.y - fit.y) / fit.height * height).clamp(0.0, height - 1.0) as i32;
@@ -1461,8 +1462,8 @@ impl App {
 
     /// A press and release on the mirrored screen: a tap if it barely moved, a swipe otherwise.
     fn on_pointer_up(&mut self) -> Task<Message> {
-        let (Some((start, at)), Some(end), Some((_, width, height)), Some(pane)) =
-            (self.pressed.take(), self.pointer, self.frame.as_ref().map(|(h, w, ht)| (h.clone(), *w, *ht)), self.pane)
+        let (Some((start, at)), Some(end), Some((width, height)), Some(pane)) =
+            (self.pressed.take(), self.pointer, self.frame.as_ref().map(|picture| (picture.width, picture.height)), self.pane)
         else {
             return Task::none();
         };

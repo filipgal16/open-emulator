@@ -29,14 +29,28 @@ pub enum KeyAction {
     Press = 2,
 }
 
-/// One frame of the guest's display, as tightly packed RGBA8888 rows.
+/// One frame of the guest's display, as RGBA8888 rows.
 #[derive(Debug, Clone)]
 pub struct Frame {
     pub width: u32,
     pub height: u32,
+    /// How many bytes after a row the next one begins. In a part cut out of a wider picture that is more than a row has.
+    pub stride: u32,
     pub rgba: Bytes,
     /// The emulator's own frame counter: a gap means frames were dropped on the way.
     pub seq: u32,
+}
+
+impl Frame {
+    /// A frame with nothing between its rows.
+    pub fn new(width: u32, height: u32, rgba: Bytes, seq: u32) -> Self {
+        Self { width, height, stride: width * 4, rgba, seq }
+    }
+
+    /// Its rows, from the topmost down.
+    pub fn rows(&self) -> impl Iterator<Item = &[u8]> {
+        self.rgba.chunks(self.stride as usize).map(|row| &row[..self.width as usize * 4])
+    }
 }
 
 /// `sendMouse`'s buttons: the primary one is a finger on the screen.
@@ -445,7 +459,7 @@ fn parse_image(message: &Bytes) -> Option<Frame> {
     } else {
         return None;
     };
-    Some(Frame { width, height, rgba, seq: seq as u32 })
+    Some(Frame::new(width, height, rgba, seq as u32))
 }
 
 #[cfg(test)]

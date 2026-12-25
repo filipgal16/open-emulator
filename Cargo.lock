@@ -3170,6 +3170,7 @@ name = "oe-ui"
 version = "0.5.1"
 dependencies = [
  "iced",
+ "iced_renderer",
  "oe-core",
  "oe-engine",
  "oe-store",
