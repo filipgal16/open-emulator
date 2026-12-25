@@ -163,8 +163,8 @@ fn engine<'a>(app: &'a App, state: &'a SettingsState) -> Element<'a, Message> {
             quiet(
                 t,
                 "Replaces Google's emulator with our own. It is a separate phone: apps and data from the other one are \
-                 not on it, and are there again when you switch back. It starts from scratch each \
-                 time. Takes effect the next time you start the device.",
+                 not on it, and are there again when you switch back. Takes effect the next time you \
+                 start the device.",
             ),
         ],
     )

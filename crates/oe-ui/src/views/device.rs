@@ -58,9 +58,8 @@ fn copy(kind: Idle, device: &DeviceState) -> String {
         Idle::Idle if device.provisioned => "A real Android phone in one window. Start it to install apps from the Store and use them here.".into(),
         Idle::Idle => "A real Android phone in one window. The first start prepares the device and can take a few minutes.".into(),
         Idle::Starting if !device.provisioned => FIRST_RUN.into(),
-        Idle::Starting if device.snapshot => "Coming back from a snapshot. This is usually quick.".into(),
-        Idle::Starting if device.own_machine => "This takes about half a minute.".into(),
-        Idle::Starting => "The first boot can take up to a minute. Later starts resume from a snapshot.".into(),
+        // Nobody knows yet whether it can come back.
+        Idle::Starting => "Coming back to where you left it takes a few seconds, and a full start up to a minute.".into(),
         Idle::Booting if device.provisioned => "Android is up. Waiting for it to finish booting. This can take a minute the first time.".into(),
         Idle::Booting => FIRST_RUN.into(),
         Idle::Waiting => "Waiting for the first frame.".into(),
@@ -71,8 +70,8 @@ fn copy(kind: Idle, device: &DeviceState) -> String {
 /// The fine print under the buttons.
 fn fine_print(kind: Idle, device: &DeviceState) -> Option<&'static str> {
     match kind {
-        Idle::Idle if device.provisioned && device.own_machine => None,
-        Idle::Idle if device.provisioned => Some("Starts come back from a snapshot when there is one, usually in seconds."),
+        Idle::Idle if device.snapshot => Some("Android comes back where you left it. If something there is stuck, restart it instead: your apps and files stay."),
+        Idle::Idle if device.provisioned => Some("This start can take up to a minute. After it, Android comes back where you left it."),
         Idle::Idle => Some("You can browse Apps and the Store while the device is prepared."),
         _ => None,
     }
@@ -179,10 +178,13 @@ fn placeholder<'a>(t: Tokens, app: &'a App) -> Element<'a, Message> {
     }
     match kind {
         Idle::Idle => {
+            let when_idle = |message| (!device.busy).then_some(message);
+            let restart = device.snapshot.then(|| action(t, "Restart Android", Kind::Secondary, when_idle(Message::DeviceRestart)));
             left = left.push(
                 row![
-                    go(t, if device.error.is_some() { "Try again" } else { "Start device" }, (!device.busy).then_some(Message::DeviceStart)),
-                    action(t, "Android version", Kind::Secondary, (!device.busy).then_some(Message::ToggleProfileMenu)),
+                    go(t, if device.error.is_some() { "Try again" } else { "Start device" }, when_idle(Message::DeviceStart)),
+                    restart,
+                    action(t, "Android version", Kind::Secondary, when_idle(Message::ToggleProfileMenu)),
                 ]
                 .spacing(10)
                 .align_y(Alignment::Center),
