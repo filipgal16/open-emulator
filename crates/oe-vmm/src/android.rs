@@ -46,15 +46,20 @@ impl Screen {
     }
 }
 
-/// What the machine needs to start Android.
+/// What the machine needs to run Android.
 pub struct Ready {
-    pub kernel: Vec<u8>,
-    pub ramdisk: Vec<u8>,
-    pub command_line: String,
     /// It has no sockets to us, so its adb calls us through a pipe.
     pub old: bool,
     /// The disks, each with its place on the PCI bus.
     pub disks: Vec<(u8, Box<dyn virtio::Device>)>,
+}
+
+/// What it needs to start it.
+#[derive(Default)]
+pub struct Boot {
+    pub kernel: Vec<u8>,
+    pub ramdisk: Vec<u8>,
+    pub command_line: String,
 }
 
 // The places of the disks. Android names them by their place: the first and the fourth in the settings
@@ -156,10 +161,20 @@ impl Android {
         mkfs::ext4(disk, size, &identity()?, &entries)
     }
 
-    /// Reads the image, and makes the device's own disks if there are none yet.
+    /// The device's own disks.
+    pub fn own_files(&self) -> [PathBuf; 3] {
+        ["cache.img", "userdata.img", "metadata.img"].map(|name| self.data.join(name))
+    }
+
+    /// The files of the image that Android is made of.
+    pub fn image_files(&self) -> [PathBuf; 4] {
+        ["kernel-ranchu", "ramdisk.img", "system.img", "vendor.img"].map(|name| self.image.join(name))
+    }
+
+    /// Opens the disks, and makes the device's own if there are none yet.
     pub fn prepare(&self) -> Result<Ready> {
         std::fs::create_dir_all(&self.data)?;
-        let [cache, userdata, metadata] = ["cache.img", "userdata.img", "metadata.img"].map(|name| self.data.join(name));
+        let [cache, userdata, metadata] = self.own_files();
         once(&cache, |new| disk::create(new, CACHE_SIZE).map(drop))?;
         once(&metadata, |new| std::fs::copy(self.image.join("encryptionkey.img"), new).map(drop))?;
         let properties = read(&self.image.join("build.prop")).unwrap_or_default();
@@ -168,7 +183,22 @@ impl Android {
             let size = self.room.next_multiple_of(mkfs::GROUP).max(mkfs::GROUP);
             self.furnish(&mut disk::create(new, size)?, size, old)
         })?;
+        let disk = |slot, name: &str, image: Image| (slot, Box::new(Disk::new(image, name)) as Box<dyn virtio::Device>);
+        let original = |name: &str| open(&self.image.join(name), Image::read_only);
+        Ok(Ready {
+            old,
+            disks: vec![
+                disk(SYSTEM, "system", original("system.img")?),
+                disk(CACHE, "cache", open(&cache, Image::writable)?),
+                disk(USERDATA, "userdata", open(&userdata, Image::writable)?),
+                disk(METADATA, "metadata", open(&metadata, Image::writable)?),
+                disk(VENDOR, "vendor", original("vendor.img")?),
+            ],
+        })
+    }
 
+    /// Reads what an Android starts with. `old` is what [`prepare`](Android::prepare) has found.
+    pub fn boot(&self, old: bool) -> Result<Boot> {
         let (always, drawing) = if old { (&OLD_SETTINGS[..], &OLD_DRAWING[..]) } else { (&SETTINGS[..], &DRAWING[..]) };
         let drawing = self.screen.iter().flat_map(|_| drawing);
         let mut settings: Vec<(String, String)> =
@@ -184,22 +214,7 @@ impl Android {
         } else {
             append_settings(&mut ramdisk, &settings);
         }
-
-        let disk = |slot, name: &str, image: Image| (slot, Box::new(Disk::new(image, name)) as Box<dyn virtio::Device>);
-        let original = |name: &str| open(&self.image.join(name), Image::read_only);
-        Ok(Ready {
-            kernel: read(&self.image.join("kernel-ranchu"))?,
-            ramdisk,
-            command_line,
-            old,
-            disks: vec![
-                disk(SYSTEM, "system", original("system.img")?),
-                disk(CACHE, "cache", open(&cache, Image::writable)?),
-                disk(USERDATA, "userdata", open(&userdata, Image::writable)?),
-                disk(METADATA, "metadata", open(&metadata, Image::writable)?),
-                disk(VENDOR, "vendor", original("vendor.img")?),
-            ],
-        })
+        Ok(Boot { kernel: read(&self.image.join("kernel-ranchu"))?, ramdisk, command_line })
     }
 }
 
@@ -302,15 +317,15 @@ mod tests {
         std::fs::write(image.join("build.prop"), "a=b\r\nro.build.version.sdk=30\r\n").unwrap();
         let screen = Some(Screen { width: 720, height: 1280, density: 320 });
         let android = Android { image, data: folder.path().join("device"), room: 1, adb_key: Some("the-key me@pc".to_string()), screen };
-        let ready = android.prepare().unwrap();
-        assert_eq!(ready.ramdisk, [1; 1024]);
+        assert!(android.prepare().unwrap().old);
+        let boot = android.boot(true).unwrap();
+        assert_eq!(boot.ramdisk, [1; 1024]);
         for setting in ["qemu=1", "androidboot.hardware=ranchu", "qemu.gltransport=asg", "androidboot.vbmeta.size=6144"] {
-            assert!(ready.command_line.split(' ').any(|word| word == setting), "{setting}");
+            assert!(boot.command_line.split(' ').any(|word| word == setting), "{setting}");
         }
-        assert!(ready.old && ready.command_line.len() < 2048, "Linux 5.4 takes no longer one");
+        assert!(boot.command_line.len() < 2048, "Linux 5.4 takes no longer one");
         // It does not look for the key there, but on its disk.
-        assert!(!ready.command_line.contains("the-key"));
-        drop(ready);
+        assert!(!boot.command_line.contains("the-key"));
         let disk = std::fs::read(android.data.join("userdata.img")).unwrap();
         assert!(disk.chunks(4096).any(|block| block.starts_with(b"the-key\n\0")));
     }

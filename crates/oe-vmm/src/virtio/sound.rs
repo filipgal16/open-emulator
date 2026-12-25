@@ -8,6 +8,7 @@ use std::collections::VecDeque;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use crate::record::{Kept, Record};
 use crate::speaker::{AHEAD, Format, Speaker, Ticker, Voice};
 use crate::virtio::queue::{Chain, Queue};
 use crate::virtio::{Bell, Device, Kind, Settings};
@@ -68,6 +69,15 @@ enum State {
     Released,
 }
 
+impl Kept for State {
+    fn keep(&mut self, record: &mut Record) {
+        const ALL: [State; 6] = [State::New, State::Set, State::Prepared, State::Running, State::Stopped, State::Released];
+        let mut number = *self as u8;
+        number.keep(record);
+        *self = ALL.get(usize::from(number)).copied().unwrap_or_default();
+    }
+}
+
 #[derive(Default)]
 struct Stream {
     state: State,
@@ -90,6 +100,8 @@ pub struct Sound {
     unheard: VecDeque<u8>,
     /// While recording: the clock, and up to when the guest has had its silence.
     microphone: Option<(Ticker, Instant)>,
+    /// The machine was saved, and streams that ran then have to start again.
+    again: bool,
 }
 
 impl Sound {
@@ -102,6 +114,7 @@ impl Sound {
             given: 0,
             unheard: VecDeque::new(),
             microphone: None,
+            again: false,
         }
     }
 
@@ -336,6 +349,16 @@ fn stream_info(direction: u8) -> [u8; 32] {
     info
 }
 
+/// The buffers that were not played come again.
+impl Kept for Sound {
+    fn keep(&mut self, record: &mut Record) {
+        for Stream { state, format, period, buffer, .. } in &mut self.streams {
+            record.keep([state, format, period, buffer]);
+        }
+        self.again = record.is_read();
+    }
+}
+
 impl Device for Sound {
     fn kind(&self) -> Kind {
         Kind::Sound
@@ -375,6 +398,15 @@ impl Device for Sound {
     }
 
     fn work(&mut self, queues: &mut [Queue]) {
+        if std::mem::take(&mut self.again) {
+            for number in [OUTPUT, INPUT] {
+                if self.streams[number].state == State::Running {
+                    self.streams[number].state = State::Prepared;
+                    // Without it, the guest waits until it loses patience, and then sets the stream up again.
+                    let _ = self.start_stream(number);
+                }
+            }
+        }
         self.take(queues);
         while let Some(mut chain) = queues[CONTROL].pop() {
             let mut message = [0; 24];
@@ -397,6 +429,7 @@ impl Device for Sound {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::record;
     use crate::speaker::TICK;
     use crate::speaker::test::FakeSpeaker;
     use crate::virtio::PlainBell;
@@ -470,6 +503,30 @@ mod tests {
 
     fn query(code: u32, start: u32, count: u32, size: u32) -> Vec<u8> {
         [code, start, count, size].map(u32::to_le_bytes).concat()
+    }
+
+    #[test]
+    fn streams_go_on_after_the_machine_was_saved() {
+        let (before, after) = (FakeSpeaker::default(), FakeSpeaker::default());
+        let mut guest = Guest::new(Some(&before));
+        guest.run(OUTPUT);
+        guest.run(INPUT);
+        // The speaker has this one, and may not have played it to the end.
+        guest.send(&[7; PERIOD]);
+        assert_eq!((before.0.lock().unwrap().waiting, guest.played()), (PERIOD, None));
+        let mut again = Guest::new(Some(&after));
+        record::test::pass(&mut guest.device, &mut again.device);
+        again.queues = guest.drivers.iter().zip(&guest.queues).map(|(driver, queue)| driver.again(queue)).collect();
+        again.drivers = guest.drivers;
+        assert_eq!(after.0.lock().unwrap().open, None, "only when the machine runs");
+        again.work();
+        assert_eq!(after.0.lock().unwrap().open, Some(Format { rate: 48000, channels: 2 }));
+        assert_eq!(after.0.lock().unwrap().samples, [7; PERIOD]);
+        assert!(again.device.microphone.is_some());
+        after.0.lock().unwrap().waiting = 0;
+        again.work();
+        assert_eq!(again.played(), Some(OK));
+        assert_eq!(again.command(request::STOP, OUTPUT), OK);
     }
 
     #[test]

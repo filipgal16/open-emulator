@@ -1,18 +1,27 @@
 //! Google's `gfxstream` as the machine's renderer.
 
-use std::path::Path;
+use std::fs::File;
+use std::io;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Instant;
 
 use oe_gfxstream::{Error, Library, Screen};
 use oe_win::pictures::Maker;
 
-use crate::goldfish::{self, Channel, Guest, Renderer};
+use crate::goldfish::{CHANNEL_SIZE, Channel, Guest, Renderer};
+use crate::memory::Pages;
 
 #[derive(Clone)]
 pub struct Gfxstream(Arc<Library>);
 
 impl Gfxstream {
-    /// Starts the graphics library of the emulator in `folder`, for a screen of this size.
+    /// The graphics library of the emulator in `folder`.
+    pub fn file(folder: &Path) -> PathBuf {
+        Library::file(folder)
+    }
+
+    /// Starts it, for a screen of this size.
     pub fn start(folder: &Path, (width, height): (u32, u32)) -> Result<Self, Error> {
         Library::start(folder, width, height).map(Self)
     }
@@ -33,9 +42,12 @@ impl Renderer for Gfxstream {
         });
     }
 
-    fn open_channel(&self) -> Option<Box<dyn Channel>> {
-        match self.0.open_channel() {
-            Ok(channel) => Some(Box::new(channel)),
+    fn open_channel(&self, memory: Arc<Pages>, saved: Option<&[u8]>) -> Option<Arc<dyn Channel>> {
+        const _: () = assert!(CHANNEL_SIZE == oe_gfxstream::CHANNEL_SIZE);
+        assert_eq!(memory.size(), CHANNEL_SIZE);
+        // SAFETY: there is as much memory as is needed, and `Drawing` keeps it for longer than the channel.
+        match unsafe { self.0.open_channel(memory.start(), saved) } {
+            Ok(channel) => Some(Arc::new(Drawing { channel, _memory: memory })),
             Err(error) => {
                 eprintln!("open-vmm: {error}");
                 None
@@ -44,11 +56,11 @@ impl Renderer for Gfxstream {
     }
 
     fn begin_program(&self) -> u64 {
-        self.0.begin_program().into()
+        self.0.begin_program()
     }
 
     fn end_program(&self, number: u64) {
-        self.0.end_program(number as u32);
+        self.0.end_program(number);
     }
 
     fn free_picture(&self, picture: u32) {
@@ -57,6 +69,22 @@ impl Renderer for Gfxstream {
 
     fn watch(&self, fence: u64, thread: u64, timeline: u64) {
         self.0.watch(fence, thread, timeline);
+    }
+
+    fn trouble(&self) -> Option<&'static str> {
+        self.0.trouble()
+    }
+
+    fn save(&self, textures: File) -> io::Result<Vec<u8>> {
+        self.0.save(textures).map_err(io::Error::other)
+    }
+
+    fn load(&self, saved: &[u8], textures: File) -> io::Result<()> {
+        self.0.load(saved, textures).map_err(io::Error::other)
+    }
+
+    fn resume(&self) {
+        self.0.resume();
     }
 }
 
@@ -72,12 +100,34 @@ impl Screen for Shared {
     }
 }
 
-impl goldfish::Channel for oe_gfxstream::Channel {
-    fn memory(&self) -> (*mut u8, u64) {
-        self.memory()
+/// A channel, and the memory it needs. They go in this order.
+struct Drawing {
+    channel: oe_gfxstream::Channel,
+    _memory: Arc<Pages>,
+}
+
+impl Channel for Drawing {
+    fn wake(&self) {
+        self.channel.wake();
     }
 
-    fn wake(&self) {
-        self.wake();
+    fn pause(&self) {
+        self.channel.pause();
+    }
+
+    fn go_on(&self) {
+        self.channel.go_on();
+    }
+
+    fn resume(&self) {
+        self.channel.resume();
+    }
+
+    fn has_paused(&self, end: Instant) -> bool {
+        self.channel.has_paused(end)
+    }
+
+    fn save(&self) -> Vec<u8> {
+        self.channel.save()
     }
 }

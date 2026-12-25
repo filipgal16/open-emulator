@@ -1,8 +1,9 @@
 //! How a machine ends: it switches itself off, restarts, or breaks.
 
-use std::sync::{Arc, Condvar, Mutex, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 
 use crate::bus::Device;
+use crate::record::{Kept, Record};
 
 /// Why the machine is no longer running.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -13,36 +14,78 @@ pub enum Ending {
     Restart,
     /// It was told to stop from outside.
     Stopped,
+    /// It was told to write itself down. After that it is [`Saved`](Ending::Saved).
+    Save,
+    Saved,
     /// It cannot go on.
     Broken(String),
 }
 
 /// Ends the machine once, whoever comes first.
 #[derive(Clone, Default)]
-pub struct Switch(Arc<(Mutex<Option<Ending>>, Condvar)>);
+pub struct Switch(Arc<(Mutex<State>, Condvar)>);
+
+#[derive(Default)]
+struct State {
+    ending: Option<Ending>,
+    /// Why it has gone on when it was last told to write itself down.
+    refusal: Option<String>,
+}
 
 impl Switch {
-    /// Ends the machine. Only the first reason counts.
+    fn state(&self) -> MutexGuard<'_, State> {
+        self.0.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Waits until what is asked for is there.
+    fn wait_for<T>(&self, mut look: impl FnMut(&State) -> Option<T>) -> T {
+        let mut state = self.state();
+        loop {
+            if let Some(found) = look(&state) {
+                return found;
+            }
+            state = self.0.1.wait(state).unwrap_or_else(PoisonError::into_inner);
+        }
+    }
+
+    /// Ends the machine. Only the first reason counts. But a machine that ends by itself before it is saved cannot go
+    /// on any more.
     pub fn end(&self, ending: Ending) {
-        let (state, changed) = &*self.0;
-        state.lock().unwrap_or_else(PoisonError::into_inner).get_or_insert(ending);
-        changed.notify_all();
+        let mut state = self.state();
+        if state.ending.as_ref().is_none_or(|first| *first == Ending::Save) {
+            *state = State { ending: Some(ending), refusal: None };
+        }
+        self.0.1.notify_all();
+    }
+
+    /// Has the machine write itself down and end. Returns only if that does not come about: with the reason if it goes
+    /// on instead, and without one if it has ended in another way.
+    pub fn save(&self) -> Option<String> {
+        self.end(Ending::Save);
+        self.wait_for(|state| (state.ending != Some(Ending::Save)).then(|| state.refusal.clone()))
+    }
+
+    /// The machine goes on, because it cannot write itself down.
+    pub fn go_on(&self, refusal: String) {
+        let mut state = self.state();
+        if state.ending == Some(Ending::Save) {
+            *state = State { ending: None, refusal: Some(refusal) };
+        }
+        self.0.1.notify_all();
     }
 
     pub fn ended(&self) -> bool {
-        self.0.0.lock().unwrap_or_else(PoisonError::into_inner).is_some()
+        self.state().ending.is_some()
+    }
+
+    /// Whether the machine is writing itself down.
+    pub fn is_saving(&self) -> bool {
+        self.state().ending == Some(Ending::Save)
     }
 
     /// Waits until the machine has ended.
     pub fn wait(&self) -> Ending {
-        let (state, changed) = &*self.0;
-        let mut state = state.lock().unwrap_or_else(PoisonError::into_inner);
-        loop {
-            if let Some(ending) = &*state {
-                return ending.clone();
-            }
-            state = changed.wait(state).unwrap_or_else(PoisonError::into_inner);
-        }
+        self.wait_for(|state| state.ending.clone())
     }
 }
 
@@ -70,6 +113,11 @@ pub const FIRMWARE: [u8; 9] = {
         0xEB, 0xFD, // jmp to the hlt
     ]
 };
+
+/// There is nothing to remember.
+impl Kept for PowerPorts {
+    fn keep(&mut self, _: &mut Record) {}
+}
 
 impl Device for PowerPorts {
     fn read(&mut self, _: u64, data: &mut [u8]) {

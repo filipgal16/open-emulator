@@ -4,6 +4,7 @@ use std::collections::VecDeque;
 use std::io::Write;
 
 use crate::bus::Device;
+use crate::record::{Kept, Record};
 
 /// Where the port's interrupt goes.
 pub type Interrupt = Box<dyn Fn(bool) + Send>;
@@ -85,6 +86,13 @@ impl Serial {
         self.update();
         self.told_empty = false;
         self.update();
+    }
+}
+
+impl Kept for Serial {
+    fn keep(&mut self, record: &mut Record) {
+        record.keep([&mut self.received, &mut self.enabled, &mut self.told_empty, &mut self.queues_on]);
+        record.keep([&mut self.line, &mut self.modem, &mut self.scratch, &mut self.speed]);
     }
 }
 

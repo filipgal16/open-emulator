@@ -7,6 +7,7 @@
 use std::sync::atomic::{Ordering, fence};
 
 use crate::memory::{GuestMemory, OutOfRange};
+use crate::record::{Kept, Record};
 use crate::virtio::pci::Line;
 
 /// Where the guest put a queue.
@@ -16,6 +17,12 @@ pub struct Place {
     pub descriptors: u64,
     pub available: u64,
     pub used: u64,
+}
+
+impl Kept for Place {
+    fn keep(&mut self, record: &mut Record) {
+        record.keep([&mut self.size, &mut self.descriptors, &mut self.available, &mut self.used]);
+    }
 }
 
 // The flags of a descriptor.
@@ -132,6 +139,22 @@ impl Queue {
     /// Says whether the guest uses this queue at all. One it does not use never has requests.
     pub fn enabled(self, enabled: bool) -> Self {
         Self { enabled, ..self }
+    }
+
+    /// How many requests were handed back, which is all that has to be known to go on: all requests after those are
+    /// taken again.
+    pub fn done(&self) -> u16 {
+        self.next_used
+    }
+
+    /// Goes on after so many requests.
+    pub fn after(self, done: u16) -> Self {
+        Self { next_available: done, next_used: done, told: done, ..self }
+    }
+
+    /// Tells the guest to look at the queue, whether it wants to know or not.
+    pub fn alert(&self) {
+        self.line.raise();
     }
 
     /// How many requests can be with us at once.
@@ -273,7 +296,7 @@ pub(crate) mod tests {
     pub(crate) const PIECES: u64 = 0x1_0000;
 
     pub(crate) fn queue(event_index: bool) -> (Queue, Driver) {
-        let memory = GuestMemory::new(1 << 20);
+        let memory = GuestMemory::new(1 << 20).unwrap();
         let interrupts = Arc::new(Counter::default());
         let line = Line::for_test(interrupts.clone());
         (Queue::new(PLACE, memory.clone(), line, event_index), Driver { memory, interrupts, next: 0, seen: 0 })
@@ -299,6 +322,11 @@ pub(crate) mod tests {
             self.memory.write(PLACE.available + 4 + 2 * u64::from(self.next % 8), &head.to_le_bytes()).unwrap();
             self.next += 1;
             self.memory.store_u16(PLACE.available + 2, self.next).unwrap();
+        }
+
+        /// The queue in a machine that goes on from a saved one.
+        pub fn again(&self, queue: &Queue) -> Queue {
+            Queue::new(PLACE, self.memory.clone(), Line::for_test(self.interrupts.clone()), queue.event_index).after(queue.done())
         }
 
         pub fn describe(&self, index: u64, address: u64, size: u32, flags: u16, next: u16) {

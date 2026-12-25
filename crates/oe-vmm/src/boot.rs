@@ -193,7 +193,7 @@ mod tests {
 
     #[test]
     fn everything_lands_where_the_kernel_looks() {
-        let memory = GuestMemory::new(4 << 20);
+        let memory = GuestMemory::new(4 << 20).unwrap();
         let kernel = kernel();
         let linux = Linux { kernel: &kernel, ramdisk: b"files", command_line: "console=ttyS0" };
         let entry = linux.load(&memory, ACPI).unwrap();
@@ -210,7 +210,7 @@ mod tests {
 
     #[test]
     fn what_cannot_start_is_refused() {
-        let memory = GuestMemory::new(4 << 20);
+        let memory = GuestMemory::new(4 << 20).unwrap();
         let kernel = kernel();
         let load = |kernel: &[u8], ramdisk: &[u8], command_line: &str| Linux { kernel, ramdisk, command_line }.load(&memory, 0);
         assert_eq!(load(b"MZ", b"", ""), Err(Error::NotAKernel));

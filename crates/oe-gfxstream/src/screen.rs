@@ -5,7 +5,7 @@
 //! of a processor's time, because it waits for the card. That is only worth it for the last picture before
 //! the screen stands still, and for the first after a pause.
 //!
-//! All of this is C++ as well: an object of the class `Renderer`, reached like the one in [`hooks`](crate::hooks).
+//! All of this is done by the [renderer](crate::renderer).
 
 use std::cell::Cell;
 use std::ffi::c_void;
@@ -13,8 +13,7 @@ use std::sync::{Condvar, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use crate::Error;
-use crate::api::Api;
-use crate::hooks::{Hooks, Object, Other, has_table};
+use crate::renderer::Renderer;
 
 /// Takes the pictures.
 pub trait Screen: Send {
@@ -22,24 +21,6 @@ pub trait Screen: Send {
     fn place(&mut self) -> &mut [u8];
     /// The picture is there.
     fn show(&mut self);
-}
-
-type Posted = unsafe extern "C" fn(*mut c_void, u32, i32, i32, i32, i32, i32, *mut u8);
-type Read = unsafe extern "C" fn(*mut u8, u32, u32);
-type Flush = unsafe extern "C" fn(i32);
-
-/// The order is that of the library's `Renderer.h`.
-#[repr(C)]
-struct Table {
-    before: [Other; 10],
-    call_with_pictures: unsafe extern "C" fn(*mut Object, Posted, *const News, bool, u32),
-    listeners: [Other; 2],
-    reads_ahead: unsafe extern "C" fn(*mut Object) -> bool,
-    reader: unsafe extern "C" fn(*mut Object) -> Read,
-    flusher: unsafe extern "C" fn(*mut Object) -> Flush,
-    between: [Other; 10],
-    set_display: unsafe extern "C" fn(*mut Object, u32, i32, i32, u32, u32, u32, bool) -> i32,
-    after: [Other; 22],
 }
 
 /// The library's number for the phone's own screen.
@@ -67,23 +48,18 @@ unsafe extern "C" fn posted(news: *mut c_void, _: u32, _: i32, _: i32, _: i32, _
 }
 
 /// Has every picture handed to `screen` from now on, on a thread of its own.
-pub fn start(api: &Api, hooks: &Hooks, (width, height): (u32, u32), density: u32, mut screen: Box<dyn Screen>) -> Result<(), Error> {
-    let object = hooks.renderer(width, height);
-    // SAFETY: the object came from the library just now.
-    if object.is_null() || !unsafe { has_table(object, size_of::<Table>() / size_of::<Other>(), api.module) } {
-        return Err(Error::Unknown("table of the screen's functions in the order we know"));
-    }
+pub fn start(renderer: Renderer, (width, height): (u32, u32), density: u32, mut screen: Box<dyn Screen>) -> Result<(), Error> {
+    let Renderer { this, table } = renderer;
     let news: &'static News = Box::leak(Box::default());
     // SAFETY: the table is the one we know, so these are the functions it is said to have. `news` stays.
     let (read, flush) = unsafe {
-        let table = &**object.cast::<*const Table>();
-        if !(table.reads_ahead)(object) {
+        if !(table.reads_ahead)(this) {
             return Err(Error::Unknown("way to read pictures from this graphics card"));
         }
         // It only tells about the pictures of a display that it knows.
-        (table.set_display)(object, SCREEN, 0, 0, width, height, density, true);
-        (table.call_with_pictures)(object, posted, news, false, SCREEN);
-        ((table.reader)(object), (table.flusher)(object))
+        (table.set_display)(this, SCREEN, 0, 0, width, height, density, true);
+        (table.call_with_pictures)(this, posted, std::ptr::from_ref(news).cast(), false, SCREEN);
+        ((table.reader)(this), (table.flusher)(this))
     };
     let fetch = move |newest: bool| {
         if newest {
@@ -105,7 +81,8 @@ pub fn start(api: &Api, hooks: &Hooks, (width, height): (u32, u32), density: u32
 const PAUSE: Duration = Duration::from_millis(100);
 
 fn watch(news: &News, mut fetch: impl FnMut(bool)) {
-    let mut last = Instant::now();
+    // Nothing was shown before the first picture, so that one comes after a pause.
+    let mut last = None::<Instant>;
     let mut gap = PAUSE;
     // Whether what was fetched last is the picture before the newest.
     let mut behind = false;
@@ -118,8 +95,7 @@ fn watch(news: &News, mut fetch: impl FnMut(bool)) {
         let is_new = std::mem::take(&mut *posted);
         drop(posted);
         if is_new {
-            gap = last.elapsed();
-            last = Instant::now();
+            gap = last.replace(Instant::now()).map_or(PAUSE, |last| last.elapsed());
         }
         behind = is_new && gap < PAUSE;
         fetch(!behind);
@@ -142,7 +118,6 @@ mod tests {
             news.bell.notify_one();
         };
         let next = || fetched.recv_timeout(Duration::from_secs(5)).unwrap();
-        std::thread::sleep(PAUSE);
         post();
         assert!(next(), "the first after a pause");
         for _ in 0..5 {

@@ -9,6 +9,7 @@ use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use crate::bus::lock;
+use crate::record::{Kept, Record};
 use crate::virtio::queue::Queue;
 use crate::virtio::{Bell, Device, Kind, Settings};
 
@@ -138,6 +139,18 @@ pub struct Input {
     way: Arc<Way>,
 }
 
+/// What is on its way to the guest. Whoever saves the machine first [lifts all fingers](Touch::lift).
+impl Kept for Input {
+    fn keep(&mut self, record: &mut Record) {
+        for part in &self.description.question {
+            let mut value = part.load(Ordering::Acquire);
+            value.keep(record);
+            part.store(value, Ordering::Release);
+        }
+        lock(&self.way.waiting).keep(record);
+    }
+}
+
 impl Device for Input {
     fn kind(&self) -> Kind {
         Kind::Input
@@ -226,6 +239,12 @@ pub fn touch_screen(width: u32, height: u32) -> (Input, Touch) {
 }
 
 impl Touch {
+    /// Lifts all fingers.
+    pub fn lift(&mut self) {
+        let fingers: Vec<_> = self.fingers.iter().flatten().map(|id| Finger { id: *id, x: 0, y: 0, pressure: 0 }).collect();
+        self.touch(&fingers);
+    }
+
     /// Moves, adds and lifts all of these at once. Fingers that are not named stay where they are.
     pub fn touch(&mut self, fingers: &[Finger]) {
         let mut events = Vec::new();
@@ -407,6 +426,20 @@ mod tests {
         touch.touch(&[finger(0, 0, 0)]);
         touch.touch(&[finger(119, 1, 1)]);
         assert_eq!(screen.events()[3..5], [(3, 0x2F, 1), (3, 0x39, 17)], "the free place is taken again");
+    }
+
+    #[test]
+    fn no_finger_stays_down_when_the_machine_is_saved() {
+        let ((mut before, mut touch), (mut after, _)) = (touch_screen(100, 100), touch_screen(100, 100));
+        touch.touch(&[1, 2].map(|id| Finger { id, x: 3, y: 4, pressure: 5 }));
+        before.events();
+        touch.lift();
+        crate::record::test::pass(&mut before, &mut after);
+        let lifted = |place| [(3, 0x2F, place), (3, 0x39, LIFTED)];
+        assert_eq!(after.events(), [&lifted(0)[..], &lifted(1), &[(0, 0, 0)]].concat());
+        before.events();
+        touch.lift();
+        assert_eq!(before.events(), []);
     }
 
     #[test]

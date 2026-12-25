@@ -17,6 +17,7 @@ pub mod wifi;
 
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
 
+use crate::record::Kept;
 use queue::Queue;
 
 /// What a device tells the guest about itself, beyond what all have in common. The guest's processors
@@ -77,7 +78,11 @@ impl Kind {
 }
 
 /// A virtio device.
-pub trait Device: Send {
+///
+/// It hands requests back in the order in which it took them. So nothing about those it still has needs to be
+/// [kept](Kept): after the machine was saved, it takes them again. Everything else is kept once the device has
+/// [started](Device::start).
+pub trait Device: Kept + Send {
     fn kind(&self) -> Kind;
     /// The optional features it has. The guest picks the ones it knows.
     fn features(&self) -> u64;

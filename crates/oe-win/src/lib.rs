@@ -15,6 +15,8 @@ pub mod guest_window;
 #[cfg(windows)]
 pub mod memory;
 #[cfg(windows)]
+pub mod packer;
+#[cfg(windows)]
 pub mod pictures;
 #[cfg(windows)]
 pub mod pipe;

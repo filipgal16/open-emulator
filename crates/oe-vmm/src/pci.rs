@@ -4,7 +4,10 @@
 //! since 1992. We give every device its place in the address space before the guest starts, and the guest
 //! keeps it.
 
+use std::sync::{Arc, Mutex};
+
 use crate::bus::{Device, Shared, lock};
+use crate::record::{Kept, Record};
 
 /// Where the two ports are, and how much room they take.
 pub const PORTS: u16 = 0xCF8;
@@ -116,6 +119,13 @@ impl Config {
     }
 }
 
+/// What the guest may change is among the bytes. The rest is as the device was made.
+impl Kept for Config {
+    fn keep(&mut self, record: &mut Record) {
+        self.bytes.keep(record);
+    }
+}
+
 /// A device on the bus, as the bus sees it.
 pub trait Function: Send {
     fn read_config(&mut self, offset: u8, data: &mut [u8]);
@@ -138,6 +148,7 @@ impl Function for HostBridge {
 /// The two ports: one to say which device and which bytes, one to read or write them.
 pub struct PciBus {
     selected: u32,
+    bridge: Shared<HostBridge>,
     slots: [Option<Shared<dyn Function>>; SLOTS as usize],
 }
 
@@ -146,8 +157,9 @@ impl Default for PciBus {
         // Red Hat's number for a plain bridge, which no driver has special cases for.
         let bridge = Config::new(Identity { vendor: 0x1B36, device: 0x0008, subsystem: 0x1100, revision: 0, class: 0x06_0000 });
         let mut slots = [const { None }; SLOTS as usize];
-        slots[0] = Some(std::sync::Arc::new(std::sync::Mutex::new(HostBridge(bridge))) as Shared<dyn Function>);
-        Self { selected: 0, slots }
+        let bridge = Arc::new(Mutex::new(HostBridge(bridge)));
+        slots[0] = Some(bridge.clone() as Shared<dyn Function>);
+        Self { selected: 0, bridge, slots }
     }
 }
 
@@ -168,6 +180,14 @@ impl PciBus {
             return None;
         }
         Some((self.slots[slot as usize].as_ref()?, (self.selected & 0xFC) as u8 + byte as u8))
+    }
+}
+
+/// Without the devices on it. They are on the other bus as well.
+impl Kept for PciBus {
+    fn keep(&mut self, record: &mut Record) {
+        self.selected.keep(record);
+        lock(&self.bridge).0.keep(record);
     }
 }
 
@@ -198,8 +218,6 @@ impl Device for PciBus {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::{Arc, Mutex};
-
     use super::*;
 
     fn read(bus: &mut PciBus, slot: u32, offset: u32) -> u32 {

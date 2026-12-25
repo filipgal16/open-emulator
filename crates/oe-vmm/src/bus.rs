@@ -2,10 +2,14 @@
 
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
+use crate::record::{Kept, Record};
+
 /// Something the guest reads and writes. `offset` counts from the start of the device's own range.
-pub trait Device: Send {
+pub trait Device: Kept + Send {
     fn read(&mut self, offset: u64, data: &mut [u8]);
     fn write(&mut self, offset: u64, data: &[u8]);
+    /// The whole machine has been loaded, and is about to go on. From here on others hear from the device again.
+    fn resume(&mut self) {}
 }
 
 pub type Shared<D> = Arc<Mutex<D>>;
@@ -65,15 +69,34 @@ impl Bus {
             trace!("write of {data:02X?} at 0x{address:X}");
         }
     }
+
+    /// See [`Device::resume`].
+    pub fn resume(&self) {
+        self.ranges.iter().for_each(|range| lock(&*range.device).resume());
+    }
+}
+
+/// All its devices.
+impl Kept for Bus {
+    fn keep(&mut self, record: &mut Record) {
+        self.ranges.iter().for_each(|range| lock(&*range.device).keep(record));
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::record::test;
 
-    /// Answers with the offset it was read at, and remembers the last write.
+    /// Answers with the offset it was read at, and remembers what was written.
     #[derive(Default)]
     struct Echo(Vec<(u64, u8)>);
+
+    impl Kept for Echo {
+        fn keep(&mut self, record: &mut Record) {
+            self.0.keep(record);
+        }
+    }
 
     impl Device for Echo {
         fn read(&mut self, offset: u64, data: &mut [u8]) {
@@ -102,6 +125,22 @@ mod tests {
         assert_eq!(read(0x13, 1), [3]);
         assert_eq!(read(0x0, 2), [0xFF, 0xFF], "nothing there");
         assert_eq!(read(0x16, 4), [0xFF; 4], "half outside");
+    }
+
+    #[test]
+    fn all_devices_are_kept() {
+        let make = || {
+            let (first, second) = (Shared::<Echo>::default(), Shared::<Echo>::default());
+            let mut bus = Bus::default();
+            bus.add(0x10, 8, first.clone());
+            bus.add(0x20, 8, second.clone());
+            (bus, first, second)
+        };
+        let ((mut before, ..), (mut after, first, second)) = (make(), make());
+        before.write(0x11, &[5]);
+        before.write(0x22, &[6]);
+        test::pass(&mut before, &mut after);
+        assert_eq!((&lock(&first).0, &lock(&second).0), (&vec![(1, 5)], &vec![(2, 6)]));
     }
 
     #[test]

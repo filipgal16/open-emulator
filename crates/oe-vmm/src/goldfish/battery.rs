@@ -1,10 +1,16 @@
 //! The phone's battery: always full, and always plugged in. Without one, Android shows a question mark.
 
 use crate::bus::Device;
+use crate::record::{Kept, Record};
 
 pub const SIZE: u64 = 0x1000;
 
 pub struct Battery;
+
+/// Nothing about it ever changes.
+impl Kept for Battery {
+    fn keep(&mut self, _: &mut Record) {}
+}
 
 impl Device for Battery {
     fn read(&mut self, offset: u64, data: &mut [u8]) {

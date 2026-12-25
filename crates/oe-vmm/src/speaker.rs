@@ -6,6 +6,7 @@ use std::sync::Arc;
 use std::sync::mpsc::{RecvTimeoutError, Sender, channel};
 use std::time::{Duration, Instant};
 
+use crate::record::{Kept, Record};
 use crate::virtio::Bell;
 
 /// How samples come: how many a second for each channel, and how many channels. Each is two bytes.
@@ -13,6 +14,12 @@ use crate::virtio::Bell;
 pub struct Format {
     pub rate: u32,
     pub channels: u8,
+}
+
+impl Kept for Format {
+    fn keep(&mut self, record: &mut Record) {
+        record.keep([&mut self.rate, &mut self.channels]);
+    }
 }
 
 impl Format {

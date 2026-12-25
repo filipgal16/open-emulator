@@ -7,6 +7,7 @@
 use std::time::Duration;
 
 use crate::memory::{GuestMemory, OutOfRange};
+use crate::record::{Kept, Record};
 
 /// The register through which a processor names the page for its clock; bit 0 switches it on.
 pub const SYSTEM_TIME: u32 = 0x4B56_4D01;
@@ -15,6 +16,10 @@ pub const WALL_CLOCK: u32 = 0x4B56_4D00;
 
 /// The counters of all processors run as one, so any of them may read any page.
 const STABLE: u8 = 1;
+
+/// By how much the speed of the counter may differ when a saved machine goes on: by one in this many. Windows
+/// measures it anew whenever the PC starts.
+const ACCURACY: u32 = 10_000;
 
 /// A clock that read zero when the processors' counter read `start`.
 #[derive(Debug, Clone, Copy)]
@@ -66,6 +71,22 @@ impl Clock {
     }
 }
 
+/// The guest's clock goes on from where it stood, as if no time had passed. Its pages are in its memory.
+impl Kept for Clock {
+    fn keep(&mut self, record: &mut Record) {
+        let (multiplier, shift) = (self.multiplier, self.shift);
+        let mut wall = (self.wall.as_secs(), self.wall.subsec_nanos());
+        record.keep([&mut self.start, &mut self.multiplier, &mut self.shift, &mut wall]);
+        self.wall = Duration::from_secs(wall.0) + Duration::from_nanos(wall.1.into());
+        // The guest cannot be told of another speed. At 1, 2 and 4 GHz, nearly the same one has another shift.
+        let speed = |multiplier: u32, shift: i8| f64::from(multiplier) * f64::from(shift).exp2();
+        let (now, then) = (speed(multiplier, shift), speed(self.multiplier, self.shift));
+        if (then - now).abs() > now / f64::from(ACCURACY) {
+            record.damaged();
+        }
+    }
+}
+
 /// How the guest turns ticks into nanoseconds: shift them, multiply, and drop the low 32 bits.
 fn scale(frequency: u64) -> (u32, i8) {
     assert!(frequency != 0, "the processor's counter does not run");
@@ -107,7 +128,7 @@ mod tests {
 
     #[test]
     fn the_guest_gets_its_pages() {
-        let memory = GuestMemory::new(4096);
+        let memory = GuestMemory::new(4096).unwrap();
         let clock = Clock::new(0x1122_3344, 3_000_000_000, Duration::new(1_800_000_000, 5));
         clock.write(&memory, SYSTEM_TIME, 0x100).unwrap().unwrap();
         assert_eq!(memory.read_u64(0x108), Ok(0), "switched off: nothing is written");
@@ -118,5 +139,25 @@ mod tests {
         assert_eq!((memory.read_u32(0x204), memory.read_u32(0x208)), (Ok(1_800_000_000), Ok(5)));
         assert!(clock.write(&memory, SYSTEM_TIME, 0x1_0000 | 1).unwrap().is_err(), "outside memory");
         assert!(clock.write(&memory, 0x10, 0).is_none());
+    }
+
+    #[test]
+    fn a_clock_goes_on_only_where_the_counter_is_as_fast() {
+        const SPEEDS: [(u64, u64, bool); 6] = [
+            (3_000_000_000, 3_000_100_000, true),
+            (3_000_000_000, 2_999_900_000, true),
+            (3_000_000_000, 3_001_000_000, false),
+            (3_000_000_000, 1_500_000_000, false),
+            (4_000_000_100, 3_999_999_900, true),
+            (999_999_900, 1_000_000_100, true),
+        ];
+        for (then, frequency, fits) in SPEEDS {
+            let mut before = Clock::new(5, then, Duration::new(1_800_000_000, 7));
+            let mut after = Clock::new(9, frequency, Duration::ZERO);
+            let mut record = crate::record::test::write(|record| before.keep(record));
+            after.keep(&mut record);
+            assert_eq!(record.check().is_ok(), fits, "{frequency} Hz");
+            assert_eq!((after.start, after.multiplier, after.wall), (5, before.multiplier, before.wall));
+        }
     }
 }

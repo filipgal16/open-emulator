@@ -124,6 +124,11 @@ impl<S: Stream> Connection<S> {
         self.first == segment.sequence
     }
 
+    /// Whether the guest has an answer to its first segment, or gets it soon. Until then it repeats that one.
+    pub fn is_open(&self) -> bool {
+        self.opened
+    }
+
     pub fn again_at(&self) -> Option<Instant> {
         self.again_at
     }

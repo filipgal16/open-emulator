@@ -6,12 +6,13 @@
 //!
 //! The memory begins with a page of its own. It holds numbers of four bytes, the lowest first, at these places:
 //!
-//! - 0: the mark, the letters `oeP2`.
+//! - 0: the mark, the letters `oeP3`.
 //! - 4 and 8: the width and height of the pictures. They do not change.
 //! - 12: who has which picture, changed by both sides in one step each. Bits 0 and 1 say which picture (0 to 2)
 //!   is the third, bits 2 and 3 which one the viewer looks at, and bit 4 that the viewer has not had the third
 //!   one yet. All other bits are zero. The maker has the one that is left.
 //! - 16, 20 and 24: the how-manieth picture each of the three is.
+//! - 28: the number of the maker's process, or 0 if it makes no more pictures.
 //!
 //! The three pictures follow from byte 4096 on. A picture has four bytes for every pixel, and each takes whole
 //! pages of 4096 bytes.
@@ -46,9 +47,11 @@ struct Head {
     state: AtomicU32,
     /// The how-manieth picture each one is.
     numbers: [AtomicU32; 3],
+    /// The maker's process, or 0 when it has finished.
+    maker: AtomicU32,
 }
 
-const MARK: u32 = u32::from_le_bytes(*b"oeP2");
+const MARK: u32 = u32::from_le_bytes(*b"oeP3");
 /// The parts of `state`.
 const THIRD: u32 = 0b00011;
 const VIEWED: u32 = 0b01100;
@@ -179,6 +182,7 @@ impl Maker {
         head.height.store(height, Ordering::Relaxed);
         // The third is picture 1, the viewer has picture 2, and we begin with picture 0.
         head.state.store(1 | 2 << VIEWED.trailing_zeros(), Ordering::Relaxed);
+        head.maker.store(std::process::id(), Ordering::Relaxed);
         head.mark.store(MARK, Ordering::Release);
         Ok(Self { memory, mine: 0, count: 0 })
     }
@@ -202,6 +206,12 @@ impl Maker {
         self.mine = index(before & THIRD);
         // SAFETY: the event is open.
         unsafe { SetEvent(self.memory.news.0) };
+    }
+}
+
+impl Drop for Maker {
+    fn drop(&mut self) {
+        self.memory.head().maker.store(0, Ordering::Release);
     }
 }
 
@@ -241,6 +251,13 @@ impl Viewer {
         }
         (memory.width, memory.height) = (width, height);
         Ok(Self { memory, is_new: true })
+    }
+
+    /// Whether somebody still makes pictures. If not, let go of them: nobody else can make the memory again under
+    /// this name before.
+    pub fn has_maker(&self) -> bool {
+        let maker = self.memory.head().maker.load(Ordering::Acquire);
+        maker != 0 && crate::process::is_running(maker)
     }
 
     /// Waits for a picture that has not been seen, for at most this long. The first time, one that only the
@@ -317,7 +334,10 @@ mod tests {
         let mut viewer = Viewer::open(&name).unwrap();
         assert_eq!(viewer.next(Duration::ZERO).unwrap().pixels, [6; 24]);
         assert!(viewer.next(Duration::ZERO).is_none());
-        drop((viewer, maker));
+        assert!(viewer.has_maker());
+        drop(maker);
+        assert!(!viewer.has_maker());
+        drop(viewer);
         assert!(Viewer::open(&name).is_err(), "gone with the last of the two");
     }
 

@@ -15,6 +15,7 @@ use std::sync::mpsc::{Receiver, Sender, TryRecvError, channel};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
+use crate::record::{Kept, Record};
 use crate::services::{Directory, Reception, Service};
 use crate::streams::{self, Incoming, Outgoing};
 use crate::virtio::queue::{Chain, Queue};
@@ -108,6 +109,14 @@ impl Head {
             room: small(36),
             used: small(40),
         }
+    }
+}
+
+impl Kept for Head {
+    fn keep(&mut self, record: &mut Record) {
+        let mut bytes = self.bytes();
+        bytes.keep(record);
+        *self = Self::parse(&bytes);
     }
 }
 
@@ -255,6 +264,15 @@ impl Vsock {
         }
     }
 
+    /// A connection to a service.
+    fn reception(&self) -> Connection {
+        let mut reception = Reception::new(self.services.clone());
+        if let Some(bell) = self.bell.get().cloned() {
+            reception.attach(Arc::new(move || bell.ring()));
+        }
+        Connection::new(Peer::Service(reception))
+    }
+
     /// Takes one packet from the guest.
     fn hear(&mut self, chain: &mut Chain) {
         let mut bytes = [0; HEAD];
@@ -265,11 +283,7 @@ impl Vsock {
         let ports = Ports { ours: packet.to_port, guests: packet.from_port };
         let ours = packet.to == HOST && packet.kind == STREAM;
         if ours && packet.operation == operation::CALL && ports.ours == SERVICES && self.connections.len() < CALLS_MOST {
-            let mut reception = Reception::new(self.services.clone());
-            if let Some(bell) = self.bell.get().cloned() {
-                reception.attach(Arc::new(move || bell.ring()));
-            }
-            let mut connection = Connection::new(Peer::Service(reception));
+            let mut connection = self.reception();
             (connection.room, connection.used) = (packet.room, packet.used);
             self.connections.insert(ports, connection);
             self.tell(ports, operation::ACCEPT, 0);
@@ -457,6 +471,36 @@ fn join(stream: &mut Stream, passed_on: &Arc<AtomicU32>, bell: Option<Arc<dyn Be
     Ok(())
 }
 
+/// Connections to Windows do not outlive the machine. The guest is told as soon as it runs again.
+impl Kept for Vsock {
+    fn keep(&mut self, record: &mut Record) {
+        record.keep([&mut self.next_port, &mut self.waiting]);
+        let mut all: Vec<(u32, u32)> = self.connections.keys().map(|ports| (ports.ours, ports.guests)).collect();
+        all.keep(record);
+        for (ours, guests) in all {
+            let ports = Ports { ours, guests };
+            if record.is_read() {
+                self.connections.insert(ports, self.reception());
+            }
+            let connection = self.connections.get_mut(&ports).expect("one of them, or put there just now");
+            let mut is_service = matches!(connection.peer, Peer::Service(_));
+            is_service.keep(record);
+            if let Peer::Service(service) = &mut connection.peer
+                && is_service
+            {
+                let mut passed_on = connection.passed_on.load(Ordering::Acquire);
+                record.keep([&mut connection.rest, &mut connection.heard, &mut passed_on, &mut connection.told]);
+                record.keep([&mut connection.room, &mut connection.used, &mut connection.sent]);
+                connection.passed_on.store(passed_on, Ordering::Release);
+                service.keep(record);
+            } else if record.is_read() {
+                self.tell(ports, operation::RESET, 0);
+                self.connections.remove(&ports);
+            }
+        }
+    }
+}
+
 impl Device for Vsock {
     fn kind(&self) -> Kind {
         Kind::Vsock
@@ -547,6 +591,10 @@ mod tests {
 
     /// Repeats what it hears.
     struct Echo;
+
+    impl Kept for Echo {
+        fn keep(&mut self, _: &mut Record) {}
+    }
 
     impl Service for Echo {
         fn hear(&mut self, data: &[u8], answer: &mut Vec<u8>) -> bool {
@@ -696,6 +744,30 @@ mod tests {
         guest.send(Head { flags: BOTH_WAYS, ..to_us(9, operation::SHUTDOWN) }, &[]);
         assert_eq!(guest.receive().0.operation, operation::RESET);
         assert!(guest.device.connections.is_empty());
+    }
+
+    #[test]
+    fn services_outlive_the_machine_and_windows_does_not() {
+        let ((mut before, caller), (mut after, _)) = (guest(), guest());
+        let (_near, far) = pair();
+        caller.call(5555, far);
+        let (call, _) = before.receive();
+        before.send(answer(call, operation::ACCEPT), &[]);
+        let to_us = |operation| Head { from: GUEST, to: HOST, from_port: 9, to_port: SERVICES, kind: STREAM, operation, room: 4, ..Head::default() };
+        before.send(to_us(operation::CALL), &[]);
+        assert_eq!(before.receive().0.operation, operation::ACCEPT);
+        before.send(to_us(operation::DATA), b"echo\0hello");
+        assert_eq!(before.receive().1, b"hell");
+
+        crate::record::test::pass(&mut before.device, &mut after.device);
+        let (packet, _) = after.receive();
+        assert_eq!((packet.operation, packet.from_port, packet.to_port), (operation::RESET, call.from_port, 5555));
+        after.send(Head { used: 4, ..to_us(operation::ROOM) }, &[]);
+        assert_eq!(after.receive().1, b"o");
+        after.send(Head { used: 5, ..to_us(operation::DATA) }, b"you");
+        let (packet, data) = after.receive();
+        assert_eq!((packet.used, data), (13, b"you".to_vec()));
+        assert_eq!(after.device.connections.len(), 1);
     }
 
     #[test]

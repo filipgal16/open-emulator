@@ -9,6 +9,7 @@
 
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
+use crate::record::{Kept, Record};
 use crate::services::{Service, Wake};
 
 /// The longest text that is shared, in bytes.
@@ -91,6 +92,15 @@ impl Clipboard {
 struct Channel {
     clipboard: Arc<Clipboard>,
     number: u64,
+}
+
+/// Without the text: the PC tells us what it has whenever the machine starts.
+impl Kept for Channel {
+    fn keep(&mut self, record: &mut Record) {
+        let mut state = self.clipboard.state();
+        let State { heard, skip, .. } = &mut *state;
+        record.keep([heard, skip]);
+    }
 }
 
 impl Service for Channel {

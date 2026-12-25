@@ -75,6 +75,28 @@ impl Pages {
     pub fn size(&self) -> u64 {
         self.size
     }
+
+    /// Where `size` bytes lie in this process.
+    ///
+    /// # Panics
+    /// If they do not lie within the pages.
+    fn place(&self, offset: u64, size: usize) -> *mut u8 {
+        assert!(offset.checked_add(size as u64).is_some_and(|end| end <= self.size), "beyond the end of the pages");
+        // SAFETY: checked just now.
+        unsafe { self.start().add(offset as usize) }
+    }
+
+    /// Copies out of them.
+    pub fn read(&self, offset: u64, data: &mut [u8]) {
+        // SAFETY: `place` checks the range, and these pages never overlap Rust's own memory.
+        unsafe { std::ptr::copy_nonoverlapping(self.place(offset, data.len()), data.as_mut_ptr(), data.len()) };
+    }
+
+    /// Copies into them.
+    pub fn write(&self, offset: u64, data: &[u8]) {
+        // SAFETY: as above.
+        unsafe { std::ptr::copy_nonoverlapping(data.as_ptr(), self.place(offset, data.len()), data.len()) };
+    }
 }
 
 /// Memory as Rust hands it out, with nothing special behind it: there is no graphics library to run past it.
@@ -121,18 +143,24 @@ pub struct GuestMemory {
 }
 
 impl GuestMemory {
-    /// `size` bytes of zeros, with a gap below 4 GB where the devices are.
+    /// `size` bytes of zeros, with a gap below 4 GB where the devices are. None if this PC does not have that much to
+    /// give.
     ///
     /// # Panics
-    /// If `size` is zero or not a number of whole pages, or this PC does not have that much.
-    pub fn new(size: u64) -> Self {
-        let pages = Pages::new(size).expect("enough memory for the guest");
+    /// If `size` is zero or not a number of whole pages.
+    pub fn new(size: u64) -> Option<Self> {
+        let pages = Pages::new(size)?;
         let below = size.min(layout::DEVICES);
         let mut regions = vec![Region { address: 0, size: below, offset: 0 }];
         if size > below {
             regions.push(Region { address: layout::ABOVE_DEVICES, size: size - below, offset: below });
         }
-        Self { pages: Arc::new(pages), regions: regions.into() }
+        Some(Self { pages: Arc::new(pages), regions: regions.into() })
+    }
+
+    /// All of it, without the gap.
+    pub fn pages(&self) -> &Pages {
+        &self.pages
     }
 
     pub fn regions(&self) -> &[Region] {
@@ -232,7 +260,7 @@ mod tests {
 
     #[test]
     fn data_comes_back_and_the_edges_hold() {
-        let memory = GuestMemory::new(2 * PAGE);
+        let memory = GuestMemory::new(2 * PAGE).unwrap();
         memory.write(PAGE - 2, &[1, 2, 3, 4]).unwrap();
         assert_eq!(memory.read_u32(PAGE - 2), Ok(0x0403_0201));
         assert_eq!(memory.load_u16(PAGE), Ok(0x0403));
@@ -245,7 +273,7 @@ mod tests {
     #[test]
     fn memory_makes_way_for_the_devices() {
         // Not touched, so this costs address space only.
-        let memory = GuestMemory::new(layout::DEVICES + 4 * PAGE);
+        let memory = GuestMemory::new(layout::DEVICES + 4 * PAGE).unwrap();
         let [low, high] = memory.regions() else { panic!("two regions") };
         assert_eq!((low.address, low.size), (0, layout::DEVICES));
         assert_eq!((high.address, high.size), (layout::ABOVE_DEVICES, 4 * PAGE));

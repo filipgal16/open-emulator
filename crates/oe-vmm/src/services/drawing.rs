@@ -3,33 +3,44 @@
 use std::sync::Arc;
 
 use crate::goldfish::Renderer;
+use crate::record::{Kept, Record};
 use crate::services::Service;
 
 /// Gives a program the number under which the renderer keeps what it makes. The channel stays open for as
 /// long as the program runs.
 pub struct Program {
     renderer: Arc<dyn Renderer>,
-    number: u64,
+    /// None until the program asks.
+    number: Option<u64>,
 }
 
 impl Program {
     pub fn new(renderer: Arc<dyn Renderer>) -> Self {
-        let number = renderer.begin_program();
-        Self { renderer, number }
+        Self { renderer, number: None }
+    }
+}
+
+/// The renderer still knows the number: it saves what it keeps under it.
+impl Kept for Program {
+    fn keep(&mut self, record: &mut Record) {
+        self.number.keep(record);
     }
 }
 
 impl Service for Program {
     /// Whatever the program says, it is ready to hear its number.
     fn hear(&mut self, _: &[u8], answer: &mut Vec<u8>) -> bool {
-        answer.extend(self.number.to_le_bytes());
+        let number = *self.number.get_or_insert_with(|| self.renderer.begin_program());
+        answer.extend(number.to_le_bytes());
         true
     }
 }
 
 impl Drop for Program {
     fn drop(&mut self) {
-        self.renderer.end_program(self.number);
+        if let Some(number) = self.number {
+            self.renderer.end_program(number);
+        }
     }
 }
 
@@ -43,6 +54,12 @@ pub struct Picture {
 impl Picture {
     pub fn new(renderer: Arc<dyn Renderer>) -> Self {
         Self { renderer, picture: None }
+    }
+}
+
+impl Kept for Picture {
+    fn keep(&mut self, record: &mut Record) {
+        self.picture.keep(record);
     }
 }
 

@@ -60,7 +60,7 @@ pub struct LongMode {
 /// The hypervisor wants register values on 16-byte boundaries, which the bindings do not say.
 #[repr(C, align(16))]
 #[derive(Clone, Copy)]
-struct Value(WHV_REGISTER_VALUE);
+pub(crate) struct Value(pub(crate) WHV_REGISTER_VALUE);
 
 impl From<u64> for Value {
     fn from(value: u64) -> Self {
@@ -71,8 +71,8 @@ impl From<u64> for Value {
 
 /// One virtual processor.
 pub struct Vcpu {
-    partition: Arc<Partition>,
-    index: u32,
+    pub(crate) partition: Arc<Partition>,
+    pub(crate) index: u32,
     emulator: Emulator,
 }
 
@@ -128,6 +128,8 @@ impl Vcpu {
             (WHvX64RegisterRip, start.entry.into()),
             (WHvX64RegisterRsi, start.argument.into()),
             (WHvX64RegisterRflags, 2.into()),
+            // All but the first would wait for another one to start them.
+            (WHvRegisterInternalActivityState, 0.into()),
         ])
     }
 
@@ -290,14 +292,14 @@ impl Vcpu {
 
     /// # Safety
     /// Both pointers lead to `count` entries.
-    unsafe fn set_raw(&self, names: *const WHV_REGISTER_NAME, count: u32, values: *const WHV_REGISTER_VALUE) -> HRESULT {
+    pub(crate) unsafe fn set_raw(&self, names: *const WHV_REGISTER_NAME, count: u32, values: *const WHV_REGISTER_VALUE) -> HRESULT {
         // SAFETY: passed on to the caller.
         unsafe { (self.partition.api.WHvSetVirtualProcessorRegisters)(self.partition.handle, self.index, names, count, values) }
     }
 
     /// # Safety
     /// Both pointers lead to `count` entries.
-    unsafe fn get_raw(&self, names: *const WHV_REGISTER_NAME, count: u32, values: *mut WHV_REGISTER_VALUE) -> HRESULT {
+    pub(crate) unsafe fn get_raw(&self, names: *const WHV_REGISTER_NAME, count: u32, values: *mut WHV_REGISTER_VALUE) -> HRESULT {
         // SAFETY: passed on to the caller.
         unsafe { (self.partition.api.WHvGetVirtualProcessorRegisters)(self.partition.handle, self.index, names, count, values) }
     }

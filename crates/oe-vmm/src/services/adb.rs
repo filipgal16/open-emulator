@@ -10,6 +10,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::TryRecvError;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
+use crate::record::{Kept, Record};
 use crate::services::{Service, Wake};
 use crate::streams::{self, Incoming, Outgoing};
 
@@ -61,6 +62,8 @@ impl Visitors {
 }
 
 enum Stage {
+    /// The machine was saved, and nobody on the PC is there any more. We hang up, and Android calls again.
+    Over,
     /// We wait for `accept`.
     Called,
     /// Android waits for a visitor.
@@ -123,8 +126,19 @@ impl Drop for Channel {
     }
 }
 
+impl Kept for Channel {
+    fn keep(&mut self, record: &mut Record) {
+        if record.is_read() {
+            self.stage = Stage::Over;
+        }
+    }
+}
+
 impl Service for Channel {
     fn hear(&mut self, data: &[u8], _: &mut Vec<u8>) -> bool {
+        if matches!(self.stage, Stage::Over) {
+            return false;
+        }
         if !matches!(self.stage, Stage::Talks { .. }) {
             self.heard.extend(data);
         }
@@ -178,6 +192,7 @@ impl Service for Channel {
                 Err(error) => error != TryRecvError::Disconnected,
             },
             Stage::Called | Stage::Found(_) => true,
+            Stage::Over => false,
         }
     }
 
@@ -250,6 +265,15 @@ mod tests {
         assert_eq!(said(&mut service, &bell).unwrap(), b"hello");
         drop(pc);
         assert_eq!(said(&mut service, &bell), None);
+    }
+
+    #[test]
+    fn android_has_to_call_again_after_the_machine_was_saved() {
+        let visitors = Arc::new(Visitors::default());
+        let ((mut before, _), (mut after, _)) = (android(&visitors), android(&visitors));
+        assert!(hear(&mut before, b"accept"));
+        crate::record::test::pass(&mut *before, &mut *after);
+        assert!(!after.say(&mut Vec::new()) && !hear(&mut after, b"start"));
     }
 
     #[test]

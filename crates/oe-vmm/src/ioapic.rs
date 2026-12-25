@@ -4,6 +4,7 @@
 use std::sync::Arc;
 
 use crate::bus::{Device, Shared, lock};
+use crate::record::{Kept, Record};
 
 pub const PINS: usize = 24;
 
@@ -139,6 +140,12 @@ impl IoApic {
     }
 }
 
+impl Kept for IoApic {
+    fn keep(&mut self, record: &mut Record) {
+        record.keep([&mut self.selected, &mut self.id, &mut self.entries, &mut self.up]);
+    }
+}
+
 impl Device for IoApic {
     fn read(&mut self, offset: u64, data: &mut [u8]) {
         let value = match offset {
@@ -159,6 +166,18 @@ impl Device for IoApic {
             0x00 => self.selected = value[0],
             0x10 => self.set_register(u32::from_le_bytes(value)),
             _ => {}
+        }
+    }
+
+    /// Whether a processor was still serving a level interrupt is forgotten, and a wire that is up sends it again: one
+    /// too many does no harm, one too few would leave a device waiting for ever.
+    fn resume(&mut self) {
+        for pin in 0..PINS as u8 {
+            let entry = &mut self.entries[usize::from(pin)];
+            *entry &= !SERVING;
+            if *entry & LEVEL != 0 && self.up & 1 << pin != 0 {
+                self.send(pin);
+            }
         }
     }
 }
@@ -243,6 +262,24 @@ mod tests {
         controller.set(9, false);
         controller.end_of_interrupt(0x41);
         assert!(sent.take().is_empty());
+    }
+
+    #[test]
+    fn a_level_comes_again_after_the_machine_was_saved() {
+        let sent = Arc::new(Sent::default());
+        let (mut before, mut after) = (IoApic::new(sent.clone()), IoApic::new(sent.clone()));
+        program(&mut before, 4, 0x34);
+        program(&mut before, 9, LEVEL | 0x41);
+        before.set(4, true);
+        before.set(9, true);
+        assert_eq!(sent.take(), [0x34, 0x41]);
+        crate::record::test::pass(&mut before, &mut after);
+        after.resume();
+        assert_eq!(sent.take(), [0x41], "the other one was only a moment");
+        after.set(9, false);
+        after.end_of_interrupt(0x41);
+        after.set(9, true);
+        assert_eq!(sent.take(), [0x41]);
     }
 
     #[test]

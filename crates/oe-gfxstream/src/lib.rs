@@ -1,21 +1,39 @@
 //! Google's `gfxstream` behind a safe interface: it turns Android's drawing commands into the PC's.
 //!
 //! The library is a file of its own that is found while the program runs. For now it is the one that comes
-//! with Google's emulator; later it will be our own build. Its plain C interface does nearly everything here.
-//! What is only on its C++ side is reached by [`hooks`] and [`screen`].
+//! with Google's emulator; later it will be our own build. Its plain C interface only starts it here. Channels,
+//! programs, the screen, and saving it all are on its C++ side, reached by [`hooks`] and [`renderer`].
 #![cfg(windows)]
 
 mod api;
+mod arrays;
+mod below;
+mod channel;
+mod cpp;
+mod fences;
+mod gles;
 mod hooks;
+mod levels;
+mod notes;
+mod numbers;
+mod queries;
+mod renderer;
+mod samplers;
+mod saving;
 mod screen;
+mod textures;
 
 use std::ffi::{CStr, c_void};
+use std::fs::File;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
-use api::{Api, Blob, Command, Message, Parameter, parameter};
+use api::{Api, Message, Parameter, parameter};
+pub use channel::{CHANNEL_SIZE, Channel};
+use cpp::Text;
 pub use hooks::Guest;
+use renderer::Renderer;
 pub use screen::Screen;
 
 /// Why the library cannot draw.
@@ -30,6 +48,10 @@ pub enum Error {
     Refused(&'static str, i32),
     /// There can only be one in a program.
     Twice,
+    /// What was drawn could not be written down or read back.
+    File(std::io::Error),
+    /// It was drawn with the first of these graphics cards, and here is the second.
+    OtherCard(String, String),
 }
 
 impl std::fmt::Display for Error {
@@ -40,6 +62,8 @@ impl std::fmt::Display for Error {
             Self::Unknown(what) => write!(f, "this version of the graphics library is not known: no {what}"),
             Self::Refused(what, number) => write!(f, "the graphics library refused to {what} ({number})"),
             Self::Twice => f.write_str("the graphics library is already in use"),
+            Self::File(error) => write!(f, "what was drawn cannot be kept: {error}"),
+            Self::OtherCard(old, new) => write!(f, "the graphics card or its driver has changed from {old} to {new}"),
         }
     }
 }
@@ -51,25 +75,31 @@ impl std::error::Error for Error {}
 const FLAGS: u64 = 1 << 1 | 1 << 4;
 
 /// What is switched on and off, against what the library would do for a guest with a `virtio` graphics card.
-const FEATURES: &CStr = c"GlDma:enabled,GlDma2:enabled,GlAsyncSwap:enabled,RefCountPipe:enabled,\
+///
+/// With `GlDma2` a program that reads something back from the graphics card gets what was there before, because
+/// Android does not wait. It would not even draw faster.
+const FEATURES: &CStr = c"GlDma:enabled,GlDma2:disabled,GlAsyncSwap:enabled,RefCountPipe:enabled,\
 HostComposition:enabled,GlDirectMem:disabled,VirtioGpuNativeSync:disabled,VirtioGpuNext:disabled,\
 VirtioGpuFenceContexts:disabled";
 
 /// The library, ready to draw. It never goes away again before the program ends.
 pub struct Library {
-    api: Api,
     hooks: hooks::Hooks,
-    /// Its lists are not made for several threads, so only one calls it at a time.
-    calls: Mutex<()>,
-    last_number: AtomicU32,
+    renderer: Renderer,
+    last_program: AtomicU64,
 }
 
 impl Library {
+    /// The library's file in the folder of Google's emulator.
+    pub fn file(folder: &Path) -> PathBuf {
+        folder.join("lib64").join("libgfxstream_backend.dll")
+    }
+
     /// Starts the library of the emulator in `folder`, for a screen of this size.
     pub fn start(folder: &Path, width: u32, height: u32) -> Result<Arc<Self>, Error> {
         static STARTED: AtomicBool = AtomicBool::new(false);
         let libraries = folder.join("lib64");
-        let file = libraries.join("libgfxstream_backend.dll");
+        let file = Self::file(folder);
         if !file.exists() {
             return Err(Error::Missing(file));
         }
@@ -103,7 +133,14 @@ impl Library {
             number => return Err(Error::Refused("start", number)),
         }
         let hooks = hooks::Hooks::new(&api)?;
-        Ok(Arc::new(Self { api, hooks, calls: Mutex::new(()), last_number: AtomicU32::new(0) }))
+        let renderer = hooks.renderer(&api, width, height)?;
+        // SAFETY: the tables are what they are said to be, and there is no channel yet.
+        unsafe {
+            let gles = (renderer.table.gles)(renderer.this);
+            below::slip_in(gles, api.module)?;
+            gles::slip_in((renderer.table.egl)(renderer.this), gles, api.module)?;
+        }
+        Ok(Arc::new(Self { hooks, renderer, last_program: AtomicU64::new(0) }))
     }
 
     /// Says where the guest's side is. Only the first time counts.
@@ -113,82 +150,32 @@ impl Library {
 
     /// Has every picture that the guest shows handed to `screen`, which has this size.
     pub fn show_on(&self, size: (u32, u32), density: u32, screen: Box<dyn Screen>) -> Result<(), Error> {
-        let _call = self.call();
-        screen::start(&self.api, &self.hooks, size, density, screen)
+        screen::start(self.renderer, size, density, screen)
     }
 
-    fn call(&self) -> MutexGuard<'_, ()> {
-        self.calls.lock().unwrap_or_else(PoisonError::into_inner)
-    }
-
-    fn new_number(&self) -> u32 {
-        self.last_number.fetch_add(1, Ordering::Relaxed) + 1
-    }
-
-    /// Opens a channel for the drawing commands of one thread in the guest.
-    pub fn open_channel(self: &Arc<Self>) -> Result<Channel, Error> {
-        let number = self.new_number();
-        let refused = |what, result| if result == 0 { Ok(()) } else { Err(Error::Refused(what, result)) };
-        let _call = self.call();
-        let api = &self.api;
-        // SAFETY: the name lives through the call, and nobody else has the number.
-        refused("open a channel", unsafe { (api.stream_renderer_context_create)(number, 5, c"guest".as_ptr(), 0) })?;
-        // From here on, dropping it takes everything back.
-        let mut channel = Channel { library: self.clone(), number, memory: std::ptr::null_mut(), size: 0 };
-        let made = (|| {
-            // Memory of the library's own, for both sides.
-            const FROM_HOST: u32 = 2;
-            const CAN_BE_MAPPED: u32 = 1;
-            let blob = Blob { memory: FROM_HOST, flags: CAN_BE_MAPPED, id: 0, size: CHANNEL_SIZE };
-            let none = std::ptr::null();
-            // SAFETY: `blob` lives through the call; there is no list of pieces and no handle.
-            let result = unsafe { (api.stream_renderer_create_blob)(number, number, &blob, none, 0, none) };
-            refused("make memory for a channel", result)?;
-            let mut memory = std::ptr::null_mut();
-            // SAFETY: both numbers exist, and the two results are written to variables of the right types.
-            let result = unsafe {
-                (api.stream_renderer_ctx_attach_resource)(number as i32, number as i32);
-                (api.stream_renderer_resource_map)(number, &mut memory, &mut channel.size)
-            };
-            channel.memory = memory.cast();
-            refused("show a channel's memory", result)?;
-            if channel.memory.is_null() || channel.size != CHANNEL_SIZE {
-                return Err(Error::Unknown("memory for a channel"));
-            }
-            refused("listen to a channel", self.command(number, command::LISTEN))
-        })();
-        drop(_call);
-        made.map(|()| channel)
-    }
-
-    /// Sends a command about a channel. The caller has the lock.
-    fn command(&self, number: u32, what: u32) -> i32 {
-        let mut words = [what, number];
-        let mut command = Command {
-            context: number,
-            size: size_of_val(&words) as u32,
-            words: words.as_mut_ptr(),
-            fence_count: 0,
-            fences: std::ptr::null_mut(),
-        };
-        // SAFETY: the command and its words live through the call.
-        unsafe { (self.api.stream_renderer_submit_cmd)(&mut command) }
+    /// Opens a channel for the drawing commands of one thread in the guest, or one that was
+    /// [saved](Channel::save).
+    ///
+    /// # Safety
+    /// There are [`CHANNEL_SIZE`] bytes at `memory`, on a whole page: zeros, or what was there when the channel
+    /// was saved. They stay until the channel is dropped, and only the guest and the channel use them.
+    pub unsafe fn open_channel(self: &Arc<Self>, memory: *mut u8, saved: Option<&[u8]>) -> Result<Channel, Error> {
+        // SAFETY: passed on to the caller.
+        unsafe { Channel::open(self.clone(), memory, saved) }
     }
 
     /// Gives a program in the guest its number.
-    pub fn begin_program(&self) -> u32 {
-        let number = self.new_number();
-        let _call = self.call();
-        // SAFETY: as in `open_channel`. If it fails, the number stands for nothing, and nothing is kept under it.
-        unsafe { (self.api.stream_renderer_context_create)(number, 7, c"program".as_ptr(), 0) };
+    pub fn begin_program(&self) -> u64 {
+        let number = self.last_program.fetch_add(1, Ordering::Relaxed) + 1;
+        // SAFETY: nobody else has the number.
+        unsafe { (self.renderer.table.begin_program)(self.renderer.this, number) };
         number
     }
 
     /// Frees what a program in the guest has left behind.
-    pub fn end_program(&self, number: u32) {
-        let _call = self.call();
+    pub fn end_program(&self, number: u64) {
         // SAFETY: the library ignores numbers it does not know.
-        unsafe { (self.api.stream_renderer_context_destroy)(number) };
+        unsafe { (self.renderer.table.end_program)(self.renderer.this, number) };
     }
 
     /// Frees a picture that nobody in the guest uses any more.
@@ -200,51 +187,60 @@ impl Library {
     pub fn watch(&self, fence: u64, thread: u64, timeline: u64) {
         hooks::watch(fence, thread, timeline);
     }
-}
 
-/// What a channel's memory holds: three pages of rings, which say what is where, and a buffer of 1 MB.
-const CHANNEL_SIZE: u64 = 3 * 4096 + (1 << 20);
-
-/// What a command about a channel says.
-mod command {
-    pub const LISTEN: u32 = 0x1001;
-    pub const WAKE: u32 = 0x1002;
-}
-
-/// A channel for drawing commands. Dropping it closes it.
-pub struct Channel {
-    library: Arc<Library>,
-    number: u32,
-    memory: *mut u8,
-    size: u64,
-}
-
-// SAFETY: the memory is only handed on by address, and the library may be called from any thread.
-unsafe impl Send for Channel {}
-
-impl Channel {
-    /// The memory the commands go through. It goes away with the channel.
-    pub fn memory(&self) -> (*mut u8, u64) {
-        (self.memory, self.size)
-    }
-
-    /// Wakes the library's thread, because there are new commands.
-    pub fn wake(&self) {
-        let _call = self.library.call();
-        self.library.command(self.number, command::WAKE);
-    }
-}
-
-impl Drop for Channel {
-    fn drop(&mut self) {
-        let _call = self.library.call();
-        let (api, number) = (&self.library.api, self.number);
-        // SAFETY: the library ignores what it does not know, as after an opening that failed halfway.
+    /// The graphics card and its driver.
+    fn card(&self) -> String {
+        let mut names = [Text::EMPTY; 8];
+        // SAFETY: there is more room than it needs. The names are never freed, which is little for the once or twice
+        // that this is called.
         unsafe {
-            (api.stream_renderer_ctx_detach_resource)(number as i32, number as i32);
-            (api.stream_renderer_resource_unref)(number);
-            (api.stream_renderer_context_destroy)(number);
+            (self.renderer.table.card)(self.renderer.this, &mut names);
+            names[..3].iter().map(|name| name.read()).collect::<Vec<_>>().join(", ")
         }
+    }
+
+    /// Why nothing can be saved, if that is known before.
+    pub fn trouble(&self) -> Option<&'static str> {
+        saving::trouble()
+    }
+
+    /// Writes down everything that programs have made: the textures to a file of their own, the rest to what is
+    /// returned. Every channel has to have been [saved](Channel::save): until then, its thread might still draw.
+    pub fn save(&self, textures: File) -> Result<Vec<u8>, Error> {
+        let card = self.card();
+        let mut saved = [&(card.len() as u32).to_le_bytes(), card.as_bytes()].concat();
+        saved.extend(self.last_program.load(Ordering::Relaxed).to_le_bytes());
+        saved.extend(fences::fences().write());
+        saved.extend(queries::queries().write());
+        saved.extend(saving::save(self.renderer, textures)?);
+        Ok(saved)
+    }
+
+    /// Gets back what was saved. Then come the channels, and then [`resume`](Self::resume). The file of the
+    /// textures must never change again.
+    pub fn load(&self, saved: &[u8], textures: File) -> Result<(), Error> {
+        let parts = || {
+            let (size, saved) = saved.split_first_chunk()?;
+            let (card, saved) = saved.split_at_checked(u32::from_le_bytes(*size) as usize)?;
+            let (last_program, saved) = saved.split_first_chunk()?;
+            Some((card, u64::from_le_bytes(*last_program), saved))
+        };
+        let damaged = || Error::Unknown("saved pictures");
+        let (old, last_program, saved) = parts().ok_or_else(damaged)?;
+        // Programs remember what the card can do, and how it wants things.
+        let card = self.card();
+        if old != card.as_bytes() {
+            return Err(Error::OtherCard(String::from_utf8_lossy(old).into_owned(), card));
+        }
+        self.last_program.store(last_program, Ordering::Relaxed);
+        let saved = fences::fences().read(saved).ok_or_else(damaged)?;
+        let saved = queries::queries().read(saved).ok_or_else(damaged)?;
+        saving::load(self.renderer, saved, textures)
+    }
+
+    /// Has everything go on that was loaded. Then the channels [do](Channel::resume).
+    pub fn resume(&self) {
+        saving::resume(self.renderer);
     }
 }
 

@@ -21,6 +21,7 @@ use mio::net::{TcpStream, UdpSocket};
 use mio::{Events, Interest, Poll, Registry, Token, Waker};
 
 use crate::bus::lock;
+use crate::record::{Kept, Record};
 use crate::virtio::Bell;
 use packet::{Ip, Mac, Segment};
 use tcp::{Connection, Link, Next};
@@ -194,6 +195,21 @@ const NAMES_PATIENCE: Duration = Duration::from_secs(10);
 fn line_up(busy: &mut VecDeque<Way>, way: Way, stream: &mut Outside) {
     if !std::mem::replace(&mut stream.queued, true) {
         busy.push_back(way);
+    }
+}
+
+/// Connections do not outlive the machine. The guest learns that from the router when it uses one of them again. Where
+/// it only waits for something to come, the router has to ask: the guest answers any segment on an open connection.
+pub fn keep(router: &mut Option<Router>, record: &mut Record) {
+    let mut ways: Vec<(u16, u32, u16)> = router.as_ref().map(Router::open_ways).unwrap_or_default();
+    ways.keep(record);
+    if record.is_read()
+        && let Some(router) = router
+    {
+        for (guest_port, address, port) in ways {
+            let question = Segment { from: port, to: guest_port, flags: packet::SYN, ..Segment::default() };
+            router.answer_tcp(address.into(), GUEST, &question);
+        }
     }
 }
 
@@ -375,13 +391,24 @@ impl Router {
                 flags: packet::RST | packet::ACK,
                 ..Segment::default()
             };
-            let mut head = refusal.head();
-            let start = packet::pseudo_sum(ip.to, ip.from, packet::TCP_PROTOCOL, head.len());
-            let check = !packet::sum(&head, u32::from(start)) as u16;
-            head[16..18].copy_from_slice(&check.to_be_bytes());
-            let heads = packet::heads(self.guest_mac, ROUTER_MAC, ip.to, ip.from, packet::TCP_PROTOCOL, head.len());
-            self.answer([heads, head].concat());
+            self.answer_tcp(ip.to, ip.from, &refusal);
         }
+    }
+
+    /// Sends a segment without data that belongs to no connection of ours.
+    fn answer_tcp(&mut self, from: Ipv4Addr, to: Ipv4Addr, segment: &Segment<'_>) {
+        let mut head = segment.head();
+        let start = packet::pseudo_sum(from, to, packet::TCP_PROTOCOL, head.len());
+        let check = !packet::sum(&head, u32::from(start)) as u16;
+        head[16..18].copy_from_slice(&check.to_be_bytes());
+        let heads = packet::heads(self.guest_mac, ROUTER_MAC, from, to, packet::TCP_PROTOCOL, head.len());
+        self.answer([heads, head].concat());
+    }
+
+    /// The guest's port, and where it is connected to.
+    fn open_ways(&self) -> Vec<(u16, u32, u16)> {
+        let open = self.connections.iter().filter(|(_, (_, connection))| connection.is_open());
+        open.map(|((guest_port, to), _)| (*guest_port, to.ip().to_bits(), to.port())).collect()
     }
 
     fn connect(&mut self, to: SocketAddr) -> Result<(Token, Outside)> {
@@ -648,6 +675,44 @@ mod tests {
     use packet::{ACK, SYN};
 
     const MAC: Mac = [2; 6];
+
+    #[test]
+    fn the_guest_learns_that_its_connections_are_gone() {
+        let server = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let port = server.local_addr().unwrap().port();
+        let mut before = Test::new(None);
+        let answer = before.ask(&to_this_pc(5000, port, SYN));
+        assert_eq!(tcp(&answer).flags, SYN | ACK);
+        // This one has no answer yet. The guest will repeat its question, and may well be connected then.
+        before.router.receive(&to_this_pc(5001, port, SYN), Instant::now());
+        let mut before = Some(before.router);
+        let mut record = crate::record::test::write(|record| keep(&mut before, record));
+
+        let mut after = Test::new(None);
+        let mut router = Some(after.router);
+        keep(&mut router, &mut record);
+        assert_eq!(record.check(), Ok(()));
+        after.router = router.unwrap();
+        assert_eq!(after.router.answers.len(), 1);
+        let question = after.next();
+        assert_eq!((tcp(&question).from, tcp(&question).to, tcp(&question).flags), (port, 5000, SYN));
+        let ip = Ip::parse(&question[packet::ETHERNET..]).unwrap();
+        assert_eq!((ip.from, ip.to), (ROUTER, GUEST));
+        // Linux answers with the numbers it is at, and believes only what fits them.
+        let head = Segment { from: 5000, to: port, sequence: 70, acknowledged: 80, flags: ACK, ..Segment::default() }.head();
+        let answer = after.ask(&[packet::heads(ROUTER_MAC, MAC, GUEST, ROUTER, packet::TCP_PROTOCOL, head.len()), head].concat());
+        assert_eq!((tcp(&answer).flags, tcp(&answer).sequence), (packet::RST | ACK, 80));
+
+        // Without a network there is nothing to say, but the record goes on behind this.
+        let mut record = crate::record::test::write(|record| keep(&mut None, record));
+        keep(&mut Some(after.router), &mut record);
+        assert_eq!(record.check(), Ok(()));
+    }
+
+    /// The segment in a packet to the guest.
+    fn tcp(packet: &[u8]) -> Segment<'_> {
+        Segment::parse(&packet[packet::ETHERNET + packet::IP..]).unwrap()
+    }
 
     /// Every packet that reached the guest, whole.
     #[derive(Default)]

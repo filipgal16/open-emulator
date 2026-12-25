@@ -7,7 +7,7 @@
 
 use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, WAIT_TIMEOUT};
 use windows_sys::Win32::System::Threading::{
-    OpenProcess, QueryFullProcessImageNameW, TerminateProcess, WaitForSingleObject, PROCESS_NAME_WIN32,
+    GetCurrentProcess, OpenProcess, QueryFullProcessImageNameW, TerminateProcess, WaitForSingleObject, PROCESS_NAME_WIN32,
     PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE, PROCESS_TERMINATE,
 };
 
@@ -68,6 +68,15 @@ pub fn terminate(pid: u32) -> bool {
     };
     // SAFETY: the handle is live and opened with the right to terminate.
     unsafe { TerminateProcess(process.0, 1) != 0 || WaitForSingleObject(process.0, 0) != WAIT_TIMEOUT }
+}
+
+/// Ends this process at once. No library gets to tidy up, and none can keep it waiting.
+pub fn end(code: u32) -> ! {
+    use std::io::Write;
+    let _ = std::io::stdout().flush();
+    // SAFETY: the handle always means this process, which may end itself.
+    unsafe { TerminateProcess(GetCurrentProcess(), code) };
+    std::process::abort()
 }
 
 #[cfg(test)]

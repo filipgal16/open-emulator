@@ -14,10 +14,12 @@
 mod api;
 mod event;
 mod partition;
+mod state;
 mod vcpu;
 
 pub use event::Event;
 pub use partition::{Access, Config, Delivery, Doorbell, Interrupt, Partition};
+pub use state::State;
 pub use vcpu::{LongMode, Outside, Stop, Vcpu};
 
 /// Why the hypervisor could not do what was asked.
@@ -64,6 +66,22 @@ pub fn availability() -> Result<()> {
     let api = api::api()?;
     let present: i32 = capability(api, windows_sys::Win32::System::Hypervisor::WHvCapabilityCodeHypervisorPresent)?;
     if present != 0 { Ok(()) } else { Err(Error::NotRunning) }
+}
+
+/// What a guest knows of this PC's processor, and has to find again when it goes on after it was saved. An error if
+/// this Windows cannot save one.
+pub fn processor() -> Result<String> {
+    use windows_sys::Win32::System::Hypervisor::*;
+    api::saving()?;
+    let api = api::api()?;
+    let vendor: i32 = capability(api, WHvCapabilityCodeProcessorVendor)?;
+    // How many numbers there are, and two of them.
+    let features: [u64; 3] = capability(api, WHvCapabilityCodeProcessorFeaturesBanks)?;
+    let wide: u64 = capability(api, WHvCapabilityCodeProcessorXsaveFeatures)?;
+    // SAFETY: every 64-bit processor can be asked. Newer versions of Rust know that.
+    #[allow(unused_unsafe)]
+    let model = unsafe { std::arch::x86_64::__cpuid(1) }.eax;
+    Ok(format!("processor {vendor} {model:X} {features:X?} {wide:X}"))
 }
 
 /// Reads one of the hypervisor's fixed facts. `T` is a plain number as wide as the fact.

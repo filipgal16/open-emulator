@@ -4,12 +4,13 @@
 //! it asks us, through a register, to watch for the end of that. The renderer does the watching and then moves
 //! the timeline. The guest gets an interrupt, and fetches the news one by one by reading a register.
 
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 use std::sync::{Arc, Mutex};
 
 use crate::bus::{Device, lock};
 use crate::goldfish::Renderer;
 use crate::memory::GuestMemory;
+use crate::record::{Kept, Record};
 
 pub const SIZE: u64 = 0x2000;
 
@@ -31,26 +32,44 @@ const AT_ONCE: usize = 64;
 /// How many timelines can have news at once, far more than Android has waiting.
 const MOVED_MOST: usize = 4096;
 
-/// The timelines that have moved and which the guest does not know of yet, each once, with all its steps.
 pub struct Timelines {
     line: Box<dyn Fn(bool) + Send + Sync>,
-    moved: Mutex<VecDeque<(u64, u32)>>,
+    news: Mutex<News>,
+}
+
+#[derive(Default)]
+struct News {
+    /// The timelines that have moved and which the guest does not know of yet, each once, with all its steps.
+    moved: VecDeque<(u64, u32)>,
+    /// Those that will move, and by how much: once for every fence that the renderer still watches for.
+    awaited: BTreeMap<u64, u32>,
+}
+
+/// Counts steps to a timeline's.
+fn add(moved: &mut VecDeque<(u64, u32)>, timeline: u64, steps: u32) {
+    if let Some((_, waiting)) = moved.iter_mut().find(|(known, _)| *known == timeline) {
+        *waiting = waiting.saturating_add(steps);
+    } else if moved.len() < MOVED_MOST {
+        // Only a guest that makes timelines up fills the list. It is the one that misses the news.
+        moved.push_back((timeline, steps));
+    }
 }
 
 impl Timelines {
     /// `line` is the device's interrupt.
     pub fn new(line: Box<dyn Fn(bool) + Send + Sync>) -> Self {
-        Self { line, moved: Mutex::default() }
+        Self { line, news: Mutex::default() }
     }
 
     pub fn advance(&self, timeline: u64, steps: u32) {
-        let mut moved = lock(&self.moved);
-        if let Some((_, waiting)) = moved.iter_mut().find(|(known, _)| *known == timeline) {
-            *waiting = waiting.saturating_add(steps);
-        } else if moved.len() < MOVED_MOST {
-            // Only a guest that makes timelines up fills the list. It is the one that misses the news.
-            moved.push_back((timeline, steps));
+        let mut news = lock(&self.news);
+        if let Some(awaited) = news.awaited.get_mut(&timeline) {
+            *awaited = awaited.saturating_sub(steps);
+            if *awaited == 0 {
+                news.awaited.remove(&timeline);
+            }
         }
+        add(&mut news.moved, timeline, steps);
         (self.line)(true);
     }
 }
@@ -73,10 +92,10 @@ impl Fences {
 
     /// Puts the next piece of news where the guest reads it.
     fn next(&mut self) {
-        let mut moved = lock(&self.timelines.moved);
-        let next = if self.fetched < AT_ONCE { moved.pop_front() } else { None };
+        let mut news = lock(&self.timelines.news);
+        let next = if self.fetched < AT_ONCE { news.moved.pop_front() } else { None };
         self.fetched = if next.is_some() { self.fetched + 1 } else { 0 };
-        if moved.is_empty() {
+        if news.moved.is_empty() {
             (self.timelines.line)(false);
         }
         let ((timeline, steps), kind) = next.map_or(((0, 0), NOTHING), |next| (next, ADVANCE));
@@ -89,9 +108,31 @@ impl Fences {
         let Ok(message) = self.memory.read_array::<32>(self.from_guest) else { return };
         let number = |at: usize| u64::from_le_bytes(message[at..at + 8].try_into().expect("eight bytes"));
         if number(0) == WATCH {
-            self.renderer.watch(number(8), number(16), number(24));
+            let timeline = number(24);
+            let mut news = lock(&self.timelines.news);
+            if news.awaited.len() < MOVED_MOST {
+                *news.awaited.entry(timeline).or_default() += 1;
+            }
+            drop(news);
+            self.renderer.watch(number(8), number(16), timeline);
         } else {
             trace!("message {} to the fences", number(0));
+        }
+    }
+}
+
+impl Kept for Fences {
+    fn keep(&mut self, record: &mut Record) {
+        record.keep([&mut self.to_guest, &mut self.from_guest, &mut self.fetched]);
+        let mut news = lock(&self.timelines.news);
+        // Whatever the renderer still watches for has come by the time the machine goes on.
+        let mut moved = news.moved.clone();
+        if !record.is_read() {
+            news.awaited.iter().for_each(|(timeline, steps)| add(&mut moved, *timeline, *steps));
+        }
+        moved.keep(record);
+        if record.is_read() {
+            news.moved = moved;
         }
     }
 }
@@ -127,6 +168,12 @@ impl Device for Fences {
             _ => {}
         }
     }
+
+    fn resume(&mut self) {
+        if !lock(&self.timelines.news).moved.is_empty() {
+            (self.timelines.line)(true);
+        }
+    }
 }
 
 #[cfg(test)]
@@ -138,7 +185,7 @@ mod tests {
 
     #[test]
     fn a_fence_from_asking_to_the_news() {
-        let (memory, notes, up) = (GuestMemory::new(1 << 16), Arc::new(Notes::default()), Arc::new(AtomicBool::new(false)));
+        let (memory, notes, up) = (GuestMemory::new(1 << 16).unwrap(), Arc::new(Notes::default()), Arc::new(AtomicBool::new(false)));
         let line = up.clone();
         let timelines = Arc::new(Timelines::new(Box::new(move |on| line.store(on, Ordering::Relaxed))));
         let mut device = Fences::new(memory.clone(), notes.clone(), timelines.clone());
@@ -178,10 +225,34 @@ mod tests {
         timelines.advance(7, 1);
         timelines.advance(8, 1);
         timelines.advance(7, 2);
-        assert_eq!(*lock(&timelines.moved), [(7, 3), (8, 1)]);
+        assert_eq!(lock(&timelines.news).moved, [(7, 3), (8, 1)]);
         timelines.advance(8, u32::MAX);
-        assert_eq!(lock(&timelines.moved)[1], (8, u32::MAX));
+        assert_eq!(lock(&timelines.news).moved[1], (8, u32::MAX));
         (0..2 * MOVED_MOST as u64).for_each(|timeline| timelines.advance(timeline, 1));
-        assert_eq!(lock(&timelines.moved).len(), MOVED_MOST);
+        assert_eq!(lock(&timelines.news).moved.len(), MOVED_MOST);
+    }
+
+    #[test]
+    fn what_was_awaited_has_come_when_the_machine_goes_on() {
+        let device = || {
+            let (memory, line) = (GuestMemory::new(1 << 16).unwrap(), Arc::new(AtomicBool::new(false)));
+            let up = line.clone();
+            let timelines = Arc::new(Timelines::new(Box::new(move |on| line.store(on, Ordering::Relaxed))));
+            (Fences::new(memory, Arc::new(Notes::default()), timelines), up)
+        };
+        let ((mut before, _), (mut after, up)) = (device(), device());
+        for timeline in [7, 8, 8, 9] {
+            before.memory.write(0x2000, &[WATCH, 1, 2, timeline].map(u64::to_le_bytes).concat()).unwrap();
+            before.from_guest = 0x2000;
+            before.write(ASK, &[0; 4]);
+        }
+        before.timelines.advance(7, 1);
+        before.timelines.advance(8, 1);
+        crate::record::test::pass(&mut before, &mut after);
+        assert!(!up.load(Ordering::Relaxed));
+        after.resume();
+        assert!(up.load(Ordering::Relaxed));
+        assert_eq!(lock(&after.timelines.news).moved, [(7, 1), (8, 2), (9, 1)]);
+        assert_eq!(lock(&before.timelines.news).moved, [(7, 1), (8, 1)], "here the rest is still to come");
     }
 }

@@ -2,6 +2,7 @@
 
 use std::sync::Arc;
 
+use crate::record::{Kept, Record};
 use crate::services::Service;
 
 /// The most that is said in answer to what arrived at once. Every answer of ours is far shorter: more comes
@@ -13,6 +14,12 @@ struct Texts<F> {
     heard: Vec<u8>,
     /// Answers one message, with any number of messages.
     reply: F,
+}
+
+impl<F> Kept for Texts<F> {
+    fn keep(&mut self, record: &mut Record) {
+        self.heard.keep(record);
+    }
 }
 
 impl<F: FnMut(&str) -> Vec<String> + Send> Service for Texts<F> {
@@ -59,6 +66,12 @@ pub struct Cameras {
     heard: Vec<u8>,
 }
 
+impl Kept for Cameras {
+    fn keep(&mut self, record: &mut Record) {
+        self.heard.keep(record);
+    }
+}
+
 impl Service for Cameras {
     fn hear(&mut self, data: &[u8], answer: &mut Vec<u8>) -> bool {
         self.heard.extend(data);
@@ -81,6 +94,10 @@ impl Service for Cameras {
 /// and starts again, for ever.
 pub struct Satellites;
 
+impl Kept for Satellites {
+    fn keep(&mut self, _: &mut Record) {}
+}
+
 impl Service for Satellites {
     fn hear(&mut self, _: &[u8], _: &mut Vec<u8>) -> bool {
         true
@@ -92,6 +109,12 @@ impl Service for Satellites {
 #[derive(Default)]
 pub struct Modem {
     heard: Vec<u8>,
+}
+
+impl Kept for Modem {
+    fn keep(&mut self, record: &mut Record) {
+        self.heard.keep(record);
+    }
 }
 
 impl Service for Modem {
@@ -136,6 +159,12 @@ const WORD_MOST: usize = 1024;
 impl<F: Fn()> Progress<F> {
     pub fn new(started: Arc<F>) -> Self {
         Self { heard: Vec::new(), started }
+    }
+}
+
+impl<F> Kept for Progress<F> {
+    fn keep(&mut self, record: &mut Record) {
+        self.heard.keep(record);
     }
 }
 
