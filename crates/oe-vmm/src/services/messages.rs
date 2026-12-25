@@ -90,6 +90,39 @@ impl Service for Cameras {
     }
 }
 
+/// How the phone is held. Android's own test camera asks for that before every picture and turns the picture with
+/// it: with four bytes that say how long the question is, and then the question. The answer begins the same way.
+#[derive(Default)]
+pub struct Posture {
+    heard: Vec<u8>,
+}
+
+impl Kept for Posture {
+    fn keep(&mut self, record: &mut Record) {
+        self.heard.keep(record);
+    }
+}
+
+impl Service for Posture {
+    fn hear(&mut self, data: &[u8], answer: &mut Vec<u8>) -> bool {
+        const QUESTION: &[u8] = b"\x04\0\0\0get\0";
+        // What pulls at it, where north is, and how far it is turned, each in three directions. It stands upright.
+        const UPRIGHT: [f32; 9] = [0., 9.8, 0., 0., 9.9, -47.7, 0., 0., 0.];
+        self.heard.extend(data);
+        let questions = self.heard.chunks_exact(QUESTION.len());
+        let rest = questions.remainder().to_vec();
+        for question in questions {
+            if question != QUESTION || answer.len() > ANSWER_MOST {
+                return false;
+            }
+            answer.extend((size_of_val(&UPRIGHT) as u32).to_le_bytes());
+            answer.extend(UPRIGHT.iter().flat_map(|number| number.to_le_bytes()));
+        }
+        self.heard = rest;
+        true
+    }
+}
+
 /// The satellites, from which nothing is heard. Without anybody at the other end, Android's side of it crashes
 /// and starts again, for ever.
 pub struct Satellites;
@@ -218,6 +251,16 @@ mod tests {
         assert_eq!(talk(&mut cameras, b"li"), (true, vec![]));
         assert_eq!(talk(&mut cameras, b"st\0connect\0"), (true, b"00000005ok:\n\x000000000dko:no camera\0".to_vec()));
         assert!(!talk(&mut cameras, &[b'a'; WORD_MOST + 1]).0);
+    }
+
+    #[test]
+    fn the_test_camera_hears_how_the_phone_is_held() {
+        let mut posture = Posture::default();
+        assert_eq!(talk(&mut posture, &[4, 0, 0, 0]), (true, vec![]));
+        let (goes_on, answer) = talk(&mut posture, b"get\0\x04\0\0\0get\0\x04");
+        assert!(goes_on && answer.len() == 2 * (4 + 9 * 4));
+        assert_eq!((&answer[..4], &answer[8..12]), (&[36, 0, 0, 0][..], &9.8_f32.to_le_bytes()[..]));
+        assert!(!talk(&mut posture, b"\0\0\0set\0").0, "it knows only this question");
     }
 
     #[test]
