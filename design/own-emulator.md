@@ -198,7 +198,7 @@ emulator until milestone 8.
   build will export them. Installing 160 MB over adb takes 16 seconds, which is too long.
 - **Still open:**
   1. Can memory from the graphics driver be mapped into the guest? Vulkan needs it.
-  2. Can `gfxstream` save and restore a running app's pictures on that path? Milestone 7 depends on it.
+  2. Can `gfxstream` save and restore a running app's pictures on that path? It can: see milestone 7.
   3. Can the screen change its size while Android runs?
 
 ### 5. It works in the app (done, 24 December 2026)
@@ -225,14 +225,30 @@ emulator until milestone 8.
   line; or, if the owner decides so, Android 14 in its place and a way to carry people's data over.
 - **Done when** a list of twenty popular apps and games behaves as on Google's emulator, and every
   Android version the app offers runs on ours.
-- **So far (24 December 2026):** sound and the shared clipboard work with Android 14. Android 11 starts on our
-  machine too, all four of its images, with sound, touch, keys and Wi-Fi.
+- **So far (25 December 2026):** everything but the list of apps. Sound, the shared clipboard, the time zone, key
+  mapping and macros work, and so do all five Androids that the app offers. Twenty popular apps need a Google
+  account in the Store, which only the owner can sign in to.
 
 ### 7. It starts at once
 
 - **What:** saving and restoring everything; the first boot done during setup.
 - **Done when** a start from the saved state takes 5 s or less, and 1,000 saves under load come back
   without one hang.
+- **Result (25 December 2026):** Stop saves Android in about 2 seconds, and Start shows it 2 seconds later as it
+  was, also in the middle of a 3D game. A small Linux with all its processors busy came back 1,000 times in a row
+  without a hang, and Android under load more than 100 times. A thousand times with Android would write more than a
+  terabyte to the disk, so that was left out.
+- **What it rests on:** the saved state is good for one start, on the same PC, with the same settings, files and
+  graphics driver. Whatever does not fit or is damaged leads to an ordinary start. A machine that cannot be saved
+  (full disk, a program that does not stop drawing) goes on, and Android is shut down the ordinary way instead.
+- **Drawing was the hard part.** Google's library saves pictures and contexts, but forgets a good deal of what
+  OpenGL ES programs have set, and crashes with NVIDIA's driver on things that any app may do. A layer of ours
+  before and behind it remembers and says it again (`oe-gfxstream`). It was tested with 125 small drawings in
+  Chrome and with programs of our own.
+- **What is still lost:** what a program has drawn into a renderbuffer or a multisampled texture and shows only
+  later; a buffer that it has deleted but still draws from; and at most one half-drawn picture of a window. Network
+  connections end, and apps are told so at once.
+- **In the app:** beside "Start device" there is "Restart Android", for an app that is stuck where it was left.
 
 ### 8. It is fast, and it is the default
 
@@ -255,7 +271,7 @@ Milestones 1 to 3 are well understood. 4, 7 and 8 carry the risk. 6 is long.
 
 | Risk | What we do about it |
 |---|---|
-| Saving Android's pictures: Google's own emulator sometimes comes back with black ones | Test it in milestone 4. The way back is to save at the home screen, with no game open |
+| Saving Android's pictures: Google's own emulator sometimes comes back with black ones | Solved in milestone 7 with a layer of ours around Google's library. Our own build of it (milestone 8) can close the last gaps |
 | Laptops with two graphics cards: `gfxstream` and the app pick different ones | Choose the card once and tell both |
 | Windows 10 lacks newer hypervisor calls | Use only what version 20H2 has, or check at start and fall back |
 | Games that refuse emulators | No worse than today. The device identities carry over |
