@@ -77,8 +77,9 @@ const FLAGS: u64 = 1 << 1 | 1 << 4;
 /// What is switched on and off, against what the library would do for a guest with a `virtio` graphics card.
 ///
 /// With `GlDma2` a program that reads something back from the graphics card gets what was there before, because
-/// Android does not wait. It would not even draw faster.
-const FEATURES: &CStr = c"GlDma:enabled,GlDma2:disabled,GlAsyncSwap:enabled,RefCountPipe:enabled,\
+/// Android does not wait. It would not even draw faster. Without `YuvCache` Android's own video decoders write past the
+/// end of their memory and crash.
+const FEATURES: &CStr = c"GlDma:enabled,GlDma2:disabled,GlAsyncSwap:enabled,RefCountPipe:enabled,YuvCache:enabled,\
 HostComposition:enabled,GlDirectMem:disabled,VirtioGpuNativeSync:disabled,VirtioGpuNext:disabled,\
 VirtioGpuFenceContexts:disabled";
 
