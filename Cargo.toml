@@ -23,6 +23,7 @@ flate2 = "1.1"
 getrandom = { version = "0.4", features = ["sys_rng"] }
 iced = { version = "0.14", default-features = false, features = ["wgpu", "tiny-skia", "crisp", "thread-pool", "tokio", "image", "svg", "canvas", "advanced"] }
 iced_renderer = { version = "0.14", default-features = false }
+windows = { version = "0.62", default-features = false, features = ["std"] }
 windows-sys = { version = "0.61", features = [
     "Win32_Foundation",
     "Win32_Graphics_Dwm",

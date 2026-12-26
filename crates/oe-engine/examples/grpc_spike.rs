@@ -43,7 +43,7 @@ async fn main() {
             let result = grpc
                 .stream_screenshots(width, height, |frame| {
                     frames.fetch_add(1, Ordering::Relaxed);
-                    bytes.fetch_add(frame.rgba.len() as u64, Ordering::Relaxed);
+                    bytes.fetch_add(u64::from(frame.width) * u64::from(frame.height) * 4, Ordering::Relaxed);
                     *size.lock().unwrap() = (frame.width, frame.height);
                     Instant::now() < deadline
                 })

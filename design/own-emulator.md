@@ -195,7 +195,7 @@ emulator until milestone 8.
   newest. So while things move we take the first kind, and when they stop, the second.
 - **Left for later:** our own build of `gfxstream`. The parts we need that are only on its C++ side (shared
   pixels, fences, freeing a picture, the screen) are found in Google's copy by their place in a table; our
-  build will export them. Installing 160 MB over adb takes 16 seconds, which is too long.
+  build will export them. Installing 160 MB over adb takes 16 seconds, which is too long (solved since).
 - **Still open:**
   1. Can memory from the graphics driver be mapped into the guest? Vulkan needs it.
   2. Can `gfxstream` save and restore a running app's pictures on that path? It can: see milestone 7.
@@ -215,8 +215,8 @@ emulator until milestone 8.
   where we did not look. The test now opens Settings and looks for the text too.
 - **The window's size:** Android is told a size within its square panel, as on Google's emulator. The panel's own
   size cannot change while it runs.
-- **Left for later:** Polish letters and others that a US keyboard does not have; large installs, still at
-  10 MB/s.
+- **Left for later:** Polish letters and others that a US keyboard does not have. (Large installs took far too long then.
+  They do not any more: see milestone 8.)
 
 ### 6. It is complete
 
@@ -253,24 +253,44 @@ emulator until milestone 8.
 
 ### 8. It is fast, and it is the default
 
-- **What:** doorbells everywhere, frames shared without a copy, tuning against real games.
+- **What:** frames shared without a copy, tuning against real games.
 - **Done when** an ARM Unity game holds 60 frames a second as it does on Google's emulator, on an
   Intel, an AMD and an NVIDIA graphics card. Then new installs get our engine and the emulator is no
   longer downloaded. The old one stays selectable for one release.
-- **The steps** (25 December 2026; the first one may change their order):
-  1. **Measure.** The same Android and the same scenes on Google's emulator and on ours: how many pictures a
-     second and how evenly, how much of the PC's processors, how often the guest has to leave for our program.
-  2. **Fewer copies.** A picture is copied four times on its way from the graphics card back to the graphics card.
-     For an upright phone that is 46 MB, because Android draws on a square panel, and the app's window waits for the
-     last copy. Two of the four can go without a new library.
+- **The steps** (26 December 2026: 1, 2 and 4 are done):
+  1. **Measure** (done). The same Android 14 and the same scenes on Google's emulator and on ours, on the development
+     PC. "Processors" is in percent of a single one, for the machine and the app together.
+
+     | | Google's | ours |
+     |---|---|---|
+     | Processors, Android at rest | 35 | 4 |
+     | Processors, scrolling through a list | 295 | 84 |
+     | Processors, a web page with 1,000 cubes in 3D | 380 | 156 |
+     | Processors, a film | 102 | 53 |
+     | Processors, a Unity game for ARM at its 30 pictures a second | 177 | 80 |
+     | Watts of the PC's processor, at rest | 17.9 | 9.5 |
+     | Settings, Chrome are open after | 625, 583 ms | 292, 316 ms |
+     | From a press to the new picture | 27 ms | 14 ms |
+     | A file to Android, and back | 75, 102 MB/s | 170, 397 MB/s |
+     | Installing that game, 2.8 GB | 51 s | 36 s |
+
+     More doorbells are not worth it: waking the drawing threads makes a processor stop 800 to 1,300 times a second, and
+     that costs 1 to 1.5 % of a single one.
+  2. **Fewer copies** (done). A picture was copied four times on its way from the graphics card back to the graphics card.
+     For an upright phone that was 46 MB, because Android draws on a square panel, and the app's window waited for the
+     last copy. Two of the four went without a new library.
   3. **Our own build of `gfxstream`,** at first with nothing changed. It needs a Clang compiler, and ANGLE's shader
      translator, which the public build leaves out: without it no app draws anything.
-  4. **Pictures that stay on the graphics card.** Two programs can open the same Direct3D texture, and NVIDIA's
-     OpenGL can draw into one. Whether AMD's and Intel's can is to be tried. The way through memory stays for when
-     it does not work.
+  4. **Pictures that stay on the graphics card** (done, with Google's library). OpenGL draws each picture into a Direct3D 11
+     texture that only the machine has, the card copies it into one of five that have names, and the app opens those with
+     Direct3D 12. It chooses that instead of Vulkan when our engine is switched on. Against the way through memory this
+     saves 1.1 watts in the processor and 3.5 in the graphics card. Before the first picture, the machine draws four
+     coloured corners and looks whether Direct3D sees them. Where that or anything else fails, pictures go through memory
+     as before. So far this ran on an NVIDIA card only.
   5. **Saving, repaired at the root.** What the library forgets is added in the library. Most of our layer around it
      can go then, and so can the places in Google's copy that it looks for.
-  6. **Films** are decoded by the PC and no longer by Android, if they cost much.
+  6. **Films** could be decoded by the PC and not by Android. Not now: they cost half of what they cost on Google's
+     emulator, where the PC does decode them.
 
 ### 9. The Android is ours too
 

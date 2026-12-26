@@ -22,6 +22,9 @@ fn main() -> iced::Result {
         }
     };
     let (core, events) = Core::start(paths, env!("CARGO_PKG_VERSION"));
+    if core.wants_own_machine() {
+        oe_ui::use_direct3d();
+    }
     let _ = CORE.set(core);
     *EVENTS.lock().unwrap_or_else(|p| p.into_inner()) = Some(events);
 

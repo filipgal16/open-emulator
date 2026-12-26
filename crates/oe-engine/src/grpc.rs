@@ -10,9 +10,12 @@
 //! is a few varints and byte strings, which costs less than a code generator, its build step and a
 //! gRPC framework. HTTP/2 itself is `h2`, already in the build for the downloads.
 
+use std::sync::Arc;
+
 use bytes::{Buf, BufMut, Bytes, BytesMut};
 use h2::client::SendRequest;
 use http::Request;
+use oe_win::pictures::Texture;
 
 use crate::{err, Result};
 
@@ -29,27 +32,62 @@ pub enum KeyAction {
     Press = 2,
 }
 
-/// One frame of the guest's display, as RGBA8888 rows.
+/// One frame of the guest's display.
 #[derive(Debug, Clone)]
 pub struct Frame {
     pub width: u32,
     pub height: u32,
-    /// How many bytes after a row the next one begins. In a part cut out of a wider picture that is more than a row has.
-    pub stride: u32,
-    pub rgba: Bytes,
+    pub pixels: Pixels,
     /// The emulator's own frame counter: a gap means frames were dropped on the way.
     pub seq: u32,
+}
+
+/// Where a frame is. It may be a part of something larger.
+#[derive(Debug, Clone)]
+pub enum Pixels {
+    /// RGBA8888 rows. Each begins `stride` bytes after the one before.
+    Memory { rgba: Bytes, stride: u32 },
+    /// On the graphics card, from this column and row of a texture on.
+    Card { texture: Arc<Texture>, x: u32, y: u32 },
 }
 
 impl Frame {
     /// A frame with nothing between its rows.
     pub fn new(width: u32, height: u32, rgba: Bytes, seq: u32) -> Self {
-        Self { width, height, stride: width * 4, rgba, seq }
+        Self { width, height, pixels: Pixels::Memory { rgba, stride: width * 4 }, seq }
     }
 
-    /// Its rows, from the topmost down.
-    pub fn rows(&self) -> impl Iterator<Item = &[u8]> {
-        self.rgba.chunks(self.stride as usize).map(|row| &row[..self.width as usize * 4])
+    /// The whole of a texture.
+    pub fn on_card(texture: Texture, seq: u32) -> Self {
+        let (width, height) = (texture.width, texture.height);
+        Self { width, height, pixels: Pixels::Card { texture: texture.into(), x: 0, y: 0 }, seq }
+    }
+
+    /// Its rows, from the topmost down. This takes a while for one that is on the graphics card, and `None` means that it
+    /// is not there any more.
+    pub fn rows(&self) -> Option<Rows> {
+        let (rgba, stride, start) = match &self.pixels {
+            Pixels::Memory { rgba, stride } => (rgba.clone(), *stride, 0),
+            Pixels::Card { texture, x, y } => (texture.read().ok()?.into(), texture.width * 4, (y * texture.width + x) * 4),
+        };
+        Some(Rows { rgba, stride: stride as usize, start: start as usize, width: self.width as usize * 4, height: self.height as usize })
+    }
+}
+
+/// The rows of a [`Frame`].
+pub struct Rows {
+    rgba: Bytes,
+    stride: usize,
+    /// Where the first one begins.
+    start: usize,
+    /// In bytes.
+    width: usize,
+    height: usize,
+}
+
+impl Rows {
+    pub fn iter(&self) -> impl Iterator<Item = &[u8]> {
+        (0..self.height).map(|y| &self.rgba[self.start + y * self.stride..][..self.width])
     }
 }
 
@@ -466,6 +504,10 @@ fn parse_image(message: &Bytes) -> Option<Frame> {
 mod tests {
     use super::*;
 
+    fn pixels(frame: &Frame) -> Vec<u8> {
+        frame.rows().unwrap().iter().flatten().copied().collect()
+    }
+
     #[test]
     fn messages_encode_as_the_proto_says() {
         // MouseEvent { x: 300, y: 1, buttons: 1 }: field 1 varint 300 is 08 ac 02.
@@ -514,7 +556,7 @@ mod tests {
         assert!(buffer.is_empty());
         let frame = parse_image(&message).expect("a frame");
         assert_eq!((frame.width, frame.height, frame.seq), (2, 1, 42));
-        assert_eq!(&frame.rgba[..], &[1, 2, 3, 255, 4, 5, 6, 255]);
+        assert_eq!(pixels(&frame), [1, 2, 3, 255, 4, 5, 6, 255]);
     }
 
     #[test]
@@ -526,7 +568,7 @@ mod tests {
         put_varint(&mut image, 3);
         image.extend_from_slice(&[9, 8, 7]);
         let frame = parse_image(&image.freeze()).expect("one RGB pixel");
-        assert_eq!(&frame.rgba[..], &[9, 8, 7, 255]);
+        assert_eq!(pixels(&frame), [9, 8, 7, 255]);
 
         let mut short = BytesMut::new();
         put_uint(&mut short, 2, 4);

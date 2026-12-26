@@ -14,7 +14,7 @@ use std::sync::mpsc::{Receiver, RecvTimeoutError, channel};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
-use oe_win::pictures::Viewer;
+use oe_win::pictures::{Pixels, Viewer};
 
 /// A folder with this file in it: the one that `variable` names, or one beside the repository.
 fn folder(variable: &str, beside: &str, file: &str) -> Result<PathBuf, String> {
@@ -223,20 +223,38 @@ fn we_see_what_android_shows() {
     android.wait_for("starting service 'zygote'");
     android.type_line("until [ \"$(getprop sys.boot_completed)\" = 1 ]; do sleep 1; done; echo started-$((40+2))");
     android.wait_for("started-42");
-    android.type_line("am start -a android.settings.SETTINGS");
-
     let mut screen = Viewer::open(&name).unwrap();
+    shows_the_same(&mut android, &mut screen, false);
+    // Not every graphics card and driver can leave the pictures on the card.
+    if screen.card() == 0 {
+        eprintln!("skipped: pictures that stay on the graphics card");
+    } else {
+        screen.want_card(true);
+        shows_the_same(&mut android, &mut screen, true);
+        screen.want_card(false);
+        shows_the_same(&mut android, &mut screen, false);
+    }
+}
+
+/// Opens Android's settings, and compares our picture of them with the one that Android takes of itself.
+fn shows_the_same(android: &mut Android, screen: &mut Viewer, on_card: bool) {
+    android.type_line("am force-stop com.android.settings; am start -a android.settings.SETTINGS");
     let (mut sum, mut letters) = (None, 0);
     // Android goes on starting, so the picture may change between our look and Android's own.
     let same = (0..40).any(|attempt| {
         std::thread::sleep(Duration::from_millis(500));
         if let Some(picture) = screen.next(Duration::ZERO) {
             assert_eq!((picture.width, picture.height), (1080, 1920));
-            let empty = picture.pixels.iter().all(|byte| *byte == picture.pixels[0]);
-            sum = (!empty).then(|| crc32fast::hash(picture.pixels));
+            // Some from before may still come the other way.
+            let (is_there, pixels) = match picture.pixels {
+                Pixels::Memory(pixels) => (!on_card, pixels.to_vec()),
+                Pixels::Card(texture) => (on_card, texture.read().unwrap()),
+            };
+            let empty = pixels.iter().all(|byte| *byte == pixels[0]);
+            sum = (is_there && !empty).then(|| crc32fast::hash(&pixels));
             // Right of the icons in the list there is only text, dark on a light ground. Android's own picture
             // would lack it too if the letters never got to the renderer.
-            let list = picture.pixels.chunks_exact(4).enumerate();
+            let list = pixels.chunks_exact(4).enumerate();
             let list = list.filter(|(point, _)| (180..780).contains(&(point % 1080)) && (700..1800).contains(&(point / 1080)));
             letters = list.filter(|(_, colour)| colour[..3].iter().all(|part| *part < 0x60)).count();
         }
@@ -247,5 +265,6 @@ fn we_see_what_android_shows() {
         android.wait_for(&format!("-{attempt}."));
         android.said.contains(&format!("yes-{attempt}."))
     });
-    assert!(same, "our picture is the one that Android takes of itself, with {letters} points of text\n{}", android.text);
+    let place = if on_card { "on the card" } else { "in memory" };
+    assert!(same, "our picture {place} is the one that Android takes of itself, with {letters} points of text\n{}", android.text);
 }

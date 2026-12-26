@@ -105,6 +105,68 @@ pub mod opengl {
         }
     }
 
+    /// Finds a function of the driver's, or one of those that every Windows has.
+    ///
+    /// # Safety
+    /// This is its type.
+    unsafe fn find<F: Copy>(name: &CStr) -> Option<F> {
+        const { assert!(size_of::<F>() == size_of::<usize>()) };
+        // SAFETY: the names end in a zero. Some drivers have small numbers instead of an address for what they do not
+        // know.
+        unsafe {
+            let windows = GetModuleHandleW(w!("opengl32.dll"));
+            let find = GetProcAddress(windows, c"wglGetProcAddress".as_ptr().cast())?;
+            let find: unsafe extern "system" fn(*const c_char) -> isize = std::mem::transmute(find);
+            let address = Some(find(name.as_ptr())).filter(|address| !(-1..=3).contains(address));
+            let address = address.or_else(|| GetProcAddress(windows, name.as_ptr().cast()).map(|address| address as *const () as isize))?;
+            Some(std::mem::transmute_copy(&address))
+        }
+    }
+
+    macro_rules! driver_functions {
+        ($($name:ident: $known_as:literal($($argument:ty),*) $(-> $result:ty)?;)*) => {
+            /// What it takes to draw into a texture of Direct3D's: `EXT_memory_object_win32`, which tells the card, and
+            /// `WGL_NV_DX_interop2`. Despite the name, all makers have that.
+            pub struct Sharing {
+                $(pub $name: unsafe extern "system" fn($($argument),*) $(-> $result)?,)*
+            }
+
+            impl Sharing {
+                fn find() -> Option<Self> {
+                    // SAFETY: the signatures are the ones that every header declares.
+                    Some(Self { $($name: unsafe { find($known_as)? },)* })
+                }
+            }
+        };
+    }
+
+    driver_functions! {
+        context: c"wglGetCurrentContext"() -> usize;
+        get_integer: c"glGetIntegerv"(u32, *mut i32);
+        get_bytes: c"glGetUnsignedBytevEXT"(u32, *mut u8);
+        get_error: c"glGetError"() -> u32;
+        is_enabled: c"glIsEnabled"(u32) -> u8;
+        enable: c"glEnable"(u32);
+        disable: c"glDisable"(u32);
+        generate_textures: c"glGenTextures"(i32, *mut u32);
+        generate_framebuffers: c"glGenFramebuffers"(i32, *mut u32);
+        bind_framebuffer: c"glBindFramebuffer"(u32, u32);
+        attach_texture: c"glFramebufferTexture2D"(u32, u32, u32, u32, i32);
+        blit: c"glBlitFramebuffer"(i32, i32, i32, i32, i32, i32, i32, i32, u32, u32);
+        cut: c"glScissor"(i32, i32, i32, i32);
+        fill: c"glClearBufferfv"(u32, i32, *const f32);
+        open_device: c"wglDXOpenDeviceNV"(*mut c_void) -> usize;
+        register: c"wglDXRegisterObjectNV"(usize, *mut c_void, u32, u32, u32) -> usize;
+        lock: c"wglDXLockObjectsNV"(usize, i32, *mut usize) -> i32;
+        unlock: c"wglDXUnlockObjectsNV"(usize, i32, *mut usize) -> i32;
+    }
+
+    /// These functions, for a thread that has a context. `None` if this driver lacks one.
+    pub fn sharing() -> Option<&'static Sharing> {
+        static SHARING: OnceLock<Option<Sharing>> = OnceLock::new();
+        SHARING.get_or_init(Sharing::find).as_ref()
+    }
+
     /// What we ask of the graphics card's driver itself, past the library.
     pub struct Driver {
         /// Gives an attribute one value for all corners.

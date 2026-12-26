@@ -16,34 +16,62 @@ use crate::keymap::PRESSURE;
 use crate::macros::{Injector, Turn};
 
 #[cfg(windows)]
-pub use picture::watch;
+pub use picture::{draw_with, leave_the_card, watch};
 
 #[cfg(windows)]
 mod picture {
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
     use std::sync::Mutex;
     use std::time::Duration;
 
     use bytes::{Bytes, BytesMut};
     use oe_engine::grpc::Frame;
-    use oe_win::pictures::Viewer;
+    use oe_win::pictures::{Pixels, Viewer};
 
     /// How long to wait for a picture before looking whether anybody still makes them, or wants them.
     const PATIENCE: Duration = Duration::from_millis(250);
     /// There can be one viewer at a time, and the last one may not have noticed yet that it is to stop.
     static SEAT: Mutex<()> = Mutex::new(());
+    /// The graphics card that our window is drawn with, by Windows' number for it (its LUID), or 0.
+    static CARD: AtomicU64 = AtomicU64::new(0);
+    /// Whether the pictures of this machine could not be shown from there all the same.
+    static HAS_FAILED: AtomicBool = AtomicBool::new(false);
+
+    /// Says which graphics card our window is drawn with. If the machine draws with the same one, its pictures can stay
+    /// there. 0 if they cannot be shown from there.
+    pub fn draw_with(card: u64) {
+        CARD.store(card, Ordering::Release);
+    }
+
+    /// Says that a picture on the card could not be shown. For as long as this machine is watched, they come through
+    /// memory again. Another one may have better luck.
+    pub fn leave_the_card() {
+        HAS_FAILED.store(true, Ordering::Release);
+    }
 
     /// Shows the pictures of the machine with this name until it ends, or until `stop`. False if there are none
     /// to be had. It keeps its thread busy all that time.
     pub fn watch(name: &str, stop: &AtomicBool, opened: impl FnOnce(), show: impl Fn(Frame)) -> bool {
         let _seat = SEAT.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         let Ok(mut viewer) = Viewer::open(name) else { return false };
+        HAS_FAILED.store(false, Ordering::Release);
         opened();
         let mut copies = Copies::default();
         while !stop.load(Ordering::Acquire) {
+            let card = if HAS_FAILED.load(Ordering::Acquire) { 0 } else { CARD.load(Ordering::Acquire) };
+            viewer.want_card(card != 0 && card == viewer.card());
             if let Some(picture) = viewer.next(PATIENCE) {
                 let (width, height, seq) = (picture.width, picture.height, picture.number);
-                show(Frame::new(width, height, copies.of(picture.pixels), seq));
+                match picture.pixels {
+                    Pixels::Memory(pixels) => show(Frame::new(width, height, copies.of(pixels), seq)),
+                    Pixels::Card(texture) if texture.card == card => show(Frame::on_card(texture, seq)),
+                    // The viewer before this one wanted it there.
+                    Pixels::Card(texture) => {
+                        if let Ok(pixels) = texture.read() {
+                            show(Frame::new(width, height, pixels.into(), seq));
+                        }
+                    }
+                }
             } else if !viewer.has_maker() {
                 // Whoever looks at the memory keeps it, and its name, from the next machine.
                 break;
@@ -82,6 +110,10 @@ mod picture {
 
         use super::*;
 
+        fn pixels(frame: &Frame) -> Vec<u8> {
+            frame.rows().unwrap().iter().flatten().copied().collect()
+        }
+
         #[test]
         fn pictures_are_shown_until_the_machine_ends_or_nobody_wants_them() {
             let name = format!("oe-core-test-{}", std::process::id());
@@ -94,18 +126,50 @@ mod picture {
                 let (shown, frames) = channel();
                 let watcher = threads.spawn(|| watch(&name, &stop, || {}, move |frame| shown.send(frame).unwrap()));
                 let frame = frames.recv().unwrap();
-                assert_eq!((frame.width, frame.height, frame.seq, &frame.rgba[..]), (2, 2, 1, &[7; 16][..]));
+                assert_eq!((frame.width, frame.height, frame.seq, pixels(&frame)), (2, 2, 1, vec![7; 16]));
                 stop.store(true, Ordering::Release);
                 assert!(watcher.join().unwrap());
 
                 stop.store(false, Ordering::Release);
                 let (shown, frames) = channel();
                 let watcher = threads.spawn(|| watch(&name, &stop, || {}, move |frame| shown.send(frame).unwrap()));
-                assert_eq!(frames.recv().unwrap().rgba[..], [7; 16], "the next one starts with the same");
+                assert_eq!(pixels(&frames.recv().unwrap()), [7; 16], "the next one starts with the same");
                 drop(maker);
                 assert!(watcher.join().unwrap());
             });
             assert!(Maker::new(&name, 2, 2).is_ok(), "the name is free again");
+        }
+
+        #[test]
+        fn a_machine_is_asked_for_pictures_on_the_card_until_one_cannot_be_shown() {
+            let name = format!("oe-core-card-{}", std::process::id());
+            let stop = AtomicBool::new(false);
+            let maker = Maker::new(&name, 2, 2).unwrap();
+            let canvas = maker.canvas();
+            let until = |wanted| {
+                let start = std::time::Instant::now();
+                while canvas.is_wanted() != wanted {
+                    assert!(start.elapsed() < Duration::from_secs(10), "wanted: {wanted}");
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+            };
+            canvas.offer(5);
+            for _ in 0..2 {
+                std::thread::scope(|threads| {
+                    let watcher = threads.spawn(|| watch(&name, &stop, || {}, |_| {}));
+                    draw_with(5);
+                    until(true);
+                    draw_with(6);
+                    until(false);
+                    draw_with(5);
+                    until(true);
+                    leave_the_card();
+                    until(false);
+                    stop.store(true, Ordering::Release);
+                    assert!(watcher.join().unwrap());
+                });
+                stop.store(false, Ordering::Release);
+            }
         }
 
         #[test]

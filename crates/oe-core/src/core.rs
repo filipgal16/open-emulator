@@ -1295,6 +1295,11 @@ impl Core {
 
     // ── Settings ─────────────────────────────────────────────────────────────────────────────
 
+    /// Whether Android is to run on our own machine from the next start on.
+    pub fn wants_own_machine(&self) -> bool {
+        self.settings.get().own_machine
+    }
+
     pub async fn settings_state(&self) -> SettingsState {
         self.settings_state_with(None).await
     }

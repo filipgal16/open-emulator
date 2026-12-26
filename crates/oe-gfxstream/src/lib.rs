@@ -8,6 +8,7 @@
 mod api;
 mod arrays;
 mod below;
+mod card;
 mod channel;
 mod cpp;
 mod fences;
@@ -31,6 +32,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use api::{Api, Message, Parameter, parameter};
+pub use card::{Canvas, Corners};
 pub use channel::{CHANNEL_SIZE, Channel};
 use cpp::Text;
 pub use hooks::Guest;

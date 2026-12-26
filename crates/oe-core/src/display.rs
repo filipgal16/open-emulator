@@ -39,7 +39,7 @@ use std::time::Duration;
 
 use oe_engine::client::OpenEmuClient;
 use oe_engine::download::MessageHandler;
-use oe_engine::grpc::Frame;
+use oe_engine::grpc::{Frame, Pixels};
 use oe_engine::no_log;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -259,22 +259,31 @@ fn worth_applying(shown: Size, next: Geometry) -> bool {
 }
 
 /// `frame` cut down to `band`, when it is the panel the band is on; otherwise as it came. It is a view
-/// of the same bytes, from the band's first pixel to its last.
+/// of the same bytes, from the band's first pixel to its last, or of the same texture.
 pub fn crop(frame: Frame, band: Band) -> Frame {
-    let stride = frame.stride as usize;
-    let fits = (frame.width, frame.height) == (band.panel.width, band.panel.height) && frame.rgba.len() == stride * frame.height as usize;
+    let fits = (frame.width, frame.height) == (band.panel.width, band.panel.height);
     if !fits || band.is_whole_panel() || band.width == 0 || band.height == 0 {
         return frame;
     }
-    let first = band.y as usize * stride + band.x as usize * 4;
-    let last_row = first + (band.height as usize - 1) * stride;
-    let rgba = frame.rgba.slice(first..last_row + band.width as usize * 4);
-    Frame { width: band.width, height: band.height, rgba, ..frame }
+    let pixels = match &frame.pixels {
+        Pixels::Memory { rgba, stride } => {
+            let row = *stride as usize;
+            let first = band.y as usize * row + band.x as usize * 4;
+            let end = first + (band.height as usize - 1) * row + band.width as usize * 4;
+            if rgba.len() < end {
+                return frame;
+            }
+            Pixels::Memory { rgba: rgba.slice(first..end), stride: *stride }
+        }
+        Pixels::Card { texture, x, y } => Pixels::Card { texture: texture.clone(), x: x + band.x, y: y + band.y },
+    };
+    Frame { width: band.width, height: band.height, pixels, seq: frame.seq }
 }
 
 /// `frame` as a PNG file, without its alpha: a screen is not see-through.
 pub fn to_png(frame: &Frame) -> Option<Vec<u8>> {
-    let pixels = frame.rows().flat_map(|row| row.chunks_exact(4));
+    let rows = frame.rows()?;
+    let pixels = rows.iter().flat_map(|row| row.chunks_exact(4));
     let rgb: Vec<u8> = pixels.flat_map(|pixel| [pixel[0], pixel[1], pixel[2]]).collect();
     let mut file = Vec::new();
     let mut encoder = png::Encoder::new(&mut file, frame.width, frame.height);
@@ -868,7 +877,8 @@ mod tests {
 
     /// The pixel at `x`, `y` of a frame made by [`frame`]: its own column and row.
     fn pixel(frame: &Frame, x: u32, y: u32) -> (u8, u8) {
-        let row = frame.rows().nth(y as usize).unwrap();
+        let rows = frame.rows().unwrap();
+        let row = rows.iter().nth(y as usize).unwrap();
         (row[x as usize * 4], row[x as usize * 4 + 1])
     }
 
@@ -876,12 +886,12 @@ mod tests {
     fn a_frame_is_cut_down_to_the_band() {
         let panel = size(8, 8);
         let wide = crop(frame(8, 8), Band { panel, x: 0, y: 2, width: 8, height: 4 });
-        assert_eq!((wide.width, wide.height, wide.rows().count(), wide.seq), (8, 4, 4, 7));
+        assert_eq!((wide.width, wide.height, wide.rows().unwrap().iter().count(), wide.seq), (8, 4, 4, 7));
         assert_eq!(pixel(&wide, 0, 0), (0, 2), "its first row is the band's");
 
         let tall = crop(frame(8, 8), Band { panel, x: 3, y: 0, width: 2, height: 8 });
-        assert_eq!((tall.width, tall.height, tall.rows().count()), (2, 8, 8));
-        assert!(tall.rows().all(|row| row.len() == 2 * 4), "the last one too");
+        assert_eq!((tall.width, tall.height, tall.rows().unwrap().iter().count()), (2, 8, 8));
+        assert!(tall.rows().unwrap().iter().all(|row| row.len() == 2 * 4), "the last one too");
         assert_eq!((pixel(&tall, 1, 5), pixel(&tall, 1, 7)), ((4, 5), (4, 7)));
     }
 

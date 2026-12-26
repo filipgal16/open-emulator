@@ -1,13 +1,14 @@
 //! Google's `gfxstream` as the machine's renderer.
 
+use std::ffi::c_void;
 use std::fs::File;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
 
-use oe_gfxstream::{Error, Library, Screen};
-use oe_win::pictures::Maker;
+use oe_gfxstream::{Canvas, Corners, Error, Library, Screen};
+use oe_win::pictures::{self, Maker};
 
 use crate::goldfish::{CHANNEL_SIZE, Channel, Guest, Renderer};
 use crate::memory::Pages;
@@ -97,6 +98,41 @@ impl Screen for Shared {
 
     fn show(&mut self) {
         self.0.finish();
+    }
+
+    fn canvas(&mut self) -> Box<dyn Canvas> {
+        Box::new(OnCard(self.0.canvas()))
+    }
+
+    fn show_copy(&mut self, place: usize) -> bool {
+        self.0.finish_texture(place)
+    }
+}
+
+struct OnCard(pictures::Canvas);
+
+impl Canvas for OnCard {
+    fn offer(&self, card: u64) {
+        if card == 0 {
+            note!("pictures do not stay on the graphics card");
+        }
+        self.0.offer(card);
+    }
+
+    fn is_wanted(&self) -> bool {
+        self.0.is_wanted()
+    }
+
+    fn open(&mut self) -> Option<[*mut c_void; 2]> {
+        self.0.open().map_err(|error| note!("Direct3D 11 does not work: {error}")).ok()
+    }
+
+    fn corners(&self) -> Option<Corners> {
+        self.0.corners().map_err(|error| note!("Direct3D 11 does not say what it sees: {error}")).ok()
+    }
+
+    fn copy(&mut self) -> Option<usize> {
+        self.0.copy()
     }
 }
 

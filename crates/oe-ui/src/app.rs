@@ -1161,6 +1161,7 @@ impl App {
             Message::RestartApp => {
                 self.core.stop_mirror();
                 self.core.release_guest_window();
+                crate::direct3d::leave_no_trace();
                 if let Some(installer) = self.core.update_ready_installer() {
                     let _ = oe_core::update::run_installer(&installer);
                 } else if let Ok(exe) = std::env::current_exe() {

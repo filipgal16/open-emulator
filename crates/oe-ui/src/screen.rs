@@ -53,8 +53,10 @@ impl Picture {
 
     fn image(&self) -> &image::Handle {
         self.image.get_or_init(|| {
-            let rows: Vec<&[u8]> = self.frame.iter().flat_map(Frame::rows).collect();
-            image::Handle::from_rgba(self.width, self.height, rows.concat())
+            let rows = self.frame.as_ref().and_then(Frame::rows);
+            let rgba = rows.map(|rows| rows.iter().collect::<Vec<_>>().concat());
+            let black = || vec![0; self.width as usize * self.height as usize * 4];
+            image::Handle::from_rgba(self.width, self.height, rgba.unwrap_or_else(black))
         })
     }
 

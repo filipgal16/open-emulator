@@ -16,6 +16,6 @@ async fn main() {
         .await
         .expect("no answer in 20 s")
         .expect("screenshot");
-    std::fs::write(out, &frame.rgba).expect("write");
+    std::fs::write(out, frame.rows().expect("a picture").iter().collect::<Vec<_>>().concat()).expect("write");
     println!("{} {}", frame.width, frame.height);
 }
