@@ -367,6 +367,7 @@ fn a_busy_machine_goes_on_after_it_was_saved() {
 
     let mut said = Vec::new();
     let mut starts = Vec::new();
+    let mut worst = (Duration::ZERO, String::new());
     for round in 0..rounds {
         let begin = Instant::now();
         let mut running = start(&kernel, Some(&ramdisk_file), "quiet", &["--data", &data, "--control", &name]);
@@ -410,6 +411,9 @@ fn a_busy_machine_goes_on_after_it_was_saved() {
         let end = String::from_utf8_lossy(&said[said.len().saturating_sub(2000)..]).into_owned();
         assert!(code == Some(0) && errors.contains("it is saved"), "round {round}: {code:?}\n{errors}\n{end}");
         assert_eq!(errors.contains("it goes on"), round > 0, "round {round}: {errors}");
+        if round > 0 && starts[starts.len() - 1] > worst.0 {
+            worst = (starts[starts.len() - 1], format!("round {round}:\n{errors}"));
+        }
         // Long enough to tell whether the guest's clock stood still.
         std::thread::sleep(Duration::from_secs(if round == 1 { 2 } else { 0 }));
     }
@@ -433,5 +437,5 @@ fn a_busy_machine_goes_on_after_it_was_saved() {
     starts.remove(0);
     starts.sort();
     println!("{rounds} rounds, up to {count}, {} s of the guest's time", time / 1_000_000_000);
-    println!("goes on after {:?}, at worst {:?}", starts[starts.len() / 2], starts[starts.len() - 1]);
+    println!("goes on after {:?}, at worst {:?} in {}", starts[starts.len() / 2], worst.0, worst.1);
 }
