@@ -4,7 +4,7 @@
 use iced::keyboard::{self, Modifiers};
 use iced::Task;
 use oe_core::device::EmuPhase;
-use oe_core::keymap::{Control, KeyBind, KeyMaps, Point, StickKeys};
+use oe_core::keymap::{Act, Control, KeyBind, KeyMapFile, KeyMaps, Point, StickKeys};
 use oe_core::macros::{is_hotkey, Macros};
 use oe_store::app_library::pretty_label;
 
@@ -31,6 +31,18 @@ pub enum MapMessage {
     Move(usize, Point),
     Delete(usize),
     AddJoystick(StickKeys),
+    AddAim,
+    /// A key for the new spot that cannot be pressed for it.
+    UseKey(&'static str),
+    Act(usize, Act),
+    /// This app's keys into a file, or a file's keys here.
+    Save,
+    Load,
+    Loaded(Result<KeyMapFile, String>),
+    Told(Option<String>),
+    /// The keys of another app, for this one.
+    CopyFrom(String),
+    Undo,
     Resize(usize, f32),
     Clear,
     Record,
@@ -55,11 +67,15 @@ pub struct MappingUi {
     /// Where a new key is going, until its key is pressed.
     pub pending: Option<Point>,
     pub confirm_clear: bool,
+    /// The keys an app had before all of them were changed at once.
+    pub before: Option<(String, Vec<Control>)>,
     /// A word about the last thing that could not be done.
     pub note: Option<String>,
     pub macros: Macros,
     pub recording: bool,
     pub playing: Option<String>,
+    /// A macro that the next click on its button deletes.
+    pub confirm_macro: Option<String>,
     /// A macro waiting for its key.
     pub binding: Option<String>,
 }
@@ -73,6 +89,21 @@ impl MappingUi {
     /// The app on the screen as a person would call it.
     pub fn app_name(&self) -> Option<String> {
         self.foreground.as_deref().map(pretty_label)
+    }
+
+    /// The other apps that have keys, by package and name.
+    pub fn others(&self) -> impl Iterator<Item = (&str, String)> {
+        self.maps.apps.keys().filter(|package| Some(*package) != self.foreground.as_ref()).map(|package| (package.as_str(), pretty_label(package)))
+    }
+
+    /// Whether the mouse has a place where it looks around.
+    pub fn has_aim(&self) -> bool {
+        self.controls().iter().any(|control| matches!(control, Control::Aim { .. }))
+    }
+
+    /// Whether a change of all of this app's keys can be taken back.
+    pub fn can_undo(&self) -> bool {
+        self.before.as_ref().is_some_and(|(package, _)| Some(package) == self.foreground.as_ref())
     }
 
     /// Whether the map is doing anything now: on, with keys for the app on the screen.
@@ -93,7 +124,7 @@ impl MappingUi {
 /// Alt shortcuts that stay the app's whatever is mapped: the tabs, Account, Start/Stop, Back, and
 /// key mapping on and off.
 fn is_app_shortcut(code: &str, modifiers: Modifiers) -> bool {
-    modifiers.alt() && matches!(code, "Digit1" | "Digit2" | "Digit3" | "Digit4" | "KeyA" | "KeyS" | "KeyK" | "ArrowLeft")
+    modifiers.alt() && matches!(code, "Digit1" | "Digit2" | "Digit3" | "Digit4" | "KeyA" | "KeyS" | "KeyP" | "KeyK" | "KeyH" | "KeyR" | "ArrowLeft")
 }
 
 impl App {
@@ -108,12 +139,54 @@ impl App {
         });
     }
 
+    /// Puts `new` in the place of all of this app's keys. [`MapMessage::Undo`] brings them back.
+    fn replace_controls(&mut self, new: Vec<Control>) {
+        let Some(package) = self.mapping.foreground.clone() else { return };
+        self.mapping.before = Some((package, self.mapping.controls().to_vec()));
+        self.mapping.selected = None;
+        self.mapping.pending = None;
+        self.controls_mut(|controls| *controls = new);
+    }
+
+    /// Adds a control and picks it, unless one of its keys does something already.
+    fn add_control(&mut self, control: Control) {
+        if self.mapping.foreground.is_none() {
+            self.mapping.note = Some("Open the app to map on the device first.".to_owned());
+            return;
+        }
+        if let Some(why) = control.keys().iter().find_map(|key| self.mapping.taken(&key.code, None)) {
+            self.mapping.note = Some(why);
+            return;
+        }
+        self.controls_mut(|controls| controls.push(control));
+        self.mapping.pending = None;
+        self.mapping.selected = self.mapping.controls().len().checked_sub(1);
+        self.mapping.note = None;
+    }
+
+    /// A button of the mouse or the gamepad, or a turn of the wheel, which are keys to a map. True
+    /// when the editor or the map took it.
+    pub(crate) fn mapping_button(&mut self, code: &'static str) -> bool {
+        if !self.visible() || self.device.phase != EmuPhase::Running {
+            return false;
+        }
+        if self.mapping.panel == Some(Panel::Keys) {
+            let wanted = self.mapping.pending.is_some() || self.mapping.selected.is_some();
+            if wanted {
+                self.editor_key(code);
+            }
+            return wanted;
+        }
+        self.core.key_event(code, true)
+    }
+
     fn close_panel(&mut self) {
         self.mapping.panel = None;
         self.mapping.pending = None;
         self.mapping.selected = None;
         self.mapping.binding = None;
         self.mapping.confirm_clear = false;
+        self.mapping.confirm_macro = None;
         self.mapping.note = None;
     }
 
@@ -135,6 +208,10 @@ impl App {
         }
         if is_app_shortcut(code, modifiers) {
             return None;
+        }
+        if code == "Escape" && self.core.is_aiming() {
+            self.core.stop_aiming();
+            return Some(Task::none());
         }
         if code == "Escape" {
             if self.mapping.pending.take().is_some() || self.mapping.binding.take().is_some() || self.mapping.selected.take().is_some() {
@@ -178,13 +255,7 @@ impl App {
     fn editor_key(&mut self, code: &str) {
         self.mapping.note = None;
         if let Some(at) = self.mapping.pending {
-            if let Some(why) = self.mapping.taken(code, None) {
-                self.mapping.note = Some(why);
-                return;
-            }
-            let key = KeyBind::new(code, &keys::label(code));
-            self.controls_mut(|controls| controls.push(Control::Tap { key, at }));
-            self.mapping.pending = None;
+            self.add_control(Control::tap(KeyBind::new(code, &keys::label(code)), at));
             return;
         }
         let Some(index) = self.mapping.selected else { return };
@@ -300,18 +371,79 @@ impl App {
                 Task::none()
             }
             MapMessage::AddJoystick(kind) => {
-                if self.mapping.foreground.is_none() {
-                    self.mapping.note = Some("Open the app to map on the device first.".to_owned());
-                    return Task::none();
-                }
-                let stick = Control::joystick(Point::new(0.22, 0.75), kind);
-                if let Some(why) = stick.keys().iter().find_map(|key| self.mapping.taken(&key.code, None)) {
-                    self.mapping.note = Some(why);
-                    return Task::none();
-                }
-                self.controls_mut(|controls| controls.push(stick));
-                self.mapping.selected = Some(self.mapping.controls().len().saturating_sub(1));
+                self.add_control(Control::joystick(Point::new(0.22, 0.75), kind));
+                Task::none()
+            }
+            MapMessage::AddAim => {
+                self.add_control(Control::Aim { key: KeyBind::new("Backquote", &keys::label("Backquote")), at: Point::new(0.68, 0.45), speed: 1.0 });
+                Task::none()
+            }
+            MapMessage::UseKey(code) => {
+                self.editor_key(code);
+                Task::none()
+            }
+            MapMessage::Act(index, act) => {
+                self.controls_mut(|controls| {
+                    if let Some(control) = controls.get_mut(index) {
+                        *control = control.acting(act);
+                    }
+                });
+                Task::none()
+            }
+            MapMessage::Save => {
+                let Some(app) = self.mapping.foreground.clone() else { return Task::none() };
+                let file = KeyMapFile { app, controls: self.mapping.controls().to_vec() };
+                let name = format!("{} keys.json", self.mapping.app_name().unwrap_or_default());
+                Task::perform(
+                    async move {
+                        let picked = rfd::AsyncFileDialog::new().set_file_name(&name).add_filter("Key map", &["json"]).save_file().await?;
+                        let text = serde_json::to_string_pretty(&file).ok()?;
+                        Some(match picked.write(text.as_bytes()).await {
+                            Ok(()) => "Saved. The file works on any PC with open-emulator.".to_owned(),
+                            Err(error) => format!("Could not save it: {error}"),
+                        })
+                    },
+                    |told| Message::Mapping(MapMessage::Told(told)),
+                )
+            }
+            MapMessage::Load => Task::perform(
+                async {
+                    let picked = rfd::AsyncFileDialog::new().add_filter("Key map", &["json"]).pick_file().await?;
+                    let path = picked.path().to_owned();
+                    let small = std::fs::metadata(&path).is_ok_and(|file| file.len() < 1 << 20);
+                    let text = if small { std::fs::read_to_string(&path).ok() } else { None };
+                    Some(text.and_then(|text| KeyMapFile::read(&text)).ok_or_else(|| "There are no keys in that file that open-emulator can read.".to_owned()))
+                },
+                |read| Message::Mapping(read.map_or(MapMessage::Told(None), MapMessage::Loaded)),
+            ),
+            MapMessage::Loaded(Ok(file)) => {
                 self.mapping.note = None;
+                if Some(&file.app) != self.mapping.foreground.as_ref() && !file.app.is_empty() {
+                    self.mapping.note = Some(format!("These keys were made for {}. Drag them to where they belong here.", pretty_label(&file.app)));
+                }
+                self.replace_controls(file.controls);
+                Task::none()
+            }
+            MapMessage::Loaded(Err(why)) => {
+                self.mapping.note = Some(why);
+                Task::none()
+            }
+            MapMessage::Told(told) => {
+                self.mapping.note = told;
+                Task::none()
+            }
+            MapMessage::CopyFrom(package) => {
+                let controls = self.mapping.maps.controls(Some(&package)).to_vec();
+                self.mapping.note = None;
+                self.replace_controls(controls);
+                Task::none()
+            }
+            MapMessage::Undo => {
+                if self.mapping.can_undo() && let Some((_, controls)) = self.mapping.before.take() {
+                    self.mapping.selected = None;
+                    self.mapping.note = None;
+                    self.controls_mut(|now| *now = controls);
+                }
                 Task::none()
             }
             MapMessage::Resize(index, factor) => {
@@ -328,9 +460,7 @@ impl App {
                     return Task::none();
                 }
                 self.mapping.confirm_clear = false;
-                self.mapping.selected = None;
-                self.mapping.pending = None;
-                self.controls_mut(Vec::clear);
+                self.replace_controls(Vec::new());
                 Task::none()
             }
             MapMessage::Record => {
@@ -381,7 +511,12 @@ impl App {
                 self.mapping.macros = self.core.macro_update(&id, |recorded| recorded.hotkey = None);
                 Task::none()
             }
+            MapMessage::DeleteMacro(id) if self.mapping.confirm_macro.as_ref() != Some(&id) => {
+                self.mapping.confirm_macro = Some(id);
+                Task::none()
+            }
             MapMessage::DeleteMacro(id) => {
+                self.mapping.confirm_macro = None;
                 self.mapping.macros = self.core.macro_delete(&id);
                 Task::none()
             }

@@ -36,6 +36,7 @@ pub enum Icon {
     Trash,
     Plus,
     Minus,
+    More,
 }
 
 impl Icon {
@@ -85,6 +86,7 @@ impl Icon {
             Icon::Trash => r#"<path d="M3 6h18"/><path d="M19 6v14c0 1-1 2-2 2H7c-1 0-2-1-2-2V6"/><path d="M8 6V4c0-1 1-2 2-2h4c1 0 2 1 2 2v2"/>"#,
             Icon::Plus => r#"<path d="M5 12h14"/><path d="M12 5v14"/>"#,
             Icon::Minus => r#"<path d="M5 12h14"/>"#,
+            Icon::More => r#"<circle cx="12" cy="12" r="1"/><circle cx="19" cy="12" r="1"/><circle cx="5" cy="12" r="1"/>"#,
         }
     }
 

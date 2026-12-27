@@ -52,6 +52,9 @@ pub struct NativeSetupContext {
     /// [`DOWNLOAD_STOPPED`]. Unpacking and building do not listen. They are over in a minute, and
     /// halfway they leave a mess.
     pub stop_download: Arc<watch::Sender<u64>>,
+    /// Whether setup may turn hardware acceleration on by itself, for which Windows asks the user
+    /// for permission.
+    pub may_turn_on_acceleration: Arc<dyn Fn() -> bool + Send + Sync>,
 }
 
 /// What the step says after a download was stopped. What has arrived is kept.
@@ -59,7 +62,7 @@ pub const DOWNLOAD_STOPPED: &str = "The download was stopped. The next one goes 
 
 pub fn build_native_steps(context: NativeSetupContext) -> Vec<Step> {
     let context = Arc::new(context);
-    vec![acceleration_step(), sdk_step(context.clone()), provisioned_step(context)]
+    vec![acceleration_step(context.may_turn_on_acceleration.clone()), sdk_step(context.clone()), provisioned_step(context)]
 }
 
 /// What the ROM is told about the guest, from the facts the engine itself will start with.
@@ -85,7 +88,7 @@ async fn reboot_pending() -> bool {
     }
 }
 
-fn acceleration_step() -> Step {
+fn acceleration_step(may_turn_on: Arc<dyn Fn() -> bool + Send + Sync>) -> Step {
     Step {
         id: "acceleration",
         label: "Hardware acceleration",
@@ -95,20 +98,21 @@ fn acceleration_step() -> Step {
         blocking: false,
         working: Some("Turning on the Windows Hypervisor Platform. Windows will ask for permission."),
         defer_fix: false,
+        may_fix_warning: Some(may_turn_on),
         check: Arc::new(|| {
             Box::pin(async {
                 let state = detect_acceleration().await;
                 if state.available {
                     return Ok(CheckResult::pass(state.detail));
                 }
-                // A staged feature reports success and does nothing until a restart; saying so at
-                // the point of failure is the difference between a dead end and a fix.
+                // Windows waits for a restart, because of this feature or of something else, an
+                // update of its own say. Turning anything on before that is of no use.
                 if state.fixable && reboot_pending().await {
                     return Ok(CheckResult::warn(
-                        "Windows needs a restart to finish enabling acceleration. Restart, then reopen open-emulator.",
+                        "Windows is waiting for a restart. Restart it, then reopen open-emulator: hardware acceleration is looked for again.",
                     ));
                 }
-                Ok(CheckResult::warn(state.detail))
+                Ok(if state.fixable { CheckResult::fixable(state.detail) } else { CheckResult::warn(state.detail) })
             })
         }),
         fix: Some(Arc::new(|on_log: LogHandler| {
@@ -142,6 +146,7 @@ fn sdk_step(context: Arc<NativeSetupContext>) -> Step {
         blocking: true,
         working: Some("Downloading Android. This is the long one, and it only happens once."),
         defer_fix: false,
+        may_fix_warning: None,
         check: Arc::new(move || {
             let context = for_check.clone();
             Box::pin(async move { sdk_check(&context).await })
@@ -170,6 +175,10 @@ async fn sdk_check(context: &NativeSetupContext) -> Result<CheckResult> {
     let have_emulator = layout.emulator.exists() && layout.adb.exists();
     let have_image = system_image_path(layout, &current.image_tag, current.api_level).exists();
 
+    if !(have_emulator && have_image) && detect_acceleration().await.detail == oe_engine::acceleration::ARM {
+        // Gigabytes of something that would hardly move.
+        return Ok(CheckResult::fail(oe_engine::acceleration::ARM));
+    }
     if have_emulator && have_image {
         let Some(recipe) = recipe else { return Ok(CheckResult::pass("Downloaded")) };
         // Any build passes. An outdated one is rebuilt by the engine at the next start, the one
@@ -199,6 +208,9 @@ async fn sdk_check(context: &NativeSetupContext) -> Result<CheckResult> {
 }
 
 async fn sdk_fix(context: &NativeSetupContext, on_log: LogHandler) -> Result<()> {
+    if detect_acceleration().await.detail == oe_engine::acceleration::ARM {
+        return Err(err!("{}", oe_engine::acceleration::ARM));
+    }
     let current = (context.profile)()?;
     let recipe = recipe_for_profile(&current)?;
     let layout = &context.layout;
@@ -302,6 +314,7 @@ fn provisioned_step(context: Arc<NativeSetupContext>) -> Step {
         // Out of the auto-run entirely: the wizard hands the user into the app the moment the
         // download is banked, and the core starts this one-time cold boot in the background.
         defer_fix: true,
+        may_fix_warning: None,
         working: Some("Starting Android for the first time and saving a snapshot, so later launches are quick."),
         check: Arc::new(move || {
             let context = for_check.clone();
@@ -383,6 +396,7 @@ mod tests {
             on_licenses: Arc::new(|_| {}),
             agreed: Arc::default(),
             stop_download: Arc::default(),
+            may_turn_on_acceleration: Arc::new(|| false),
         })
     }
 
@@ -473,6 +487,7 @@ mod tests {
             on_licenses: Arc::new(|_| {}),
             agreed: Arc::default(),
             stop_download: stop.clone(),
+            may_turn_on_acceleration: Arc::new(|| false),
         });
         // One asked for earlier, with nothing to stop, does not stop the next download.
         stop.send_modify(|times| *times += 1);
@@ -522,6 +537,7 @@ mod tests {
             },
             agreed: Arc::default(),
             stop_download: Arc::default(),
+            may_turn_on_acceleration: Arc::new(|| false),
         };
         let question = |text: &str| (text.to_owned(), vec!["Android Emulator".to_owned()]);
         let (first, log) = (plan("first words"), no_log());

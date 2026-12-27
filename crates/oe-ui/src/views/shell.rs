@@ -4,7 +4,7 @@
 //! The version menu lies over the page. Pushing the page down, as it did, gave Android a display of
 //! another shape for as long as the menu was open, and whatever ran in it was laid out again.
 
-use iced::widget::{button, column, container, mouse_area, opaque, row, space, text, tooltip, Column, Stack};
+use iced::widget::{button, column, container, mouse_area, opaque, row, space, text, toggler, tooltip, Column, Stack};
 use iced::{Alignment, Color, Element, Length};
 use oe_core::device::EmuPhase;
 use oe_core::update::UpdatePhase;
@@ -51,6 +51,27 @@ pub fn view(app: &App) -> Element<'_, Message> {
     container(body).width(Length::Fill).height(Length::Fill).style(theme::fill(t.bg)).into()
 }
 
+/// What to do with Android as the window closes, over everything.
+pub(super) fn closing(app: &App) -> Element<'_, Message> {
+    let t = app.tokens;
+    let with = |stop| Some(Message::CloseWith { stop, always: app.close_always });
+    let card = column![
+        text("Android is still running").size(theme::TEXT_XL).font(theme::SEMIBOLD).color(t.text),
+        super::body(t, "Stop it, and it saves itself and comes back where you left it. Kept running, it goes on without a window: apps keep playing sound and using memory, and it is here again when you open open-emulator."),
+        toggler(app.close_always).label("Do the same every time").size(18).text_size(theme::TEXT_SM).on_toggle(Message::CloseAlways),
+        row![
+            action(t, "Stop Android and close", Kind::Primary, with(true)),
+            action(t, "Keep it running", Kind::Secondary, with(false)),
+            action(t, "Cancel", Kind::Ghost, Some(Message::StayOpen)),
+        ]
+        .spacing(8)
+        .align_y(Alignment::Center),
+    ]
+    .spacing(16);
+    let card = opaque(container(card).padding(22).max_width(520).style(theme::menu(t)));
+    opaque(mouse_area(container(card).center(Length::Fill).style(theme::scrim(t))).on_press(Message::StayOpen))
+}
+
 fn hairline(app: &App) -> Element<'_, Message> {
     container(space().height(1)).width(Length::Fill).style(theme::rule(app.tokens)).into()
 }
@@ -74,13 +95,20 @@ fn strip(app: &App) -> Element<'_, Message> {
     let (mark, words, link): (Option<Color>, String, Option<(&str, Message)>) = if app.mapping.recording {
         (Some(t.danger), "Recording a macro: what you do on the screen goes into it.".to_owned(), Some(("Stop", Message::Mapping(MapMessage::StopRecording))))
     } else if let Some(toast) = &app.toast {
-        (None, toast.clone(), None)
+        (None, toast.clone(), app.toast_link.clone())
     } else if app.update.phase == UpdatePhase::Ready {
         (None, format!("open-emulator {latest} is downloaded and ready."), Some(("Restart to update", Message::UpdateInstall)))
-    } else if app.update.phase == UpdatePhase::Available {
-        (None, format!("open-emulator {latest} is out."), Some(("Download it", Message::UpdateDownload)))
+    } else if app.update.phase == UpdatePhase::Downloading {
+        (None, format!("Downloading open-emulator {latest}: {}%.", app.update.percent.unwrap_or(0)), None)
     } else if let Some(error) = &device.error {
         (Some(t.danger), error.clone(), (!device.busy).then_some(("Try again", Message::DeviceStart)))
+    } else if let Some(room) = device.low_room {
+        let gb = room as f64 / f64::from(1 << 30);
+        (Some(t.warn), format!("Only {gb:.1} GB is free on the drive with Android. When it is full, apps lose what they save."), None)
+    } else if app.update.phase == UpdatePhase::Available {
+        (None, format!("open-emulator {latest} is out."), Some(("Download it", Message::UpdateDownload)))
+    } else if app.update.phase == UpdatePhase::Error {
+        (Some(t.warn), app.update.message.clone().unwrap_or_else(|| "Updating failed.".into()), Some(("Try again", Message::UpdateCheck)))
     } else {
         match device.phase {
             EmuPhase::Running if device.boot_completed => {
@@ -105,11 +133,21 @@ fn strip(app: &App) -> Element<'_, Message> {
     if let Some(color) = mark {
         line = line.push(dot(color));
     }
-    line = line.push(text(words).size(theme::TEXT_SM).font(theme::MEDIUM).color(t.text));
+    line = line.push(text(shortened(words)).size(theme::TEXT_SM).font(theme::MEDIUM).color(t.text));
     if let Some((label, message)) = link {
         line = line.push(more(t, label, Some(message)));
     }
     container(line).padding([5, 16]).height(32).center_x(Length::Fill).center_y(32).style(theme::strip(t)).into()
+}
+
+/// What fits into the strip in the smallest window, with its button.
+const STRIP: usize = 110;
+
+fn shortened(words: String) -> String {
+    match words.char_indices().nth(STRIP) {
+        Some((end, _)) => format!("{}…", words[..end].trim_end()),
+        None => words,
+    }
 }
 
 const WORKSPACE_KEYS: [&str; 4] = ["1", "2", "3", "4"];
@@ -154,12 +192,18 @@ fn navbar(app: &App) -> Element<'_, Message> {
 
     let running = device.phase == EmuPhase::Running;
     let power: Element<'_, Message> = match (device.busy, running) {
+        (true, _) if device.phase == EmuPhase::Starting => action(t, "Cancel", Kind::Secondary, Some(Message::DeviceStop)),
         (true, _) => action(t, "Working…", Kind::Secondary, None),
         (false, true) => action(t, "Stop", Kind::Secondary, Some(Message::DeviceStop)),
         (false, false) if !device.provisioned => go(t, "Prepare device", Some(Message::DevicePrepare)),
         (false, false) => go(t, "Start", Some(Message::DeviceStart)),
     };
-    let power = tip(t, power, if running { "Stop the device" } else { "Start the device" }, &["Alt", "S"], tooltip::Position::Bottom);
+    let hint = match device.phase {
+        EmuPhase::Running => "Stop the device",
+        EmuPhase::Starting if device.busy => "Give up this start",
+        _ => "Start the device",
+    };
+    let power = tip(t, power, hint, &["Alt", "S"], tooltip::Position::Bottom);
 
     let bar = row![brand, space().width(28), links, space().width(Length::Fill), account, power].spacing(8).align_y(Alignment::Center);
     container(container(bar).max_width(theme::CONTENT_WIDTH).width(Length::Fill))
@@ -230,16 +274,16 @@ fn tool_rail(app: &App) -> Element<'_, Message> {
     let mapping = &app.mapping;
     let rail = column![
         tool(Icon::Back, "Back", &["Alt", "←"], when_live(Message::Press("KEYCODE_BACK"))),
-        tool(Icon::Home, "Home", &[], when_live(Message::Press("KEYCODE_HOME"))),
-        tool(Icon::Recents, "Recents", &[], when_live(Message::Press("KEYCODE_APP_SWITCH"))),
+        tool(Icon::Home, "Home", &["Alt", "H"], when_live(Message::Press("KEYCODE_HOME"))),
+        tool(Icon::Recents, "Recents", &["Alt", "R"], when_live(Message::Press("KEYCODE_APP_SWITCH"))),
         space().height(12),
         if app.theater {
             tool(Icon::FullscreenExit, "Exit fullscreen", &["Esc"], Some(Message::ToggleTheater))
         } else {
-            tool(Icon::Fullscreen, "Fullscreen", &[], Some(Message::ToggleTheater))
+            tool(Icon::Fullscreen, "Fullscreen", &["F11"], Some(Message::ToggleTheater))
         },
         tool(Icon::Rotate, "Rotate", &[], when_live(Message::Rotate)),
-        tool(Icon::Screenshot, "Screenshot", &[], when_live(Message::Screenshot)),
+        tool(Icon::Screenshot, "Screenshot", &["Alt", "P"], when_live(Message::Screenshot)),
         space().height(12),
         tool_lit(
             Icon::Keyboard,

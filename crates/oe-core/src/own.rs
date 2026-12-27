@@ -228,18 +228,7 @@ impl Injector for OwnInput {
     }
 
     fn key(&self, name: String) -> BoxFuture<'_, bool> {
-        Box::pin(async move {
-            // The machine's keyboard is a phone's, and has none of these.
-            let code = match name.as_str() {
-                "Home" => "KEYCODE_MOVE_HOME",
-                "End" => "KEYCODE_MOVE_END",
-                "Delete" => "KEYCODE_FORWARD_DEL",
-                "PageUp" => "KEYCODE_PAGE_UP",
-                "PageDown" => "KEYCODE_PAGE_DOWN",
-                _ => return self.say(format!("key {name}")).await,
-            };
-            self.adb.key(code).await
-        })
+        Box::pin(self.say(format!("key {name}")))
     }
 
     fn text(&self, text: String) -> BoxFuture<'_, bool> {
@@ -248,6 +237,18 @@ impl Injector for OwnInput {
 
     fn button(&self, code: String) -> BoxFuture<'_, bool> {
         Box::pin(async move {
+            // What a PC's keyboard does, which is there at once. Asked over adb it takes a moment.
+            let with_control = match code.as_str() {
+                "KEYCODE_COPY" => Some("c"),
+                "KEYCODE_CUT" => Some("x"),
+                "KEYCODE_PASTE" => Some("v"),
+                "KEYCODE_CTRL_LEFT KEYCODE_A" => Some("a"),
+                "KEYCODE_CTRL_LEFT KEYCODE_Z" => Some("z"),
+                _ => None,
+            };
+            if let Some(letter) = with_control {
+                return self.say(format!("key Control+{letter}")).await;
+            }
             match grpc_key_name(&code) {
                 Some(name) => self.say(format!("key {name}")).await,
                 None => self.adb.key(&code).await,
@@ -314,8 +315,13 @@ async fn roll<F: Future<Output = bool>>(mut turns: UnboundedReceiver<Roll>, fing
             }
             continue;
         }
-        let (x, y) = down.unwrap_or(last.at);
         let mut works = true;
+        let (x, y) = down.unwrap_or_else(|| {
+            // With room to drag in: from the very edge it would only be put down and lifted, a tap each time.
+            let room = last.start + LEAST;
+            let y = if left > 0 { last.at.1.min(last.bottom - room) } else { last.at.1.max(last.top + room) };
+            (last.at.0, y.clamp(last.top, last.bottom))
+        });
         if down.is_none() {
             works = finger(x, y, true).await;
             (down, moved, dragging) = (Some((x, y)), Instant::now(), false);
@@ -327,6 +333,10 @@ async fn roll<F: Future<Output = bool>>(mut turns: UnboundedReceiver<Roll>, fing
                 // At the edge: begin again.
                 works = finger(x, y, false).await;
                 down = None;
+                if !dragging {
+                    // No room at all.
+                    left = 0;
+                }
             } else {
                 works = finger(x, to, true).await;
                 if dragging {
@@ -413,6 +423,25 @@ mod tests {
             }
         }
         assert_eq!((dragged, drags), (1200 + 3 * 30, 3));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_turn_at_the_edge_drags_and_comes_to_an_end() {
+        for (way, y) in [(100, 940), (100, 925), (-100, 60), (-100, 75), (400, 940)] {
+            let (wheel, places) = start();
+            wheel.send(Roll { at: (300, y), ..turn(way) }).unwrap();
+            tokio::time::sleep(Duration::from_secs(20)).await;
+            let places = std::mem::take(&mut *places.lock().unwrap());
+            assert!(!places.last().unwrap().2, "lifted");
+            assert!(places.last().unwrap().0 < 2_000, "{way} from {y}: {} places", places.len());
+            let drags: Vec<_> = places.split(|(_, _, down)| !down).filter(|drag| !drag.is_empty()).collect();
+            assert!(drags.iter().all(|drag| (drag[0].1 - drag.last().unwrap().1).abs() >= LEAST), "no taps: {places:?}");
+        }
+        // On a screen too low for a drag, nothing goes on for ever either.
+        let (wheel, places) = start();
+        wheel.send(Roll { top: 60, bottom: 60, at: (300, 60), ..turn(100) }).unwrap();
+        tokio::time::sleep(Duration::from_secs(20)).await;
+        assert_eq!(places.lock().unwrap().len(), 2);
     }
 
     #[tokio::test(start_paused = true)]

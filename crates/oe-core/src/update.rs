@@ -180,6 +180,18 @@ pub fn is_installed_copy() -> bool {
         .is_some_and(|uninstaller| uninstaller.is_file())
 }
 
+/// Deletes the installers of updates already made, but not `wanted`, nor what has arrived of it. One
+/// that still runs stays until the next time.
+fn delete_installers(folder: &Path, wanted: &str) {
+    for file in std::fs::read_dir(folder).into_iter().flatten().flatten() {
+        let name = file.file_name().to_string_lossy().into_owned();
+        let installer = name.starts_with("open-emulator-Setup-") && name.contains(".exe");
+        if installer && (wanted.is_empty() || !name.starts_with(wanted)) {
+            let _ = std::fs::remove_file(file.path());
+        }
+    }
+}
+
 fn base64_to_hex(text: &str) -> Option<String> {
     let value = |c: u8| -> Option<u32> {
         Some(u32::from(match c {
@@ -287,6 +299,7 @@ impl UpdateService {
             Ok(release) => {
                 let current = self.get().current_version;
                 let newer = compare_versions(&release.version, &current) == Ordering::Greater;
+                delete_installers(&feed.dir, if newer { &release.path } else { "" });
                 let now = (self.now)();
                 self.set(|state| {
                     state.phase = if newer { UpdatePhase::Available } else { UpdatePhase::UpToDate };
@@ -322,6 +335,7 @@ impl UpdateService {
         let url = format!("{}/download/v{}/{}", feed.releases, release.version, release.path);
         let target = feed.dir.join(&release.path);
         let _ = std::fs::create_dir_all(&feed.dir);
+        delete_installers(&feed.dir, &release.path);
         let sink = self.on_change.clone();
         let state = Arc::new(Mutex::new(self.get()));
         let progress: ProgressSink = Arc::new(move |done, total| {
@@ -369,12 +383,15 @@ pub fn schedule_checks(service: Arc<UpdateService>) -> tokio::task::JoinHandle<(
     })
 }
 
-/// Starts the downloaded installer silently, to replace this copy once it has exited, and to
-/// start the new one afterwards (`--force-run`, the flag the Electron updater passed too). The
-/// installer asks a running copy to close; the caller quits straight after anyway.
-pub fn run_installer(installer: &Path) -> Result<()> {
+/// Starts the downloaded installer silently, to replace this copy once it has exited, and with
+/// `reopen` to start the new one afterwards (`--force-run`, the flag the Electron updater passed
+/// too). The installer asks a running copy to close; the caller quits straight after anyway.
+pub fn run_installer(installer: &Path, reopen: bool) -> Result<()> {
     let mut command = std::process::Command::new(installer);
-    command.args(["/S", "--force-run"]);
+    command.arg("/S");
+    if reopen {
+        command.arg("--force-run");
+    }
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;

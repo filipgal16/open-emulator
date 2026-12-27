@@ -46,7 +46,17 @@ pub fn label(code: &str) -> String {
         };
         return format!("Num {rest}");
     }
+    if let Some(button) = oe_core::gamepad::label(code) {
+        return button.to_owned();
+    }
     match code {
+        "MouseLeft" => "LMB",
+        "MouseRight" => "RMB",
+        "MouseMiddle" => "MMB",
+        "MouseBack" => "Mouse 4",
+        "MouseForward" => "Mouse 5",
+        "WheelUp" => "Wheel ↑",
+        "WheelDown" => "Wheel ↓",
         "ArrowUp" => "↑",
         "ArrowDown" => "↓",
         "ArrowLeft" => "←",
@@ -92,5 +102,7 @@ mod tests {
         assert_eq!(label("NumpadAdd"), "Num +");
         assert_eq!(label("F5"), "F5");
         assert_eq!(label("Space"), "Space");
+        assert_eq!(label("MouseRight"), "RMB");
+        assert_eq!(label("PadA"), "Pad A");
     }
 }

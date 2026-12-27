@@ -202,6 +202,20 @@ fn is_upright(size: Size) -> bool {
     size.height > size.width
 }
 
+impl Size {
+    /// The same shape, with no more than `edge` pixels across the shorter side.
+    pub fn no_sharper_than(self, edge: Option<u32>) -> Size {
+        let shorter = self.width.min(self.height);
+        match edge {
+            Some(edge) if shorter > edge => {
+                let scaled = |side: u32| (u64::from(side) * u64::from(edge) / u64::from(shorter)) as u32;
+                Size { width: scaled(self.width), height: scaled(self.height) }
+            }
+            _ => self,
+        }
+    }
+}
+
 /// The shape Android's display takes in a pane of `viewport`: the pane's own, or the other one if it has
 /// to be `upright`, or lying.
 fn shape(viewport: Size, upright: Option<bool>) -> Size {
@@ -836,6 +850,8 @@ mod tests {
     #[test]
     fn a_landscape_pane_gets_a_landscape_display_as_wide_as_the_panel_at_the_same_smallest_width() {
         // Measured: a 1300x834 pane, on the 1280 square that stands in for a 720x1280 phone.
+        assert_eq!(size(2560, 1440).no_sharper_than(Some(720)), size(1280, 720));
+        assert_eq!((size(600, 1440).no_sharper_than(Some(720)), size(2560, 1440).no_sharper_than(None)), (size(600, 1440), size(2560, 1440)));
         let display = resolve_display(size(1300, 834), PANEL, 427);
         assert_eq!((display.width, display.height), (1280, 820), "the pane's shape, no larger than the panel");
         let dp = |g: Geometry| f64::from(g.width.min(g.height)) * 160.0 / f64::from(g.density);

@@ -7,7 +7,8 @@ use iced::mouse;
 use iced::widget::canvas::{self, Frame, Path, Stroke, Text};
 use iced::widget::{button, column, container, row, scrollable, space, text, text_input, toggler, Column};
 use iced::{Alignment, Color, Element, Length, Pixels, Rectangle, Renderer, Theme};
-use oe_core::keymap::{Control, Point, StickKeys};
+use oe_core::keymap::{Act, Control, Point, StickKeys};
+use oe_core::keymap::FIRE;
 use oe_core::macros::Macro;
 
 use super::{action, chip, icon_action, quiet};
@@ -72,7 +73,7 @@ impl KeyOverlay<'_> {
             .filter_map(|(index, control)| {
                 let distance = Self::on_screen(control.anchor(), screen).distance(at);
                 let reach = match control {
-                    Control::Tap { .. } => BADGE + 4.0,
+                    Control::Tap { .. } | Control::Swipe { .. } | Control::Aim { .. } => BADGE + 4.0,
                     Control::Joystick { radius, .. } => Self::stick_radius(*radius, screen).max(BADGE),
                 };
                 (distance <= reach).then_some((index, distance))
@@ -96,12 +97,13 @@ fn label(frame: &mut Frame, at: iced::Point, content: &str, color: Color, size: 
 }
 
 fn badge(frame: &mut Frame, center: iced::Point, content: &str, fill: Color, ring: Color, ink: Color, strong: bool) {
+    let content: String = content.chars().take(9).collect();
     let length = content.chars().count() as f32;
     let radius = (BADGE + (length - 2.0).max(0.0) * 3.5).min(30.0);
     let circle = Path::circle(center, radius);
     frame.fill(&circle, fill);
     frame.stroke(&circle, Stroke::default().with_color(ring).with_width(if strong { 3.0 } else { 1.5 }));
-    label(frame, center, content, ink, if length > 3.0 { 11.0 } else { 13.0 });
+    label(frame, center, &content, ink, if length > 3.0 { 11.0 } else { 13.0 });
 }
 
 impl canvas::Program<Message> for KeyOverlay<'_> {
@@ -150,7 +152,8 @@ impl canvas::Program<Message> for KeyOverlay<'_> {
     fn draw(&self, state: &Drag, renderer: &Renderer, _theme: &Theme, bounds: Rectangle, _cursor: mouse::Cursor) -> Vec<canvas::Geometry> {
         let mut frame = Frame::new(renderer, bounds.size());
         let screen = self.screen(bounds);
-        let accent = self.tokens.accent;
+        // The badges are dark in both looks, so what stands out on them is the same as well.
+        let accent = theme::DARK.accent;
         // Lighter while playing, so they sit over the game without hiding it; firmer while editing.
         // Blending is linear, so a dark fill needs a high alpha to stay dark over a white screen
         // and keep its white letter readable there.
@@ -171,7 +174,36 @@ impl canvas::Program<Message> for KeyOverlay<'_> {
             let chosen = self.selected == Some(index);
             let ring = if chosen { accent } else { edge };
             match control {
-                Control::Tap { key, .. } => badge(&mut frame, center, &key.label, fill, ring, ink, chosen),
+                Control::Tap { key, per_second, .. } => {
+                    if per_second.is_some() {
+                        // One ring more: it taps again and again.
+                        frame.stroke(&Path::circle(center, BADGE + 5.0), Stroke::default().with_color(ring).with_width(1.0));
+                    }
+                    badge(&mut frame, center, &key.label, fill, ring, ink, chosen);
+                }
+                Control::Swipe { key, by, .. } => {
+                    let short = screen.width.min(screen.height);
+                    let end = iced::Point::new(center.x + by.0 * short, center.y + by.1 * short);
+                    let line = Stroke::default().with_color(ring).with_width(if chosen { 3.0 } else { 2.0 });
+                    frame.stroke(&Path::line(center, end), line);
+                    let length = by.0.hypot(by.1).max(0.001);
+                    let (x, y) = (by.0 / length, by.1 / length);
+                    for side in [-1.0, 1.0] {
+                        // The arrow's head, a step back and to a side.
+                        let back = iced::Point::new(end.x - 9.0 * x - 6.0 * side * y, end.y - 9.0 * y + 6.0 * side * x);
+                        frame.stroke(&Path::line(end, back), line);
+                    }
+                    badge(&mut frame, center, &key.label, fill, ring, ink, chosen);
+                }
+                Control::Aim { key, .. } => {
+                    let line = Stroke::default().with_color(ring).with_width(if chosen { 3.0 } else { 1.5 });
+                    frame.stroke(&Path::circle(center, BADGE + 12.0), line);
+                    for (x, y) in [(1.0, 0.0), (-1.0, 0.0), (0.0, 1.0), (0.0, -1.0)] {
+                        let from = |far: f32| iced::Point::new(center.x + x * far, center.y + y * far);
+                        frame.stroke(&Path::line(from(BADGE + 6.0), from(BADGE + 18.0)), line);
+                    }
+                    badge(&mut frame, center, &key.label, fill, ring, ink, chosen);
+                }
                 Control::Joystick { up, left, down, right, radius, .. } => {
                     let reach = Self::stick_radius(*radius, screen);
                     let circle = Path::circle(center, reach);
@@ -249,9 +281,9 @@ fn keys_panel(app: &App) -> Column<'_, Message> {
     page = page.push(toggler(m.maps.enabled).label("Use key mapping (Alt+K)").size(18).text_size(theme::TEXT_SM).on_toggle(|on| map(MapMessage::SetEnabled(on))));
     page = page.push(toggler(m.maps.show_on_screen).label("Show keys on the screen").size(18).text_size(theme::TEXT_SM).on_toggle(|on| map(MapMessage::SetShown(on))));
     let hint = if m.pending.is_some() {
-        "Now press the key for that spot. Esc cancels."
+        "Now press the key for that spot, or a button of the mouse or a gamepad. Esc cancels."
     } else if m.selected.is_some() {
-        "Press another key to change it, or Delete to remove it. Drag it to move it."
+        "Press another key or button to change it, or Delete to remove it. Drag it to move it."
     } else {
         "Click the screen where a button is, then press the key for it. Drag a key to move it."
     };
@@ -259,20 +291,38 @@ fn keys_panel(app: &App) -> Column<'_, Message> {
     if let Some(note) = &m.note {
         page = page.push(text(note.clone()).size(theme::TEXT_SM).color(t.warn));
     }
+    if m.pending.is_some() && m.has_aim() {
+        page = page.push(chip(t, None, "Left mouse button, while the mouse aims", false, Some(map(MapMessage::UseKey(FIRE)))));
+    }
+    let controls = m.controls();
+    if let Some((index, control)) = m.selected.and_then(|index| Some((index, controls.get(index)?))) {
+        page = page.push(choices(t, index, control));
+    }
     page = page.push(
         row![
             action(t, "+ WASD stick", Kind::Secondary, Some(map(MapMessage::AddJoystick(StickKeys::Wasd)))),
             action(t, "+ Arrow stick", Kind::Secondary, Some(map(MapMessage::AddJoystick(StickKeys::Arrows)))),
+            (!m.has_aim()).then(|| action(t, "+ Mouse aim", Kind::Secondary, Some(map(MapMessage::AddAim)))),
         ]
-        .spacing(8),
+        .spacing(8)
+        .wrap(),
     );
-    let controls = m.controls();
     if controls.is_empty() {
         page = page.push(quiet(t, "No keys for this app yet.".to_owned()));
+        let mut others = row![].spacing(6);
+        for (package, name) in m.others().take(6) {
+            others = others.push(action(t, name, Kind::Secondary, m.foreground.is_some().then(|| map(MapMessage::CopyFrom(package.to_owned())))));
+        }
+        if m.others().next().is_some() {
+            page = page.push(quiet(t, "Begin with the keys of:".to_owned())).push(others.wrap());
+        }
     }
     for (index, control) in controls.iter().enumerate() {
         let (keys, kind) = match control {
-            Control::Tap { key, .. } => (key.label.clone(), "Tap"),
+            Control::Tap { key, per_second: None, .. } => (key.label.clone(), "Tap"),
+            Control::Tap { key, .. } => (key.label.clone(), "Taps again and again"),
+            Control::Swipe { key, .. } => (key.label.clone(), "Swipe"),
+            Control::Aim { key, .. } => (key.label.clone(), "Mouse aim"),
             Control::Joystick { up, left, down, right, .. } => (format!("{} {} {} {}", up.label, left.label, down.label, right.label), "Joystick"),
         };
         let pick = button(row![keycap(t, keys), text(kind).size(theme::TEXT_SM).color(t.text_dim)].spacing(8).align_y(Alignment::Center))
@@ -280,7 +330,7 @@ fn keys_panel(app: &App) -> Column<'_, Message> {
             .style(theme::button_style(t, Kind::Nav(m.selected == Some(index))))
             .on_press(map(MapMessage::Select(Some(index))));
         let mut line = row![pick, space().width(Length::Fill)].spacing(2).align_y(Alignment::Center);
-        if let Control::Joystick { .. } = control {
+        if !matches!(control, Control::Tap { .. }) {
             line = line.push(icon_button(t, Icon::Minus, map(MapMessage::Resize(index, 0.85)))).push(icon_button(t, Icon::Plus, map(MapMessage::Resize(index, 1.15))));
         }
         page = page.push(line.push(icon_button(t, Icon::Trash, map(MapMessage::Delete(index)))));
@@ -293,11 +343,45 @@ fn keys_panel(app: &App) -> Column<'_, Message> {
                 if m.confirm_clear { Kind::Danger } else { Kind::Ghost },
                 (!controls.is_empty()).then_some(map(MapMessage::Clear))
             ),
+            m.can_undo().then(|| action(t, "Undo", Kind::Ghost, Some(map(MapMessage::Undo)))),
             space().width(Length::Fill),
             action(t, "Done", Kind::Primary, Some(map(MapMessage::ClosePanel))),
         ]
         .align_y(Alignment::Center),
     )
+    .push(
+        row![
+            action(t, "Save to a file", Kind::Ghost, (!controls.is_empty()).then_some(map(MapMessage::Save))),
+            action(t, "Load from a file", Kind::Ghost, m.foreground.is_some().then_some(map(MapMessage::Load))),
+        ]
+        .spacing(4),
+    )
+}
+
+/// What the picked key can do at its place, or what to know about it.
+fn choices<'a>(t: Tokens, index: usize, control: &Control) -> Element<'a, Message> {
+    let Some(now) = control.act() else {
+        let words = match control {
+            Control::Aim { .. } => {
+                "Its key takes the mouse: moving it then looks around here, the way a finger would. The same key, or Esc, gives it back. Plus makes it faster. The right stick of a gamepad looks around here too, once one of the gamepad's buttons is in this map."
+            }
+            _ => "The left stick of a gamepad pushes it too, once one of the gamepad's buttons is in this map.",
+        };
+        return quiet(t, words);
+    };
+    let mut acts = row![].spacing(6);
+    for (label, act) in [
+        ("Tap", Act::Tap),
+        ("5 a second", Act::Repeat(5)),
+        ("10 a second", Act::Repeat(10)),
+        ("Swipe ↑", Act::Swipe(0.0, -1.0)),
+        ("Swipe ↓", Act::Swipe(0.0, 1.0)),
+        ("Swipe ←", Act::Swipe(-1.0, 0.0)),
+        ("Swipe →", Act::Swipe(1.0, 0.0)),
+    ] {
+        acts = acts.push(chip(t, None, label, now == act, Some(map(MapMessage::Act(index, act)))));
+    }
+    acts.wrap().vertical_spacing(6).into()
 }
 
 fn macros_panel(app: &App) -> Column<'_, Message> {
@@ -351,13 +435,18 @@ fn macro_card<'a>(app: &'a App, recorded: &'a Macro) -> Element<'a, Message> {
         (Some(key), false) => row![keycap(t, key.label.clone()), icon_button(t, Icon::X, map(MapMessage::Unbind(id.clone())))].spacing(4).align_y(Alignment::Center).into(),
         (None, false) => action(t, "Set key", Kind::Ghost, Some(map(MapMessage::BindHotkey(id.clone())))),
     };
+    let delete = if m.confirm_macro.as_deref() == Some(recorded.id.as_str()) {
+        action(t, "Delete it", Kind::Danger, Some(map(MapMessage::DeleteMacro(id.clone()))))
+    } else {
+        icon_button(t, Icon::Trash, map(MapMessage::DeleteMacro(id.clone())))
+    };
     container(
         column![
             name,
             text(facts).size(theme::TEXT_XS).color(t.faint),
             play,
             repeats,
-            row![text("Key").size(theme::TEXT_XS).color(t.faint), key, space().width(Length::Fill), icon_button(t, Icon::Trash, map(MapMessage::DeleteMacro(id.clone())))]
+            row![text("Key").size(theme::TEXT_XS).color(t.faint), key, space().width(Length::Fill), delete]
                 .spacing(8)
                 .align_y(Alignment::Center),
         ]

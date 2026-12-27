@@ -87,6 +87,10 @@ pub fn view(app: &App) -> Element<'_, Message> {
     if let Some(message) = &app.account.message {
         page = page.push(body(t, message.clone()));
     }
-    page = page.push(action(t, "Sign out of this app", Kind::Danger, Some(Message::SignOut)));
+    page = page.push(action(
+        t,
+        if app.account.confirm_sign_out { "Click again to forget your name, address and password here" } else { "Sign out of this app" },
+        Kind::Danger, Some(Message::SignOut),
+    ));
     scrollable(container(page).padding([32, 24]).center_x(Length::Fill)).height(Length::Fill).into()
 }

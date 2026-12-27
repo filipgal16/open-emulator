@@ -8,7 +8,7 @@ use oe_engine::profiles::ProfileId;
 
 use super::{action, go, quiet};
 use crate::app::{App, Message};
-use crate::icons::{icon, neon_mark, Icon};
+use crate::icons::{icon, Icon};
 use crate::theme::{self, Kind};
 
 pub fn view(app: &App) -> Element<'_, Message> {
@@ -69,11 +69,9 @@ pub fn view(app: &App) -> Element<'_, Message> {
     .spacing(14)
     .max_width(520);
 
-    if let Some((done, total)) = setup.progress.filter(|_| setup.running) {
-        if total > 0 {
-            card = card.push(progress_bar(0.0..=total as f32, done as f32).girth(6));
-            card = card.push(quiet(t, format!("{} of {}", oe_store::types::format_bytes(done), oe_store::types::format_bytes(total))));
-        }
+    if let Some((done, total)) = setup.progress.filter(|(_, total)| setup.running && *total > 0) {
+        card = card.push(progress_bar(0.0..=total as f32, done as f32).girth(6));
+        card = card.push(quiet(t, format!("{} of {}", oe_store::types::format_bytes(done), oe_store::types::format_bytes(total))));
     }
     card = card.push(container(steps).padding(16).width(Length::Fill).style(theme::panel(t)));
 
@@ -89,8 +87,17 @@ pub fn view(app: &App) -> Element<'_, Message> {
     if failed || (setup.running && setup.progress.is_some()) {
         buttons = buttons.push(way_out(app));
     }
+    if failed && !setup.running {
+        buttons = buttons.push(match app.settings.moving {
+            Some(percent) => action(t, format!("Moving… {percent}%"), Kind::Ghost, None),
+            None => action(t, "Change folder", Kind::Ghost, Some(Message::ChooseFolder)),
+        });
+    }
     buttons = buttons.push(action(t, if setup.show_details { "Hide details" } else { "Details" }, Kind::Ghost, Some(Message::SetupDetails)));
     card = card.push(buttons);
+    if let Some(why) = not_moved(app) {
+        card = card.push(why);
+    }
 
     if setup.show_details {
         let log = setup.log.iter().rev().take(200).rev().fold(Column::new().spacing(2), |column, line| {
@@ -123,10 +130,36 @@ fn google_licenses(app: &App) -> Column<'_, Message> {
             .size(theme::TEXT_LG)
             .color(t.muted),
         container(scrollable(words).height(300).spacing(12)).padding(16).width(Length::Fill).style(theme::panel(t)),
-        row![go(t, "Agree and download", Some(Message::AgreeToLicenses)), way_out(app)].spacing(8).align_y(Alignment::Center),
+        row![go(t, "Agree and download", Some(Message::AgreeToLicenses)), way_out(app), super::keys(t, &["Alt", "Enter"]), quiet(t, "agrees too")]
+            .spacing(8)
+            .align_y(Alignment::Center),
     ]
     .spacing(14)
     .max_width(520)
+}
+
+/// Where the download goes, how much room is there, and the way to send it elsewhere.
+fn folder(app: &App) -> Element<'_, Message> {
+    let t = app.tokens;
+    let place = app.core.download_folder().display();
+    let words = match app.setup.free {
+        Some(free) => format!("Everything goes to {place}, with {} free.", oe_store::types::format_bytes(free)),
+        None => format!("Everything goes to {place}."),
+    };
+    let change = match app.settings.moving {
+        Some(percent) => super::more(t, format!("Moving… {percent}%"), None),
+        None => super::more(t, "Change folder", Some(Message::ChooseFolder)),
+    };
+    let place = row![text(words).size(theme::TEXT_SM).color(t.faint).wrapping(text::Wrapping::WordOrGlyph).width(Length::Fill), change]
+        .spacing(12)
+        .align_y(Alignment::Center);
+    column![place].push(not_moved(app)).spacing(8).into()
+}
+
+/// Why the folder that was chosen last is not the one in use.
+fn not_moved(app: &App) -> Option<Element<'_, Message>> {
+    let why = app.settings.state.as_ref()?.last_message.as_ref().filter(|_| app.settings.moving.is_none())?;
+    Some(text(why).size(theme::TEXT_SM).color(app.tokens.warn).wrapping(text::Wrapping::WordOrGlyph).into())
 }
 
 /// Returns to the version in use before another was asked for, or, with none, to the question.
@@ -153,8 +186,10 @@ fn choose_android(app: &App, picked: ProfileId) -> Column<'_, Message> {
         if profile == ProfileId::Openemu {
             name = name.push(text("Recommended").size(theme::TEXT_XS).font(theme::MEDIUM).color(t.accent));
         }
+        let games = if profile.spec().arm_apps { ("Runs most games", t.ok) } else { ("Few games: those for ARM phones only do not run", t.muted) };
         let cost = if size == 0 { "Already on this PC".to_owned() } else { format!("{} to download", oe_store::types::format_bytes(size)) };
         let mut facts = row![text(cost).size(theme::TEXT_XS).color(t.muted)].spacing(10);
+        facts = facts.push(text(games.0).size(theme::TEXT_XS).color(games.1));
         if spec.proprietary {
             facts = facts.push(text("Includes Google software: personal use").size(theme::TEXT_XS).color(t.warn));
         }
@@ -194,6 +229,7 @@ fn choose_android(app: &App, picked: ProfileId) -> Column<'_, Message> {
             .align_y(Alignment::Center),
         text(title).size(theme::DISPLAY).font(theme::HEADLINE).color(t.text),
         text(note).size(theme::TEXT_LG).color(t.muted),
+        folder(app),
         container(options).padding(6).width(Length::Fill).style(theme::panel(t)),
         buttons,
     ]
@@ -201,18 +237,8 @@ fn choose_android(app: &App, picked: ProfileId) -> Column<'_, Message> {
     .max_width(520)
 }
 
-/// The device screen's hero layout: the words and steps at the left, the neon mark floating at the
-/// right.
+/// The device screen's layout, with these words.
 fn hero<'a>(app: &'a App, card: Column<'a, Message>) -> Element<'a, Message> {
     let t = app.tokens;
-    let split = row![
-        container(card).width(Length::FillPortion(11)),
-        container(neon_mark(280.0, t.dark)).center_x(Length::FillPortion(9)),
-    ]
-    .spacing(32)
-    .align_y(Alignment::Center);
-    container(container(split).max_width(theme::CONTENT_WIDTH).width(Length::Fill).padding([0, 56]))
-        .center(Length::Fill)
-        .style(theme::fill(t.bg))
-        .into()
+    container(super::hero(t, card, 280.0)).style(theme::fill(t.bg)).into()
 }

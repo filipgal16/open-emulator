@@ -3,13 +3,12 @@
 
 use iced::widget::{canvas, column, container, mouse_area, row, space, text, Row, Stack};
 use iced::{Alignment, Element, Length};
-use oe_core::device::{DeviceState, EmuPhase};
+use oe_core::device::{CLOSED, DeviceState, EmuPhase};
 
 use super::controls::{self, KeyOverlay};
 use super::{action, go, megabytes};
 use crate::app::{App, Message};
 use crate::mapping::Panel;
-use crate::icons::neon_mark;
 use crate::probe::probe;
 use crate::screen::screen;
 use crate::theme::{self, Kind, Tokens};
@@ -42,6 +41,7 @@ fn kind(device: &DeviceState) -> Idle {
 fn headline(kind: Idle, device: &DeviceState) -> &'static str {
     match kind {
         Idle::Checking => "Looking for your device.",
+        Idle::Idle if device.error.as_ref().is_some_and(|error| error.starts_with(CLOSED)) => "Android closed by itself.",
         Idle::Idle if device.error.is_some() => "Android couldn’t start.",
         Idle::Idle => "Your Android phone, right on this PC.",
         Idle::Starting if device.provisioned => "Starting Android.",
@@ -92,6 +92,8 @@ pub fn view(app: &App) -> Element<'_, Message> {
                 .on_move(Message::PointerMoved)
                 .on_press(Message::PointerDown)
                 .on_release(Message::PointerUp)
+                .on_exit(Message::PointerLeft)
+                .interaction(if app.aiming() { iced::mouse::Interaction::Hidden } else { iced::mouse::Interaction::None })
                 .on_scroll(|delta| Message::Wheel(match delta {
                     iced::mouse::ScrollDelta::Lines { y, .. } => y,
                     iced::mouse::ScrollDelta::Pixels { y, .. } => y / 40.0,
@@ -116,6 +118,10 @@ pub fn view(app: &App) -> Element<'_, Message> {
                 };
                 layers = layers.push(canvas(keys).width(Length::Fill).height(Length::Fill));
             }
+        }
+        if let Some(rate) = app.rate.filter(|_| showing && app.shows_rate()) {
+            let words = text(format!("{rate} fps")).size(theme::TEXT_XS).font(theme::MONO).color(t.text_dim);
+            layers = layers.push(container(container(words).padding([3, 8]).style(theme::tooltip(t))).padding(8));
         }
     }
     match app.mapping.panel {
@@ -146,16 +152,8 @@ fn facts<'a>(t: Tokens, app: &'a App) -> Element<'a, Message> {
     line.wrap().vertical_spacing(6).into()
 }
 
-/// Graphite's hero: a text stack holding about half the width, and the neon mark floating in the
-/// open space at the right.
 fn hero<'a>(t: Tokens, left: iced::widget::Column<'a, Message>) -> Element<'a, Message> {
-    let split = row![
-        container(left.max_width(500)).width(Length::FillPortion(11)),
-        container(neon_mark(300.0, t.dark)).center_x(Length::FillPortion(9)),
-    ]
-    .spacing(32)
-    .align_y(Alignment::Center);
-    container(container(split).max_width(theme::CONTENT_WIDTH).width(Length::Fill).padding([0, 56])).center(Length::Fill).into()
+    super::hero(t, left.max_width(500), 300.0)
 }
 
 fn placeholder<'a>(t: Tokens, app: &'a App) -> Element<'a, Message> {
@@ -175,6 +173,10 @@ fn placeholder<'a>(t: Tokens, app: &'a App) -> Element<'a, Message> {
 
     if let Some(error) = &device.error {
         left = left.push(text(error.clone()).size(theme::TEXT_SM).color(t.danger));
+        left = left.push(super::more(t, "What happened, in full", Some(Message::Open(app.core.log_path().display().to_string()))));
+    }
+    if matches!(kind, Idle::Idle | Idle::Starting | Idle::Booting) {
+        left = left.push(super::acceleration(app));
     }
     match kind {
         Idle::Idle => {

@@ -28,6 +28,8 @@ pub struct DeviceState {
     pub snapshot: bool,
     /// Whether it is on our own machine, which has no window, not on Google's emulator.
     pub own_machine: bool,
+    /// Set while Android runs from a drive with hardly any room left: this many bytes.
+    pub low_room: Option<u64>,
     /// True while a start, stop or prepare is in flight: the UI disables its buttons on this.
     pub busy: bool,
     /// Set when the last action failed, so the UI can say what went wrong.
@@ -46,10 +48,42 @@ impl Default for DeviceState {
             provisioned: false,
             snapshot: false,
             own_machine: false,
+            low_room: None,
             busy: false,
             error: None,
         }
     }
+}
+
+/// How the message about an Android that ended without being asked to begins.
+pub const CLOSED: &str = "Android closed by itself: ";
+
+/// What went wrong with a start, for somebody who has never heard of any of its parts: what it
+/// means, and what to do about it. The log has the engine's own words.
+pub fn explain(error: &str) -> String {
+    let lower = error.to_lowercase();
+    let says = |words: &[&str]| words.iter().any(|word| lower.contains(word));
+    let plain = if says(&["system image is not downloaded", "emulator not installed"]) {
+        "This Android version is not all on this PC. Pick it again under Android at the top, and the rest is downloaded."
+    } else if says(&["not enough space", "no space left", "disk is full", "disk full", "os error 112"]) {
+        "The drive that Android is on is full. Make some room on it, or move Android to another drive in Settings."
+    } else if says(&["paging file", "os error 1455", "out of memory", "not enough memory", "insufficient system resources", "os error 1450", "os error 8)"]) {
+        "This PC has not enough free memory for Android now. Close some programs, or give Android less memory in Settings."
+    } else if says(&["did not finish booting", "no adb device appeared"]) {
+        "Android did not come up in time. Try again; if it happens every time, restart this PC, or choose Restart Android."
+    } else if says(&["is already running but does not answer"]) {
+        "Android is running already, but it does not answer. Stop it, then start it again."
+    } else if says(&["refused to boot"]) {
+        "Android would not start. Restart this PC and try again."
+    } else {
+        let why = error.split_once("the emulator closed before ").map(|(_, rest)| rest.split_once(": ").map_or("", |(_, why)| why).trim_end_matches('.'));
+        return match why {
+            Some("") => "Android closed while it was starting. Try again, or choose Restart Android if it happens every time.".to_owned(),
+            Some(why) => format!("Android closed while it was starting: {why}. Try again, or choose Restart Android if it happens every time."),
+            None => error.to_owned(),
+        };
+    };
+    plain.to_owned()
 }
 
 /// What a status report said. A line that is absent leaves its field unknown rather than
@@ -64,6 +98,8 @@ pub struct StatusReport {
     pub boot_completed: bool,
     pub snapshot: Option<bool>,
     pub own_machine: bool,
+    /// Why it is not running any more, if it ended by itself.
+    pub ended: Option<String>,
     pub provisioned: bool,
 }
 
@@ -90,6 +126,7 @@ pub fn parse_status(lines: &[String]) -> StatusReport {
         boot_completed: get("boot_completed") == Some("1"),
         snapshot: get("snapshot").filter(|s| !s.is_empty()).map(|s| s.contains("present=yes")),
         own_machine: get("machine") == Some("own"),
+        ended: get("ended").map(str::to_owned),
         provisioned: get("provisioned_at").is_some(),
         ..StatusReport::default()
     };
@@ -193,6 +230,18 @@ impl DevicePrefsStore {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_failed_start_is_explained_and_an_unknown_reason_is_passed_on() {
+        assert!(super::explain("the open-emulator (Android 11) system image is not downloaded yet").contains("downloaded"));
+        assert!(super::explain("could not build it: There is not enough space on the disk. (os error 112)").contains("drive"));
+        assert_eq!(
+            super::explain("the emulator closed before Android started: this PC's graphics card has no driver"),
+            "Android closed while it was starting: this PC's graphics card has no driver. Try again, or choose Restart Android if it happens every time."
+        );
+        assert!(super::explain("the emulator closed before Android started").starts_with("Android closed while it was starting. "));
+        assert_eq!(super::explain("something else"), "something else");
+    }
+
     use super::*;
 
     fn lines(text: &[&str]) -> Vec<String> {

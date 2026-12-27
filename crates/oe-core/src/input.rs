@@ -16,7 +16,7 @@ use oe_engine::grpc::TouchPoint;
 use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver, UnboundedSender};
 use tokio::sync::oneshot;
 
-use crate::keymap::Point;
+use crate::keymap::{Point, MOVING_FINGERS};
 use crate::macros::{Injector, Input, Macro, Recorder, Turn};
 
 /// Fingers held down are sent again this often: the emulator lifts one nobody updated for 120 s.
@@ -235,7 +235,8 @@ async fn execute(
     };
     if let Action::Touch(touches) = &send {
         // A finger that only just landed stays down a moment longer before it lifts.
-        let lift_at = touches.iter().filter(|touch| touch.pressure == 0).filter_map(|touch| landed.get(&touch.id)).map(|since| *since + MIN_PRESS).max();
+        let taps = touches.iter().filter(|touch| touch.pressure == 0 && !MOVING_FINGERS.contains(&touch.id));
+        let lift_at = taps.filter_map(|touch| landed.get(&touch.id)).map(|since| *since + MIN_PRESS).max();
         if let Some(at) = lift_at {
             tokio::time::sleep_until(at).await;
         }

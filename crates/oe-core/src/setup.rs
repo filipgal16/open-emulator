@@ -17,20 +17,27 @@ pub struct CheckResult {
     pub pass: bool,
     /// A failure that is not one: the step works, just not as well as it could.
     pub warn: bool,
+    /// Whether the step's fix would do something about the warning.
+    pub fixable: bool,
     pub detail: String,
 }
 
 impl CheckResult {
     pub fn pass(detail: impl Into<String>) -> CheckResult {
-        CheckResult { pass: true, warn: false, detail: detail.into() }
+        CheckResult { pass: true, warn: false, fixable: false, detail: detail.into() }
     }
 
     pub fn fail(detail: impl Into<String>) -> CheckResult {
-        CheckResult { pass: false, warn: false, detail: detail.into() }
+        CheckResult { pass: false, warn: false, fixable: false, detail: detail.into() }
     }
 
     pub fn warn(detail: impl Into<String>) -> CheckResult {
-        CheckResult { pass: false, warn: true, detail: detail.into() }
+        CheckResult { pass: false, warn: true, fixable: false, detail: detail.into() }
+    }
+
+    /// A warning that the step's fix would do away with.
+    pub fn fixable(detail: impl Into<String>) -> CheckResult {
+        CheckResult { fixable: true, ..CheckResult::warn(detail) }
     }
 }
 
@@ -63,6 +70,9 @@ pub struct Step {
     /// the wizard, provisioning's one-time cold boot, which the caller starts in the background.
     /// [`SetupRunner::run_fix`] still runs it on demand.
     pub defer_fix: bool,
+    /// Whether [`SetupRunner::run_auto`] may do away with a [fixable warning](CheckResult::fixable)
+    /// by itself. Asked right before, once: for a fix that Windows puts a question to the user about.
+    pub may_fix_warning: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
     pub check: Check,
     pub fix: Option<Fix>,
 }
@@ -79,6 +89,11 @@ impl Step {
     }
 
     async fn run_check(&self) -> SetupStepStatus {
+        self.look().await.0
+    }
+
+    /// The status, and whether there is a warning that the fix would do away with.
+    async fn look(&self) -> (SetupStepStatus, bool) {
         match (self.check)().await {
             Ok(result) => {
                 let state = match (result.pass, result.warn) {
@@ -86,9 +101,9 @@ impl Step {
                     (false, true) => StepState::Warn,
                     (false, false) => StepState::Fail,
                 };
-                self.status(state, result.detail)
+                (self.status(state, result.detail), state == StepState::Warn && result.fixable)
             }
-            Err(error) => self.status(StepState::Fail, error.0),
+            Err(error) => (self.status(StepState::Fail, error.0), false),
         }
     }
 }
@@ -131,14 +146,15 @@ impl SetupRunner {
         let mut results = Vec::new();
         for step in &self.steps {
             emit(&step.status(StepState::Running, "Checking…"));
-            let mut status = step.run_check().await;
+            let (mut status, fixable) = step.look().await;
 
-            if status.status == StepState::Fail && !step.defer_fix {
+            let may = fixable && step.may_fix_warning.as_ref().is_some_and(|may| may());
+            if may || (status.status == StepState::Fail && !step.defer_fix) {
                 if let Some(fix) = &step.fix {
                     emit(&step.status(StepState::Running, step.working.unwrap_or("Working…")));
                     status = match fix(on_log.clone()).await {
                         Ok(()) => step.run_check().await,
-                        Err(error) => step.status(StepState::Fail, error.0),
+                        Err(error) => step.status(if may { StepState::Warn } else { StepState::Fail }, error.0),
                     };
                 }
             }
@@ -186,6 +202,7 @@ mod tests {
             blocking,
             working: Some("working on it"),
             defer_fix,
+            may_fix_warning: None,
             check: Arc::new(move || {
                 let pass = seen.load(Ordering::SeqCst);
                 Box::pin(async move { Ok(if pass { CheckResult::pass("fine") } else { CheckResult::fail("broken") }) })
@@ -208,6 +225,7 @@ mod tests {
             blocking,
             working: None,
             defer_fix: false,
+            may_fix_warning: None,
             check: Arc::new(|| Box::pin(async { Ok(CheckResult::fail("cannot be fixed here")) })),
             fix: None,
         }
@@ -215,6 +233,25 @@ mod tests {
 
     fn flags() -> (Arc<AtomicBool>, Arc<AtomicU32>) {
         (Arc::new(AtomicBool::new(false)), Arc::new(AtomicU32::new(0)))
+    }
+
+    /// Windows asks the person at the PC about it, so it is asked for once and not at every launch.
+    #[tokio::test]
+    async fn a_warning_is_done_away_with_only_when_that_is_allowed() {
+        for (fixable_warning, allowed, repaired) in [(true, true, true), (true, false, false), (false, true, false)] {
+            let (fixed, fixes) = flags();
+            let mut step = fixable("acceleration", false, false, fixed.clone(), fixes.clone());
+            step.may_fix_warning = Some(Arc::new(move || allowed));
+            step.check = Arc::new(move || {
+                let fixed = fixed.load(Ordering::SeqCst);
+                Box::pin(async move {
+                    Ok(if fixed { CheckResult::pass("on") } else if fixable_warning { CheckResult::fixable("off") } else { CheckResult::warn("off") })
+                })
+            });
+            let results = SetupRunner::new(vec![step]).run_auto(|_| {}, no_log()).await;
+            assert_eq!(fixes.load(Ordering::SeqCst), u32::from(repaired));
+            assert_eq!(results[0].status, if repaired { StepState::Pass } else { StepState::Warn });
+        }
     }
 
     #[tokio::test]
@@ -263,6 +300,7 @@ mod tests {
             blocking: false,
             working: None,
             defer_fix: false,
+            may_fix_warning: None,
             check: Arc::new(|| Box::pin(async { Err(err!("the probe crashed")) })),
             fix: None,
         };

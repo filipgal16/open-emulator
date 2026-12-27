@@ -5,6 +5,7 @@ mod direct3d;
 pub mod icons;
 pub mod keys;
 pub mod mapping;
+pub mod only_one;
 mod paint;
 pub mod probe;
 pub mod screen;

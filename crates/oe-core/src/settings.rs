@@ -4,6 +4,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 use oe_engine::host::MAX_CORES;
+use oe_engine::profiles::ProfileId;
 use oe_engine::sdk::dependencies::size_of;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -65,8 +66,8 @@ impl DeviceId {
 }
 
 /// `cores` and `ram_mb` are `None` by default, meaning "decide from this machine". `density` is
-/// how large Android draws everything; `None` keeps the device's own. There is no resolution
-/// setting on purpose: the display follows the window.
+/// how large Android draws everything; `None` keeps the device's own. The display follows the window,
+/// and [`Settings::picture_edge`] only limits how sharp it is.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct Settings {
@@ -82,7 +83,20 @@ pub struct Settings {
     pub emulator_window: bool,
     /// Run Android on our own machine, `open-vmm`, instead of Google's emulator. Off while it is being tried out.
     pub own_machine: bool,
+    /// Whether setup has asked, through Windows, to turn hardware acceleration on. It does so once;
+    /// after that there is a button for it.
+    pub acceleration_asked: bool,
+    /// Whether closing the window stops Android too. `None` asks each time.
+    pub stop_on_close: Option<bool>,
+    /// The most pixels Android draws across the shorter side of its screen. `None` is as many as the window has.
+    /// Fewer are less work for the graphics card, and a little less sharp.
+    pub picture_edge: Option<u32>,
+    /// Show how many pictures a second Android draws.
+    pub show_rate: bool,
 }
+
+/// What [`Settings::picture_edge`] can be.
+pub const PICTURE_EDGES: [u32; 2] = [1080, 720];
 
 /// The ranges the controls offer. A hand-edited file is clamped to a little more, not refused.
 pub const RAM_MIN_MB: u32 = 2048;
@@ -126,6 +140,10 @@ pub fn sanitize(raw: &Value) -> Settings {
         density: clamp_number(field("density"), 120, 640),
         emulator_window: field("emulatorWindow").and_then(Value::as_bool).unwrap_or(false),
         own_machine: field("ownMachine").and_then(Value::as_bool).unwrap_or(false),
+        acceleration_asked: field("accelerationAsked").and_then(Value::as_bool).unwrap_or(false),
+        stop_on_close: field("stopOnClose").and_then(Value::as_bool),
+        picture_edge: field("pictureEdge").and_then(Value::as_u64).and_then(|edge| PICTURE_EDGES.into_iter().find(|known| u64::from(*known) == edge)),
+        show_rate: field("showRate").and_then(Value::as_bool).unwrap_or(false),
     }
 }
 
@@ -190,15 +208,52 @@ fn move_bytes_text(bytes: u64) -> String {
     }
 }
 
-fn copy_dir_all(from: &Path, to: &Path) -> std::io::Result<()> {
+/// Copies a file, and leaves out what was never written in it: Android's disks are files of many
+/// gigabytes, nearly all of them holes, which a plain copy would fill in.
+fn copy_file(from: &Path, to: &Path, copied: &dyn Fn(u64)) -> std::io::Result<()> {
+    #[cfg(windows)]
+    {
+        use std::io::{Read, Seek, SeekFrom, Write};
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_SPARSE_FILE: u32 = 0x200;
+        const PIECE: usize = 64 * 1024;
+        let about = std::fs::metadata(from)?;
+        if about.file_attributes() & FILE_ATTRIBUTE_SPARSE_FILE != 0 {
+            let (mut source, mut target) = (std::fs::File::open(from)?, std::fs::File::create(to)?);
+            // Not every drive can have holes. There the file takes its full size.
+            let _ = oe_win::system::make_sparse(&target);
+            target.set_len(about.len())?;
+            let mut buffer = vec![0; 16 * PIECE];
+            loop {
+                let read = source.read(&mut buffer)?;
+                if read == 0 {
+                    break;
+                }
+                for piece in buffer[..read].chunks(PIECE) {
+                    if piece.iter().all(|byte| *byte == 0) {
+                        target.seek(SeekFrom::Current(piece.len() as i64))?;
+                    } else {
+                        target.write_all(piece)?;
+                    }
+                }
+                copied(read as u64);
+            }
+            return target.set_modified(about.modified()?);
+        }
+    }
+    copied(std::fs::copy(from, to)?);
+    Ok(())
+}
+
+fn copy_dir_all(from: &Path, to: &Path, copied: &dyn Fn(u64)) -> std::io::Result<()> {
     std::fs::create_dir_all(to)?;
     for entry in std::fs::read_dir(from)? {
         let entry = entry?;
         let target = to.join(entry.file_name());
         if entry.file_type()?.is_dir() {
-            copy_dir_all(&entry.path(), &target)?;
+            copy_dir_all(&entry.path(), &target, copied)?;
         } else {
-            std::fs::copy(entry.path(), target)?;
+            copy_file(&entry.path(), &target, copied)?;
         }
     }
     Ok(())
@@ -219,24 +274,36 @@ fn remove_what_goes(dir: &Path) {
 
 /// Moves to another drive, which only a copy reaches. The old files go once all of them are in the
 /// new folder: from then on the move is done, whatever Windows keeps of the old one. A copy that
-/// fails leaves the old folder as it was, and the new one free to be chosen again.
-fn move_across_drives(from: &Path, to: &Path) -> std::io::Result<()> {
-    if let Err(error) = copy_dir_all(from, to) {
-        let _ = std::fs::remove_dir_all(to);
+/// fails, or that the app was closed in the middle of, leaves the old folder as it was, and the new
+/// one free to be chosen again.
+fn move_across_drives(from: &Path, to: &Path, copied: &dyn Fn(u64), arrived: &dyn Fn()) -> std::io::Result<()> {
+    let mut unfinished = to.as_os_str().to_owned();
+    unfinished.push(".moving");
+    let unfinished = PathBuf::from(unfinished);
+    if unfinished.exists() {
+        std::fs::remove_dir_all(&unfinished)?;
+    }
+    if let Err(error) = copy_dir_all(from, &unfinished, copied).and_then(|()| oe_formats::builder::rename_patiently(&unfinished, to)) {
+        let _ = std::fs::remove_dir_all(&unfinished);
         return Err(error);
     }
+    arrived();
     remove_what_goes(from);
     Ok(())
 }
 
 /// Moves the download folder: a rename where it can, a copy across drives where it cannot. Refuses
 /// a destination that already holds files rather than mixing two trees.
-pub fn move_download_root(from: &Path, to: &Path) -> MoveResult {
+///
+/// `progress` is told the bytes copied and the bytes there are. `arrived` is called once `to` is the
+/// folder to use, and before anything is deleted from `from`: the app may be closed at any moment.
+pub fn move_download_root(from: &Path, to: &Path, progress: &dyn Fn(u64, u64), arrived: &dyn Fn()) -> MoveResult {
     let done = |ok: bool, message: String, moved_bytes: u64| MoveResult { ok, message, moved_bytes };
     if std::path::absolute(from).ok() == std::path::absolute(to).ok() {
         return done(true, "That is already the current location.".into(), 0);
     }
     if !from.exists() {
+        arrived();
         return done(true, "Nothing had been downloaded yet, so there was nothing to move.".into(), 0);
     }
     let bytes = size_of(from);
@@ -249,14 +316,22 @@ pub fn move_download_root(from: &Path, to: &Path) -> MoveResult {
     // An empty destination folder would make the rename fail; it is replaced, not merged into.
     let _ = std::fs::remove_dir(to);
     match std::fs::rename(from, to) {
-        Ok(()) => return done(true, format!("Moved {} to {}.", move_bytes_text(bytes), to.display()), bytes),
+        Ok(()) => {
+            arrived();
+            return done(true, format!("Moved {} to {}.", move_bytes_text(bytes), to.display()), bytes);
+        }
         // ERROR_NOT_SAME_DEVICE: another drive, which only a copy crosses.
         Err(error) if error.raw_os_error() != Some(17) && error.raw_os_error() != Some(18) => {
             return done(false, format!("Could not move the files: {error}"), 0);
         }
         Err(_) => {}
     }
-    match move_across_drives(from, to) {
+    let so_far = std::cell::Cell::new(0);
+    let copied = |more| {
+        so_far.set(so_far.get() + more);
+        progress(so_far.get(), bytes);
+    };
+    match move_across_drives(from, to, &copied, arrived) {
         Ok(()) => {
             let left = match from.exists() {
                 true => format!(" A few files in use were left in {}; they are no longer needed.", from.display()),
@@ -275,13 +350,17 @@ pub struct StorageUsage {
     pub total_bytes: u64,
     /// Archives and scratch that freeing space would remove.
     pub reclaimable_bytes: u64,
+    /// The versions of Android that are here, and how much would be free without each: its phones and its images.
+    pub versions: Vec<(ProfileId, u64)>,
 }
 
-pub fn storage_usage(root: &Path, reclaimable: &[PathBuf]) -> StorageUsage {
+pub fn storage_usage(root: &Path, reclaimable: &[PathBuf], versions: &[(ProfileId, Vec<PathBuf>)]) -> StorageUsage {
+    let sum = |paths: &[PathBuf]| paths.iter().map(|path| size_of(path)).sum();
     StorageUsage {
         root: root.to_owned(),
         total_bytes: size_of(root),
-        reclaimable_bytes: reclaimable.iter().map(|path| size_of(path)).sum(),
+        reclaimable_bytes: sum(reclaimable),
+        versions: versions.iter().map(|(profile, folders)| (*profile, sum(folders))).filter(|(_, bytes)| *bytes > 0).collect(),
     }
 }
 
@@ -346,15 +425,19 @@ mod tests {
         let full = dir.path().join("full");
         std::fs::create_dir_all(&full).unwrap();
         std::fs::write(full.join("x"), "x").unwrap();
-        assert!(!move_download_root(&from, &full).ok);
+        let arrivals = std::cell::Cell::new(0);
+        let move_to = |from: &Path, to: &Path| move_download_root(from, to, &|_, _| {}, &|| arrivals.set(arrivals.get() + 1));
+        assert!(!move_to(&from, &full).ok);
+        assert_eq!(arrivals.get(), 0);
 
         let to = dir.path().join("new");
         std::fs::create_dir_all(&to).unwrap();
-        let moved = move_download_root(&from, &to);
+        let moved = move_to(&from, &to);
         assert!(moved.ok, "{}", moved.message);
+        assert_eq!(arrivals.get(), 1);
         assert_eq!(moved.moved_bytes, 2048);
         assert!(to.join("sdk").join("a.bin").exists() && !from.exists());
-        assert!(move_download_root(&dir.path().join("never"), &dir.path().join("x")).message.contains("nothing to move"));
+        assert!(move_to(&dir.path().join("never"), &dir.path().join("x")).message.contains("nothing to move"));
     }
 
     #[cfg(windows)]
@@ -385,7 +468,10 @@ mod tests {
             assert!(a_download(&from));
             const FILE_SHARE_READ: u32 = 1;
             let _running = held(from.join(FILES[1]), FILE_SHARE_READ);
-            move_across_drives(&from, &to).unwrap();
+            let copied = std::cell::Cell::new(0);
+            let whole = || assert!(FILES.iter().all(|file| from.join(file).exists() && to.join(file).exists()), "nothing is deleted yet");
+            move_across_drives(&from, &to, &|more| copied.set(copied.get() + more), &whole).unwrap();
+            assert_eq!(copied.get(), FILES.map(str::len).iter().sum::<usize>() as u64);
             assert!(FILES.iter().all(|file| std::fs::read_to_string(to.join(file)).unwrap() == *file));
             assert_eq!(FILES.map(|file| from.join(file).exists()), [false, true, false], "only what is in use is left");
         }
@@ -396,10 +482,43 @@ mod tests {
             let (from, to) = (dir.path().join("old"), dir.path().join("new"));
             assert!(a_download(&from));
             let unreadable = held(from.join(FILES[2]), 0);
-            assert!(move_across_drives(&from, &to).is_err());
+            // What a copy left that the app was closed in the middle of.
+            std::fs::create_dir_all(dir.path().join("new.moving/sdk")).unwrap();
+            let never = || panic!("it has not arrived");
+            assert!(move_across_drives(&from, &to, &|_| {}, &never).is_err());
             drop(unreadable);
             assert!(FILES.iter().all(|file| from.join(file).exists()) && !to.exists());
-            assert!(move_across_drives(&from, &to).is_ok() && !from.exists(), "and then it can be tried again");
+            assert!(move_across_drives(&from, &to, &|_| {}, &|| {}).is_ok() && !from.exists(), "and then it can be tried again");
+            assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1, "nothing is left beside it");
+        }
+
+        #[test]
+        fn the_holes_of_a_disk_stay_holes() {
+            use std::io::{Seek, SeekFrom, Write};
+            let dir = tempfile::tempdir().unwrap();
+            let (from, to) = (dir.path().join("userdata.img"), dir.path().join("copy.img"));
+            const SIZE: u64 = 3 << 30;
+            {
+                let mut disk = std::fs::File::create(&from).unwrap();
+                oe_win::system::make_sparse(&disk).unwrap();
+                disk.set_len(SIZE).unwrap();
+                for (at, what) in [(0, b"first"), (70_000, b"again"), (SIZE - 5, b"last!")] {
+                    disk.seek(SeekFrom::Start(at)).unwrap();
+                    disk.write_all(what).unwrap();
+                }
+            }
+            let free = oe_win::system::free_space(dir.path()).unwrap();
+            copy_file(&from, &to, &|_| {}).unwrap();
+            let taken = free.saturating_sub(oe_win::system::free_space(dir.path()).unwrap());
+            assert!(taken < SIZE / 2, "{taken} bytes were taken");
+            assert_eq!(std::fs::metadata(&to).unwrap().len(), SIZE);
+            let mut copy = std::fs::File::open(&to).unwrap();
+            for (at, what) in [(0, b"first"), (70_000, b"again"), (SIZE - 5, b"last!")] {
+                let mut read = [0; 5];
+                copy.seek(SeekFrom::Start(at)).unwrap();
+                std::io::Read::read_exact(&mut copy, &mut read).unwrap();
+                assert_eq!(&read, what);
+            }
         }
     }
 }

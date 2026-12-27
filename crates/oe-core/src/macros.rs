@@ -200,9 +200,10 @@ impl Held {
     }
 }
 
-/// Plays `recorded` on a display of `size`: each step at its time, `repeat` times, or until the
-/// future is dropped when `repeat` is 0. The fingers it holds are in `held` while they are down.
-pub async fn play(recorded: &Macro, size: (u32, u32), injector: &dyn Injector, held: &Held) {
+/// Plays `recorded` on a display that is of `size` at each step, for it may be turned meanwhile:
+/// each step at its time, `repeat` times, or until the future is dropped when `repeat` is 0. The
+/// fingers it holds are in `held` while they are down.
+pub async fn play(recorded: &Macro, size: impl Fn() -> (u32, u32), injector: &dyn Injector, held: &Held) {
     let rounds = if recorded.repeat == 0 { u64::MAX } else { u64::from(recorded.repeat) };
     let last = recorded.steps.last().map_or(0, |step| step.at_ms);
     let round = Duration::from_millis(recorded.length_ms.max(last).max(MIN_ROUND_MS));
@@ -214,7 +215,7 @@ pub async fn play(recorded: &Macro, size: (u32, u32), injector: &dyn Injector, h
             tokio::time::sleep_until(start + Duration::from_millis(step.at_ms)).await;
             match &step.input {
                 Input::Touch { id, at, down } => {
-                    let (finger, place) = (PLAYBACK_FINGERS + id, at.pixels(size));
+                    let (finger, place) = (PLAYBACK_FINGERS + id, at.pixels(size()));
                     held.set(finger, place, *down);
                     injector.touch(vec![TouchPoint { id: finger, x: place.0, y: place.1, pressure: if *down { PRESSURE } else { 0 } }]).await;
                 }
@@ -228,6 +229,7 @@ pub async fn play(recorded: &Macro, size: (u32, u32), injector: &dyn Injector, h
                     injector.button(code.clone()).await;
                 }
                 Input::Wheel { dy, at } => {
+                    let size = size();
                     let at = at.unwrap_or(Point::new(0.5, 0.5)).pixels(size);
                     injector.wheel(Turn { dy: *dy, at, size }).await;
                 }
@@ -323,10 +325,20 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn a_macro_follows_a_display_that_is_turned_while_it_plays() {
+        let log = Log::new();
+        let turned = std::cell::Cell::new(false);
+        // Turned after the first look at it, which is the finger's landing.
+        let size = || if turned.replace(true) { (201, 101) } else { SIZE };
+        play(&tap_then_back(1), size, log.as_ref(), &Held::default()).await;
+        assert_eq!(log.sent()[..2], [(0, "20@50,100:down".to_owned()), (100, "20@100,50:up".to_owned())]);
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn a_macro_plays_with_its_timing_and_repeats_after_its_length() {
         let log = Log::new();
         let held = Held::default();
-        play(&tap_then_back(2), SIZE, log.as_ref(), &held).await;
+        play(&tap_then_back(2), || SIZE, log.as_ref(), &held).await;
         assert_eq!(
             log.sent(),
             [
@@ -347,7 +359,7 @@ mod tests {
         let held = Arc::new(Held::default());
         let recorded = tap_then_back(0);
         let (task_log, task_held) = (log.clone(), held.clone());
-        let task = tokio::spawn(async move { play(&recorded, SIZE, task_log.as_ref(), &task_held).await });
+        let task = tokio::spawn(async move { play(&recorded, || SIZE, task_log.as_ref(), &task_held).await });
         tokio::time::sleep(Duration::from_millis(1250)).await;
         task.abort();
         let _ = task.await;

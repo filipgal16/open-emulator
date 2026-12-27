@@ -4,9 +4,10 @@
 
 use iced::widget::{button, column, container, image, progress_bar, row, scrollable, space, text, text_input, Column, Row};
 use iced::{Alignment, Element, Length};
+use oe_core::device::EmuPhase;
 use oe_store::types::{format_bytes, install_blocked, AppDetail, InstallJob, InstallState, PlayInfo, SourceId, StoreApp};
 
-use super::{action, body, chip, column_of, empty, heading, page_header, pill, quiet, section};
+use super::{action, body, cards, chip, column_of, empty, heading, more, page_header, pill, quiet, scrolling, section};
 use crate::app::{App, Message, NO_PLAY};
 use crate::icons::{icon, Icon};
 use crate::theme::{self, Kind};
@@ -57,7 +58,7 @@ fn button_label(app: &App, item: &StoreApp) -> (String, Option<Message>) {
         let label = item.play.as_ref().and_then(|play| play.price.clone()).unwrap_or_else(|| "Install".to_owned());
         return (label, Some(Message::StoreInstall(SourceId::Play, item.package_name.clone(), None)));
     }
-    if let Some(job) = app.job_for(item.source, &item.package_name).filter(|job| job.state != InstallState::Failed) {
+    if let Some(job) = app.job_for(item.source, &item.package_name).filter(|job| !job.state.is_finished()) {
         let label = match job.state {
             InstallState::Queued => "Queued".to_owned(),
             InstallState::Downloading => percent(job).map_or_else(|| "Downloading".to_owned(), |p| format!("{p}%")),
@@ -68,8 +69,11 @@ fn button_label(app: &App, item: &StoreApp) -> (String, Option<Message>) {
         };
         return (label, None);
     }
-    if app.is_installed(&item.package_name) {
+    if app.is_installed(&item.package_name) || (item.source == SourceId::Local && app.is_file_installed(&item.package_name)) {
         return ("Installed".into(), None);
+    }
+    if app.store.state.guest_sdk.is_none() {
+        return ("Start Android first".into(), None);
     }
     if install_blocked(item, app.store.state.guest_sdk).is_some() {
         return ("Unavailable".into(), None);
@@ -151,8 +155,10 @@ pub fn view(app: &App) -> Element<'_, Message> {
             page = page.push(super::banner(t.warn_bg, t.warn_border, t.text, message.clone()));
         }
     }
-    page = page.push(row![container(main).width(Length::Fill).height(Length::Fill), queue(app)].spacing(16).height(Length::Fill));
-    page = page.push(quiet(t, state.guest_sdk.map_or_else(|| "Device not running".to_owned(), |sdk| format!("Device API {sdk}"))));
+    page = page.push(row![container(main).width(Length::Fill).height(Length::Fill)].push(queue(app)).spacing(16).height(Length::Fill));
+    if !device_ready {
+        page = page.push(quiet(t, "Android is not running. Start it to install apps."));
+    }
     container(column_of(page)).padding([32, 32]).width(Length::Fill).height(Length::Fill).into()
 }
 
@@ -173,10 +179,10 @@ fn shelves(app: &App) -> Element<'_, Message> {
     let mut page = Column::new().spacing(12);
     for shelf in &store.shelves {
         page = page.push(section(t, shelf.title.clone()));
-        page = page.push(Row::with_children(shelf.apps.iter().map(|item| card(app, item))).spacing(16).wrap().vertical_spacing(16));
+        page = page.push(cards(shelf.apps.iter().map(|item| card(app, item)), CARD));
         page = page.push(space().height(12));
     }
-    scrollable(page).height(Length::Fill).into()
+    scrolling(page)
 }
 
 fn results(app: &App) -> Element<'_, Message> {
@@ -212,9 +218,11 @@ fn results(app: &App) -> Element<'_, Message> {
         (SourceId::Play, false) => "On Google Play",
         (_, false) => "Results",
     };
-    let cards = store.results.iter().map(|item| card(app, item));
-    column![section(t, label), scrollable(Row::with_children(cards).spacing(16).wrap().vertical_spacing(16)).height(Length::Fill)].spacing(12).into()
+    column![section(t, label), scrolling(cards(store.results.iter().map(|item| card(app, item)), CARD))].spacing(12).into()
 }
+
+/// How wide a card may be.
+const CARD: f32 = 360.0;
 
 /// A bento card, Graphite's: a white title over grey copy, and a white pill to act on it.
 fn card<'a>(app: &'a App, item: &'a StoreApp) -> Element<'a, Message> {
@@ -244,9 +252,8 @@ fn card<'a>(app: &'a App, item: &'a StoreApp) -> Element<'a, Message> {
         text(item.summary.clone()).size(theme::TEXT_SM).color(t.muted).height(38),
         foot,
     ]
-    .spacing(12)
-    .width(Length::Fixed(278.0));
-    button(tile).padding(18).style(theme::card_button(t)).on_press(Message::StoreOpen(item.source, item.package_name.clone())).into()
+    .spacing(12);
+    button(tile).width(Length::Fill).padding(18).style(theme::card_button(t)).on_press(Message::StoreOpen(item.source, item.package_name.clone())).into()
 }
 
 fn fact<'a>(t: theme::Tokens, key: &'a str, value: String) -> Element<'a, Message> {
@@ -277,6 +284,10 @@ fn play_facts<'a>(app: &'a App, play: &'a PlayInfo, category: Option<&'a String>
         part = part.push(super::banner(t.warn_bg, t.warn_border, t.text, "Start the device to install apps from Google Play: the Play Store inside Android does the installing.".to_owned()));
     } else if !state.play_available {
         part = part.push(super::banner(t.warn_bg, t.warn_border, t.text, NO_PLAY.to_owned()));
+        part = part.push(row![
+            action(t, "Switch to “Play Store”", Kind::Secondary, (!app.device.busy).then_some(Message::SwitchToPlay)),
+            action(t, "Look in F-Droid", Kind::Ghost, Some(Message::StoreSource(SourceId::Fdroid))),
+        ].spacing(8));
     } else if state.identity_spoofed {
         part = part.push(super::banner(
             t.warn_bg,
@@ -295,15 +306,21 @@ fn detail_view<'a>(app: &'a App, detail: &'a AppDetail) -> Element<'a, Message> 
     let t = app.tokens;
     let item = &detail.app;
     let guest_sdk = app.store.state.guest_sdk;
-    let (label, install) = button_label(app, item);
-    let byline = item.play.as_ref().and_then(|play| play.developer.clone()).map_or_else(|| item.summary.clone(), |developer| developer);
+    let (mut label, mut install) = button_label(app, item);
+    if app.device.phase == EmuPhase::Stopped && app.device.provisioned && install.is_none() && guest_sdk.is_none() {
+        (label, install) = ("Start Android".to_owned(), (!app.device.busy).then_some(Message::DeviceStart));
+    }
+    let byline = item.play.as_ref().and_then(|play| play.developer.clone()).unwrap_or_else(|| item.summary.clone());
 
+    // The copy the app made of a file dropped on it; the file itself is where it was.
+    let ours = item.source == SourceId::Local && app.core.owns_app_file(&item.summary);
     let mut page = column![
         action(t, "Back", Kind::Ghost, Some(Message::StoreBack)),
         row![
             app_icon(app, item, 64.0),
             column![heading(t, item.name.clone()), body(t, byline)].spacing(4),
             space().width(Length::Fill),
+            if ours { action(t, "Delete this copy", Kind::Ghost, Some(Message::StoreForget(item.package_name.clone()))) } else { space().into() },
             action(t, label, Kind::Primary, install)
         ]
         .spacing(16)
@@ -357,7 +374,7 @@ fn detail_view<'a>(app: &'a App, detail: &'a AppDetail) -> Element<'a, Message> 
     let website = if item.play.is_some() { "On Google Play" } else { "Website" };
     for (key, value) in [(website, &detail.web_site), ("Source code", &detail.source_code)] {
         if let Some(value) = value {
-            page = page.push(column![section(t, key), text(value.clone()).size(theme::TEXT_SM).color(t.accent)].spacing(4));
+            page = page.push(column![section(t, key), more(t, value.clone(), Some(Message::Open(value.clone())))].spacing(4));
         }
     }
     if !detail.other_versions.is_empty() {
@@ -387,15 +404,20 @@ fn detail_view<'a>(app: &'a App, detail: &'a AppDetail) -> Element<'a, Message> 
         }
         page = page.push(column![section(t, "Other versions"), versions].spacing(6));
     }
-    scrollable(page.padding([0, 4])).height(Length::Fill).into()
+    scrolling(page.padding([0, 4]))
 }
 
-fn queue(app: &App) -> Element<'_, Message> {
+/// What is being installed, beside the page, if anything is.
+fn queue(app: &App) -> Option<Element<'_, Message>> {
     let t = app.tokens;
     if app.store.jobs.is_empty() {
-        return space().width(0).into();
+        return None;
     }
-    let mut list = column![section(t, "Installs")].spacing(10);
+    let mut title = row![section(t, "Installs"), space().width(Length::Fill)].align_y(Alignment::Center);
+    if app.store.jobs.iter().any(|job| job.state.is_finished()) {
+        title = title.push(more(t, "Clear", Some(Message::StoreClear)));
+    }
+    let mut list = column![title].spacing(10);
     for job in app.store.jobs.iter().take(12) {
         let (title, detail) = match job.state {
             InstallState::Queued => ("Queued".to_owned(), "Waiting to start".to_owned()),
@@ -427,9 +449,16 @@ fn queue(app: &App) -> Element<'_, Message> {
             let fraction = percent(job).unwrap_or(0) as f32;
             entry = entry.push(progress_bar(0.0..=100.0, fraction).girth(4));
         }
+        if matches!(job.state, InstallState::Queued | InstallState::Downloading) {
+            entry = entry.push(more(t, "Cancel", Some(Message::StoreCancel(job.id.clone()))));
+        }
+        // A file that was turned away has nothing to try again with.
+        if job.state == InstallState::Failed && job.package_name != job.label {
+            entry = entry.push(more(t, "Try again", app.store.state.guest_sdk.map(|_| Message::StoreAgain(job.id.clone()))));
+        }
         list = list.push(entry);
     }
-    container(scrollable(list)).padding(12).width(260).height(Length::Fill).style(theme::panel(t)).into()
+    Some(container(scrollable(list)).padding(12).width(260).height(Length::Fill).style(theme::panel(t)).into())
 }
 
 #[cfg(test)]

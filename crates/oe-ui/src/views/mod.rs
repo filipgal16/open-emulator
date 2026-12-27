@@ -9,7 +9,7 @@ pub mod setup;
 pub mod shell;
 pub mod store;
 
-use iced::widget::{button, column, container, row, text, tooltip, Row};
+use iced::widget::{button, column, container, grid, row, scrollable, text, tooltip, Row};
 use iced::{Alignment, Color, Element, Length};
 
 use crate::app::{App, Message};
@@ -17,7 +17,11 @@ use crate::icons::{icon, Icon};
 use crate::theme::{self, Kind, Tokens};
 
 pub fn view(app: &App) -> Element<'_, Message> {
-    if app.ready { shell::view(app) } else { setup::view(app) }
+    let page = if app.ready { shell::view(app) } else { setup::view(app) };
+    if !app.asking_to_close {
+        return page;
+    }
+    iced::widget::Stack::new().push(page).push(shell::closing(app)).into()
 }
 
 pub fn heading<'a>(t: Tokens, label: impl text::IntoFragment<'a>) -> Element<'a, Message> {
@@ -34,6 +38,16 @@ pub fn page_header<'a>(t: Tokens, title: &'a str, subline: &'a str) -> Element<'
     .align_x(Alignment::Center)
     .width(Length::Fill)
     .into()
+}
+
+/// Cards side by side, each up to `widest`, which share the width of the page evenly.
+pub fn cards<'a>(cards: impl IntoIterator<Item = Element<'a, Message>>, widest: f32) -> Element<'a, Message> {
+    grid(cards).fluid(widest).spacing(16).height(iced::widget::grid::Sizing::EvenlyDistribute(Length::Shrink)).into()
+}
+
+/// A list that scrolls, with its scroll bar beside it and not over it.
+pub fn scrolling<'a>(list: impl Into<Element<'a, Message>>) -> Element<'a, Message> {
+    scrollable(list).spacing(8).width(Length::Fill).height(Length::Fill).into()
 }
 
 /// The page's content in Graphite's centred column.
@@ -55,6 +69,18 @@ pub fn more<'a>(t: Tokens, label: impl text::IntoFragment<'a>, on_press: Option<
         .into()
 }
 
+/// Why Android is going to be slow on this PC, and the button for it when the app can do something
+/// about that. Nothing when all is well.
+pub fn acceleration(app: &App) -> Option<Element<'_, Message>> {
+    let t = app.tokens;
+    let state = app.acceleration.as_ref().filter(|state| !state.available)?;
+    let button = state.fixable.then(|| {
+        action(t, if app.turning_on { "Turning it on…" } else { "Turn it on" }, Kind::Secondary, (!app.turning_on).then_some(Message::TurnOnAcceleration))
+    });
+    let words = row![text(&state.detail).size(theme::TEXT_SM).color(t.text).width(Length::Fill), button].spacing(12).align_y(Alignment::Center);
+    Some(container(words).padding([8, 12]).width(Length::Fill).style(theme::banner(t.warn_bg, t.warn_border)).into())
+}
+
 /// A tinted chip that can be chosen, with an optional line icon.
 pub fn chip<'a>(t: Tokens, glyph: Option<Icon>, label: &'a str, chosen: bool, on_press: Option<Message>) -> Element<'a, Message> {
     let mut content = row![].spacing(7).align_y(Alignment::Center);
@@ -63,6 +89,19 @@ pub fn chip<'a>(t: Tokens, glyph: Option<Icon>, label: &'a str, chosen: bool, on
     }
     content = content.push(text(label).size(theme::TEXT_SM).font(theme::MEDIUM));
     button(content).padding([6, 12]).style(theme::button_style(t, Kind::Chip(chosen))).on_press_maybe(on_press).into()
+}
+
+/// Words at the left, about half the width, and the neon mark floating in the open space at the right: in the middle
+/// of the page, which scrolls where the window is too low for it.
+pub fn hero<'a>(t: Tokens, words: impl Into<Element<'a, Message>>, mark: f32) -> Element<'a, Message> {
+    let split = row![
+        container(words).width(Length::FillPortion(11)),
+        container(crate::icons::neon_mark(mark, t.dark)).center_x(Length::FillPortion(9)),
+    ]
+    .spacing(32)
+    .align_y(Alignment::Center);
+    let page = container(split).max_width(theme::CONTENT_WIDTH).width(Length::Fill).padding([24, 56]);
+    container(scrollable(container(page).center_x(Length::Fill))).center(Length::Fill).into()
 }
 
 /// The light button inside its rim and the two rings of its glow; any other kind as it is. A

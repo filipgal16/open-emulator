@@ -282,6 +282,11 @@ pub fn menu(t: Tokens) -> impl Fn(&Theme) -> container::Style {
     }
 }
 
+/// The page behind a card that lies over it.
+pub fn scrim(t: Tokens) -> impl Fn(&Theme) -> container::Style {
+    fill(Color { a: 0.72, ..t.bg })
+}
+
 pub fn tooltip(t: Tokens) -> impl Fn(&Theme) -> container::Style {
     move |_| container::Style {
         text_color: Some(t.text_dim),
@@ -387,7 +392,7 @@ pub fn button_style(t: Tokens, kind: Kind) -> impl Fn(&Theme, button::Status) ->
             Kind::Primary => (Some(if hovered { t.accent_fill_hover } else { t.accent_fill }), t.accent_strong, Color::TRANSPARENT, RADIUS - 1.0),
             Kind::Secondary => (Some(if hovered { t.control_hover } else { t.control }), t.text, t.control_edge, RADIUS),
             Kind::Ghost => (hovered.then_some(t.surface_active), if hovered { t.text } else { t.muted }, Color::TRANSPARENT, RADIUS),
-            Kind::Danger => (Some(if hovered { t.danger_fill } else { t.danger_bg }), t.danger_fg, t.danger_border, RADIUS),
+            Kind::Danger => (Some(if hovered { t.danger_fill } else { t.danger_bg }), if hovered && !t.dark { Color::WHITE } else { t.danger_fg }, t.danger_border, RADIUS),
             Kind::Nav(true) => (Some(t.surface_active), t.text, Color::TRANSPARENT, RADIUS),
             Kind::Nav(false) => (hovered.then_some(t.surface_hover), if hovered { t.text_dim } else { t.muted }, Color::TRANSPARENT, RADIUS),
             Kind::Link(current) => (None, if current || hovered { t.text } else { t.muted }, Color::TRANSPARENT, RADIUS),
