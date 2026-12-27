@@ -87,9 +87,9 @@ stream, which is what lets the same logic be tested and driven without a GUI.
 
 | | |
 |---|---|
-| **OS** | Windows 10 or 11, x64 |
+| **OS** | Windows 10 or 11, x64. PCs with an ARM processor cannot run it, and setup says so before it downloads anything |
 | **Virtualization** | Enabled in BIOS, and the Windows Hypervisor Platform turned on in Windows Features |
-| **Disk** | About 10 GB free. Installer is small; the SDK and system image are roughly 1.1 GB to download (up to 1.9 GB for a version that includes Google software) and grow with use |
+| **Disk** | About 20 GB free. Installer is small; the SDK and system image are roughly 1.1 GB to download (up to 1.9 GB for a version that includes Google software) and grow with use |
 | **RAM** | 8 GB workable, 16 GB comfortable |
 | **Network** | First run only; after setup the app works offline, except for the store |
 
@@ -139,9 +139,24 @@ multi-gigabyte download during development.
 ### Window and tools
 
 The title bar holds the **Device / Apps / Store / Settings** tabs, the account chip, the Android
-version menu, and start and stop. A tool rail beside the screen holds back, home and recents,
+version menu, and start and stop. While Android starts, the button gives the start up; one that was coming back from its
+saved state is saved again. A tool rail beside the screen holds back, home and recents,
 fullscreen, rotate, screenshot, key mapping, macros, volume and power. The key mapping and macros
 buttons sit on a tile while what they control is at work.
+
+**One at a time.** `oe-ui/src/only_one.rs`. The first open-emulator makes a named pipe whose name comes
+from its folder of settings; only one program can. A second one finds it there, writes the name of the
+app that it was started for (`--launch <package>`, which is what a desktop icon runs) or an empty line,
+and ends when the answer is `yes`. The first one comes to the front and opens that app, starting Android
+if it has to. While it is closing it answers `no`, and the new one waits for its turn, up to a minute.
+
+**Closing.** The window asks once whether to stop Android (which saves it) or to keep it running, and can
+keep the answer (`stopOnClose` in `settings.json`). Minimised, the app stops drawing and leaves Android's
+pictures alone.
+
+**When Android ends by itself**, the device state says so, with what the virtual PC gave as the reason. A
+restart from Android's own power menu ends our virtual PC too, and the app starts it again. When less than
+1 GB is free on the drive with Android, the title bar says that as well.
 
 ### Device
 
@@ -194,6 +209,17 @@ them can be down at once. A finger stays down at least 50 ms, so a quick key tap
 game that reads the screen once a frame; fingers held for minutes are sent again every 60 s, before
 the emulator's 120 s expiry would lift them. A press on the bars beside the picture is not a touch.
 
+**Gamepads.** `oe-win/src/gamepad.rs` reads the PC's gamepad with XInput. `oe-core/src/gamepad.rs` gives
+Android one of its own through the `hid` command that Android's own tests use: it hands the kernel the
+description of a USB gamepad and its reports. It is only made while a gamepad is there, and stays still
+while the app's key map uses the gamepad's buttons.
+
+**Sharpness.** `pictureEdge` in `settings.json` limits the short side of the display to 1080 or 720 pixels
+(`Size::no_sharper_than`), with the density lowered to match, so that everything keeps its size.
+
+**Files.** `Core::send_files` pushes to `/sdcard/Download` and has Android's media index look at each one;
+`Core::fetch_files` pulls the folders that hold something into `Downloads\open-emulator`.
+
 ### Key mapping
 
 `oe-core/src/keymap.rs`. A map is a list of controls per app, keyed by package name, with places
@@ -201,8 +227,12 @@ stored as fractions of the display so a map survives another panel size:
 
 | Control | Keys | Touches |
 |---|---|---|
-| Tap | Any one key | A finger down at the spot while the key is held |
+| Tap | Any one key | A finger down at the spot while the key is held, or taps again and again |
+| Swipe | Any one key | A finger that slides from the spot in one of four directions |
+| Mouse aim | Any one key, which takes and gives back the mouse | A finger that moves as the mouse does, and starts from the spot again when it has reached the edge |
 | Joystick | WASD or the arrows | A finger lands on the centre, slides one frame later toward the keys held (diagonals normalised to the radius), lifts when none is; opposite keys cancel |
+
+A key is one of the keyboard, a button of the mouse, or one of a gamepad (`PadA`, `PadLT` and so on).
 
 The app on the screen comes from `dumpsys activity activities` (the resumed activity's package),
 polled every 3 s while the Device tab shows and a map or the editor is in use. When it changes, or
@@ -240,9 +270,18 @@ Saved in `macros.json`: `{ "macros": [{ "id", "name", "hotkey", "repeat" (0 = un
 
 Everything installed in the guest, from `pm list packages`. Click one to launch it.
 
+Android only tells adb the package names. The real names and pictures come from the APKs themselves:
+`oe-store/src/app_faces.rs` fetches the few parts of an APK that are needed and
+`oe-formats/src/apk.rs` reads them (the manifest and drawings in Android's binary XML, and the table of
+resources). What was found is kept with the image cache until the app is updated.
+
+An app's menu stops it, opens its page in Android's settings, clears its data, uninstalls it, or puts a
+shortcut on the desktop (`oe-core/src/shortcut.rs`) with the app's picture as its icon.
+
 ### Store
 
-Three sources behind one search box. The Store opens on Google Play.
+Three sources behind one search box. The Store opens on Google Play where Android has the Play Store,
+and on F-Droid where it does not.
 
 | Source | Where apps come from | How it installs |
 |---|---|---|
@@ -341,11 +380,13 @@ Google's real UI, with every challenge left to you.
 - **Appearance**: light, dark, or follow Windows.
 - **Device identity**: which handset the guest reports as (see [Device identities](#device-identities)).
 - **Display**: Android takes the device pane's shape, at the density that keeps the phone's width in
-  dp; a slider sets how large Android draws things.
+  dp; a slider sets how large Android draws things, a choice how sharp, and a switch shows the frame rate.
 - **Performance**: cores and memory, each Automatic or set by slider or typed number. Applied at the
   next start, which boots fresh once.
 - **Storage**: the folder holding the SDK, AVDs, state and ROMs. Changing it moves what is there, with
   the device stopped: a rename, or on another drive a copy, after which the old files are deleted.
+- **Android on this PC**: what each version takes, the way to delete one that is not in use (its image and
+  its phones), and **Erase this phone**, which deletes the phone in use but nothing that was downloaded.
 - **Windows Defender**: an opt-in exclusion for the emulator's folder. Real-time scanning of the
   guest's disk writes is a likely cost of the roughly 37 s cold boot against about 24 s with KVM.
   It changes a security setting, so it is applied only on an explicit action, in one elevated
@@ -370,7 +411,8 @@ not proven.
 - **Downloads are verified before they are used.** SDK components against Google's digests, APKs
   against F-Droid's, updates against `latest.yml`.
 - **Secrets are sealed with DPAPI** and never written as plain text.
-- **Elevation is explicit.** The only elevated action is the Defender exclusion, started by the user.
+- **Elevation is explicit.** Two things ask Windows for permission: the Defender exclusion, started by the
+  user, and turning on the Windows Hypervisor Platform.
 - **Pure crates stay pure.** `oe-formats` and the devices of `oe-vmm` call no Win32 API and can be tested
   anywhere; every Win32 call is in `oe-win`, and every hypervisor call in `oe-whp`.
 
@@ -462,7 +504,7 @@ and the Store.
 fit; audio, keyboard, GPS and cameras enabled for compatibility; snapshot boot enabled.
 
 **At runtime**: full-speed network, setup wizard pre-completed, third-party APK installs allowed,
-animations reduced. APKs placed in `android/apps/` are installed during provision.
+animations reduced. APKs placed in `android/apps/` are listed in the Store, under "On this PC".
 
 ---
 
@@ -542,7 +584,9 @@ named pipe `\\.\pipe\<name>`, which is open to programs of the same Windows user
 `touch 0 540 960 512` puts finger 0 on the screen (pressure 0 lifts it, and several fingers fit on a line),
 `key GoBack` presses a key, `type` types a text, `state` asks which process it is and where its adb listens, and
 `stop` ends it like a pulled plug. `oe-vmm`'s `control` module describes them; `oe-engine`'s `open_vmm` is the
-app's side.
+app's side. The keyboard is called what Google's is, and Android's table for that one is a phone's: nothing for
+Delete, Page Up or (on Android 11) Ctrl. So there is a second one with only those keys (`key Delete`,
+`key Control+a`), which Android takes for a PC's.
 
 **Android 11** is older than some of what we have for Android 14, so it gets something else in three places. Its
 settings are on the kernel's command line. Its programs reach us, and adb reaches it, through the emulator's old
@@ -575,7 +619,7 @@ no hypervisor.
 Rust 1.90 or newer with the MSVC toolchain (Visual Studio Build Tools, C++ workload).
 
 ```bash
-cargo build --release -p oe-ui     # target/release/open-emulator.exe
+cargo build --release -p oe-ui -p oe-vmm     # target/release/open-emulator.exe and open-vmm.exe
 cargo run --release -p oe-ui
 cargo test --workspace
 cargo xtask help
@@ -643,7 +687,7 @@ is public, decide soon.
 |---|---|
 | `OPEN_EMULATOR_USER_DATA` | Use this folder instead of `%APPDATA%\open-emulator` |
 | `OPEN_EMULATOR_SETUP` | `check` or `skip`: see [First run](#first-run-and-the-setup-wizard) |
-| `OPEN_EMULATOR_VIEW` | Open on `apps`, `store`, `settings`, `account`, `setup` or `menu` |
+| `OPEN_EMULATOR_VIEW` | Open on `apps`, `store`, `settings`, `account`, `setup`, `android`, `switch` or `menu` |
 | `OPEN_EMULATOR_ANDROID_ROOT` | Where `android/` (profiles, devices, config) is |
 | `ICED_BACKEND` | `tiny-skia` for the software renderer |
 | `ANDROID_ADB_SERVER_PORT` | Port of the adb server to use |
@@ -653,7 +697,7 @@ is public, decide soon.
 | Where | What |
 |---|---|
 | `%LOCALAPPDATA%\Programs\open-emulator` | The installed app, with the `android\` data it reads |
-| `%APPDATA%\open-emulator` | `settings.json`, `device.json`, `account.json`, `keymaps.json`, `macros.json`, the F-Droid and image caches |
+| `%APPDATA%\open-emulator` | `settings.json`, `device.json`, `account.json`, `keymaps.json`, `macros.json`, the F-Droid and image caches, and `logs\open-emulator.log` with what the app did |
 | `%LOCALAPPDATA%\open-emulator`, or the folder chosen in Settings | SDK, AVDs, state, ROMs |
 
 ### Build
@@ -686,7 +730,7 @@ android/                    data the app reads
   profiles/                   openemu, openemu-compat, fast, full, play
   devices/                    generic, pixel_5, redmi_note_11
   config/avd_config.ini       AVD hardware profile
-  apps/                       drop APKs here for auto-install during provision
+  apps/                       APKs put here are listed in the Store, under "On this PC"
 design/                     design notes: ROM, 60 fps display, shell, roadmap
 .github/workflows/          ci.yml, release.yml
 ```
@@ -711,6 +755,12 @@ whole workspace on Windows and `oe-vmm` on Linux for every push and pull request
 ---
 
 ## Troubleshooting
+
+**Something went wrong and you want to know what.** `%APPDATA%\open-emulator\logs\open-emulator.log` has
+what the app did, with the raw words of whatever failed. The one before it is beside it.
+
+**Android is broken and restarting it does not help.** Settings → Android on this PC → **Erase this phone**
+begins it anew without downloading anything. Its apps and files are lost.
 
 **Setup fails partway.** The setup screen names the step and offers **Try again**; **Details** shows
 the full log. Steps are resumable: nothing already downloaded is fetched twice.

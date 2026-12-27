@@ -39,7 +39,7 @@ From 0.3.0 on, each [release](https://github.com/filipgal16/open-emulator/releas
 
 | | |
 |---|---|
-| **OS** | Windows 10 or 11, x64 |
+| **OS** | Windows 10 or 11, x64. Not PCs with an ARM processor |
 | **Virtualization** | Turned on in the PC's firmware (BIOS/UEFI). If the **Windows Hypervisor Platform** is off, setup turns it on; Windows asks for permission, then needs a restart. Without acceleration the emulator falls back to running in software, which is very slow |
 | **Disk** | About 20 GB free. The app itself is about 17 MB. Android takes the rest: about 7.5 GB for the emulator and system images, and up to 12.5 GB for the device, including a snapshot the size of its memory |
 | **Network** | Needed for the first run and to download apps |
@@ -88,7 +88,8 @@ download goes ahead anyway, and only the first boot waits until acceleration wor
 **You choose where Android is stored.** It is by far the largest thing the app downloads. It goes
 to `%LOCALAPPDATA%\open-emulator` at first. If your system drive is small, choose another folder in
 Settings → Storage. What is already downloaded moves to the new folder instead of being downloaded
-again, and the change takes effect when the app restarts.
+again, and the change takes effect when the app restarts. If the first download fails for lack of
+room, **Change folder** is right there on the setup screen.
 
 If something fails, the setup screen says what failed and offers **Try again**. **Choose another
 version** goes back to the question; it is also there beside Google's licence and while the download
@@ -104,7 +105,7 @@ The title bar holds:
 
 - The **Device / Apps / Store / Settings** tabs.
 - The device's state. Once Android is running, this includes its version and API level.
-- **Start** and **Stop**.
+- **Start** and **Stop**, and **Cancel** while Android is starting.
 - The **Android** menu, which switches between [Android versions](#android-versions).
 - The **Account** chip.
 
@@ -124,7 +125,24 @@ buttons stay where you are putting keys.
 
 Mouse and keyboard go back over the same gRPC service, so a tap reaches Android in about a fifth of
 a millisecond. Press, drag and let go as on a touch screen. The mouse wheel scrolls, and typing goes
-to the field that has focus in Android.
+to the field that has focus in Android. The right mouse button goes back, unless the app has a key map.
+
+**A gamepad works at once.** Android gets a gamepad of its own that does what yours does, and games
+that know gamepads take it. Give its buttons places on the screen instead, in the
+[key map](#key-mapping), for games that do not.
+
+**Files.** Drop any file on the window and it is in Android's Downloads. An `.apk`, `.xapk` or
+`.apks` is installed instead. **Apps → Send files** and **Get files** do the same with buttons:
+Get files copies Android's Downloads, pictures, videos, music and documents into a folder
+`open-emulator` in your own Downloads.
+
+**Screenshots** go straight to your Pictures, in the folder `open-emulator`. Windows records a
+video of the window with Win+Alt+R.
+
+**Closing the window** asks what to do with Android: stop it, which saves it as it is, or keep it
+running for next time. It can remember the answer, and Settings changes it.
+
+Only one open-emulator runs at a time. Starting it again brings its window to the front.
 
 To use the emulator's own window instead, with its toolbar down the side, turn on **Show the
 emulator's own window** in Settings → Display. If the gRPC service cannot be reached, the app falls
@@ -141,11 +159,19 @@ button on the tool rail opens the editor beside the screen:
 - **A key on a button**: click the spot on Android's screen, then press the key. A badge with the
   key's name marks the spot. Holding the key holds a finger there, so long presses work, and so do
   several keys at once.
+- **More than a tap**: click a key's badge and choose that it taps again and again while you hold it,
+  or that it swipes up, down, left or right.
 - **A movement stick**: **+ WASD stick** or **+ Arrow stick**. Its finger lands on the stick's centre
   and slides toward the keys you hold, diagonals included, then lifts when you let go. Drag it onto
   the game's stick; **−** and **+** set how far it reaches.
+- **Looking around with the mouse**: **+ Mouse aim**, for games seen through somebody's eyes. Its key
+  takes the mouse, and moving it then looks around. The same key, or Esc, gives it back.
+- **Buttons of the mouse and of a gamepad** can be mapped like keys. Once one of the gamepad's is in an
+  app's map, its left stick pushes the movement stick and its right stick looks around.
 - Drag a badge to move it. Click one, then press another key to change it, or Delete to remove it.
   **Clear** removes all of the app's keys, after a second click.
+- **Save to a file** and **Load from a file** carry a map to another PC. An app without keys can begin
+  with those of another app.
 
 Each app keeps its own keys, saved as soon as they change; the app checks which one is on the screen
 every few seconds while it shows. **Alt+K** turns mapping on and off, and **Show keys on the
@@ -165,16 +191,18 @@ over its name. Macros are kept on this PC and work in any app.
 
 ### Apps
 
-Everything installed on the device, as tiles. Click one to launch it.
+Everything installed on the device, with its real name and picture. Click one to launch it. Its menu
+can force it to stop, open its page in Android's settings, delete what it has saved, uninstall it, or
+put its **icon on your desktop**: that icon starts open-emulator and Android if need be, then the app.
 
 ### Store
 
 One search box covers three sources. Pick one with the chips above the results. The Store opens on
-**Google Play**:
+**Google Play** if the Android version you use has the Play Store, and on **F-Droid** if not:
 
 | Source | What it is |
 |---|---|
-| **Google Play** | The apps and games people actually use. The Store opens on popular apps and popular games, and searches all of Google Play when you press Enter. Each app has its page: rating, downloads, age rating, price, in-app purchases, screenshots and description. **Install** opens the app in the real Play Store on the device, where you press Install, the same as on a phone; the tile reads **Installed** once it is on the device. That needs the **Play Store** Android version and a Google account signed in on the device. On another version, the app's page tells you to switch. |
+| **Google Play** | The apps and games people actually use. Shows popular apps and popular games, and searches all of Google Play when you press Enter. Each app has its page: rating, downloads, age rating, price, in-app purchases, screenshots and description. **Install** opens the app in the real Play Store on the device, where you press Install, the same as on a phone; the tile reads **Installed** once it is on the device. That needs the **Play Store** Android version and a Google account signed in on the device. On another version, the app's page tells you to switch. |
 | **F-Droid** | About 5,000 open-source apps. The catalogue is downloaded once and searched on your PC, so results are instant and work offline. An app's page lists F-Droid's warnings about it, such as ads, tracking or non-free parts. Every download is checked against the SHA-256 F-Droid publishes before it reaches the device. |
 | **On this PC** | Press **Install from file**, or drag a file onto the window. It takes `.apk`, plus the `.xapk` and `.apks` bundles that games usually come in. For a bundle, the app picks the parts that match the device's processor and installs them together, OBB game data included. |
 
@@ -206,21 +234,28 @@ automatically.
 ### Settings
 
 Everything is set in the app; there is no file to edit. If hardware acceleration is missing, a
-banner at the top says what is left to do.
+banner says why Android will be slow, with a button that turns it on where the app can.
 
 - **Appearance**: System (follows Windows), Light or Dark.
 - **Device identity**: which phone model the device reports itself as.
 - **Display**:
   - **Interface size**, which sets how large Android draws things (its density, in dpi).
+  - **Sharpness**: as sharp as the window, 1080p or 720p. Fewer pixels make heavy games faster. It
+    changes at once.
+  - **Show how many frames a second Android draws**, in the corner of the picture.
   - **Show the emulator's own window**, off by default. When it's on, Android opens in the
     emulator's own window, with its toolbar down the side, instead of inside the app.
 - **Performance**: sliders for **Processor** cores (up to 6, the most the emulator can give
   Android) and **Memory**. Next to them are this PC's processors and memory, the graphics mode, and
   whether acceleration is working.
+- **When you close open-emulator**: ask, stop Android, or keep it running.
 - **Storage**: where Android is stored.
   - **Change folder** moves what is already there. Stop Android first.
   - **Free** deletes downloaded archives and temporary files. It never touches the installed SDK
     or a device.
+- **Android on this PC**: every version that is here and what it takes. **Delete** removes one that you
+  do not use, with its apps and files. **Erase this phone** begins the one in use anew, without
+  downloading anything. Both ask first, need Android to be stopped, and cannot be undone.
 - **Antivirus**: an optional Windows Defender exclusion for the emulator's folder. Defender scans
   everything the device writes to disk, which slows starts down. The exclusion is added only when
   you turn it on, and Windows asks for permission.
@@ -236,10 +271,15 @@ effect the next time the device starts.
 | Keys | Does |
 |---|---|
 | Alt+1 to Alt+4 | Device, Apps, Store, Settings |
-| Alt+S | Starts or stops the device |
+| Alt+S | Starts or stops the device, or cancels a start |
 | Alt+A | Account |
-| Alt+← | Android Back |
+| Alt+← | Android Back, as the right mouse button |
+| Alt+H, Alt+R | Android Home, recent apps |
+| Alt+P | Screenshot, saved in your Pictures |
 | Alt+K | Turns key mapping on or off |
+| F11 | Fullscreen |
+| Ctrl+C, X, V, A, Z | Copy, cut, paste, select all and undo in Android |
+| Win+Alt+R | Records the window as a video; Windows does this one |
 | F1 to F12 | Plays or stops the macro on that key |
 | Esc | Closes the open panel or menu, or leaves fullscreen |
 
@@ -314,7 +354,7 @@ You need Rust 1.90 or newer with the **MSVC** toolchain on Windows. The MSVC too
 Studio Build Tools with the C++ workload.
 
 ```bash
-cargo build --release -p oe-ui      # target/release/open-emulator.exe
+cargo build --release -p oe-ui -p oe-vmm      # target/release/open-emulator.exe and open-vmm.exe
 cargo run --release -p oe-ui        # build and start it
 cargo test --workspace              # the whole test suite
 cargo xtask dist                    # release build + installer + latest.yml in target/dist/

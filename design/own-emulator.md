@@ -121,7 +121,7 @@ interruption and its interrupt shadow along with the APIC.
   names it after the port below (5555 is `emulator-5554`), so the store, installs and settings keep
   working unchanged.
 - **Input:** a touch screen with ten fingers and a keyboard, named as the emulator names them, so that
-  Android's own settings files for them apply.
+  Android's own settings files for them apply. A second keyboard has what those files leave out.
 - **Picture:** Android writes its drawing commands into memory it shares with `gfxstream`, through
   Google's shared-memory device, which we write. The picture is first copied once on the graphics card into a
   texture both processes can open; directly shared later. Changing the window's size should
