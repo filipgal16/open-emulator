@@ -131,6 +131,13 @@ impl Way {
             bell.ring();
         }
     }
+
+    /// Presses a key and releases it.
+    fn tap(&self, code: u16) {
+        for down in [1, 0] {
+            self.send([(kind::KEY, code, down)]);
+        }
+    }
 }
 
 /// A touch screen or a keyboard, as the guest sees it.
@@ -278,6 +285,8 @@ impl Touch {
 /// Presses keys.
 pub struct Keys {
     way: Arc<Way>,
+    /// To the other keyboard: see [`keyboards`].
+    beside: Arc<Way>,
 }
 
 /// What the keys of a US keyboard type, row by row: the number of the first key, and the characters without and
@@ -292,8 +301,7 @@ const ROWS: [(u16, &str, &str); 6] = [
     (399, "`", "~"),
 ];
 
-/// Keys by name. The names are those of web pages, which Google's emulator uses too. Android's table has nothing
-/// for Delete, and takes the PC's Home and End for the phone's home button and for hanging up.
+/// Keys by name. The names are those of web pages, which Google's emulator uses too.
 const NAMED: [(&str, u16); 14] = [
     ("Escape", 1),
     ("Backspace", 14),
@@ -311,15 +319,29 @@ const NAMED: [(&str, u16); 14] = [
     ("AppSwitch", 580),
 ];
 
-const SHIFT: u16 = 42;
+/// The keys of the other keyboard.
+const BESIDE: [(&str, u16); 5] = [("Home", 102), ("PageUp", 104), ("End", 107), ("PageDown", 109), ("Delete", 111)];
+/// The letters that mean something with Control: select all, undo, cut, copy and paste.
+const WITH_CONTROL: [(char, u16); 5] = [('a', 30), ('z', 44), ('x', 45), ('c', 46), ('v', 47)];
 
-/// The phone's keys, and a keyboard.
-pub fn keyboard() -> (Input, Keys) {
+const SHIFT: u16 = 42;
+const CONTROL: u16 = 29;
+
+/// The phone's keys and a keyboard, and another keyboard with what is missing on that one. Android's table for the
+/// first has nothing for Delete, on Android 11 nothing for Control, and takes the PC's Home and End for the phone's
+/// home button and for hanging up. The second has no name that Android knows, so it is taken for any PC's. Without
+/// a Q it is none that somebody could type on, so Android still shows its own keyboard.
+pub fn keyboards() -> (Input, Input, Keys) {
     let typing = ROWS.iter().flat_map(|(first, keys, _)| *first..*first + keys.len() as u16);
     let codes = typing.chain(NAMED.map(|(_, code)| code)).chain([SHIFT]);
-    let way = Arc::new(Way::default());
-    let description = Description::new("qwerty2", vec![([question::CODES, kind::KEY as u8], bits(codes))]);
-    (Input { description, way: way.clone() }, Keys { way })
+    let beside = BESIDE.map(|(_, code)| code).into_iter().chain(WITH_CONTROL.map(|(_, code)| code)).chain([CONTROL]);
+    let input = |name: &str, codes: Vec<u8>| Input {
+        description: Description::new(name, vec![([question::CODES, kind::KEY as u8], codes)]),
+        way: Arc::default(),
+    };
+    let (first, second) = (input("qwerty2", bits(codes)), input("open-emulator keys", bits(beside)));
+    let keys = Keys { way: first.way.clone(), beside: second.way.clone() };
+    (first, second, keys)
 }
 
 /// The key that types a character, and whether shift is held with it.
@@ -331,13 +353,25 @@ fn typed(character: char) -> Option<(u16, bool)> {
 }
 
 impl Keys {
-    /// Presses the key with this name, and releases it. Says whether there is one.
+    /// Presses the key with this name, and releases it, or a letter with Control: "Control+a". Says whether there
+    /// is one.
     pub fn press(&self, name: &str) -> bool {
-        let named = NAMED.iter().find(|(known, _)| *known == name);
-        if let Some((_, code)) = named {
-            self.tap(*code);
+        if let Some(letter) = name.strip_prefix("Control+") {
+            let Some((_, code)) = WITH_CONTROL.iter().find(|(known, _)| letter.chars().eq([*known])) else { return false };
+            self.beside.send([(kind::KEY, CONTROL, 1)]);
+            self.beside.tap(*code);
+            self.beside.send([(kind::KEY, CONTROL, 0)]);
+            return true;
         }
-        named.is_some()
+        let place = |keys: &[(&str, u16)]| keys.iter().find(|(known, _)| *known == name).map(|(_, code)| *code);
+        if let Some(code) = place(&NAMED) {
+            self.way.tap(code);
+        } else if let Some(code) = place(&BESIDE) {
+            self.beside.tap(code);
+        } else {
+            return false;
+        }
+        true
     }
 
     /// Types a text. Characters without a key are left out.
@@ -346,16 +380,10 @@ impl Keys {
             if shift {
                 self.way.send([(kind::KEY, SHIFT, 1)]);
             }
-            self.tap(code);
+            self.way.tap(code);
             if shift {
                 self.way.send([(kind::KEY, SHIFT, 0)]);
             }
-        }
-    }
-
-    fn tap(&self, code: u16) {
-        for down in [1, 0] {
-            self.way.send([(kind::KEY, code, down)]);
         }
     }
 }
@@ -395,12 +423,15 @@ mod tests {
         assert_eq!(ask(&screen, 0x12, 0x35), [[0; 4], 1079u32.to_le_bytes(), [0; 4], [0; 4], [0; 4]].concat());
         assert_eq!(ask(&screen, 0x12, 0), b"", "no such axis");
 
-        let (keyboard, _) = keyboard();
+        let (keyboard, beside, _) = keyboards();
         let keys = ask(&keyboard, 0x11, 1);
-        let has = |code: usize| keys.get(code / 8).is_some_and(|byte| byte >> (code % 8) & 1 == 1);
-        assert_eq!([1, 2, 13, 15, 28, 30, 42, 53, 57, 116, 580].map(has), [true; 11]);
-        assert_eq!([0, 29, 54, 581].map(has), [false; 4]);
+        let has = |keys: &[u8], code: usize| keys.get(code / 8).is_some_and(|byte| byte >> (code % 8) & 1 == 1);
+        assert_eq!([1, 2, 13, 15, 28, 30, 42, 53, 57, 116, 580].map(|code| has(&keys, code)), [true; 11]);
+        assert_eq!([0, 29, 54, 581].map(|code| has(&keys, code)), [false; 4]);
         assert!(keys.len() <= 128, "it fits");
+        let keys = ask(&beside, 0x11, 1);
+        assert_eq!([29, 30, 44, 102, 111, 16].map(|code| has(&keys, code)), [true, true, true, true, true, false], "no Q");
+        assert_eq!(ask(&beside, 1, 0), b"open-emulator keys");
     }
 
     #[test]
@@ -444,9 +475,13 @@ mod tests {
 
     #[test]
     fn keys_type() {
-        let (keyboard, keys) = keyboard();
+        let (keyboard, beside, keys) = keyboards();
         assert!(keys.press("GoHome") && !keys.press("F13") && !keys.press(""));
         assert_eq!(keyboard.events(), [(1, 102, 1), (0, 0, 0), (1, 102, 0), (0, 0, 0)]);
+        assert!(keys.press("Control+a") && !keys.press("Control+") && !keys.press("Control+ab") && !keys.press("Control+A"));
+        assert!(keys.press("Delete") && beside.way.waiting.lock().unwrap().len() > 8 && keyboard.events().is_empty());
+        let pressed: Vec<_> = beside.events().into_iter().filter(|event| event.0 == 1).collect();
+        assert_eq!(pressed, [(1, 29, 1), (1, 30, 1), (1, 30, 0), (1, 29, 0), (1, 111, 1), (1, 111, 0)]);
         keys.write("żA");
         let pressed: Vec<_> = keyboard.events().into_iter().filter(|event| event.0 == 1).collect();
         assert_eq!(pressed, [(1, 42, 1), (1, 30, 1), (1, 30, 0), (1, 42, 0)]);

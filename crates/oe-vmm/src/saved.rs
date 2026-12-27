@@ -191,11 +191,22 @@ impl Shelf {
     /// Throws away what was saved here. After this nobody can go on from it, not even if its files stay.
     pub fn clear(&self) -> Result<()> {
         let path = |name| self.folder.join(name);
-        match File::options().write(true).open(path(STATE)) {
+        let mut options = File::options();
+        options.write(true);
+        // Only these few bytes have to be on the disk before the machine goes on. The rest of the file may still be on
+        // its way there, and waiting for it takes as long as the disk likes.
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            const FILE_FLAG_WRITE_THROUGH: u32 = 0x8000_0000;
+            options.custom_flags(FILE_FLAG_WRITE_THROUGH);
+        }
+        match options.open(path(STATE)) {
             Err(error) if error.kind() == ErrorKind::NotFound => {}
             state => {
                 let state = state?;
                 fileio::write_all(&state, 0, &[0; size_of::<u64>()]).map_err(Error::other)?;
+                #[cfg(not(windows))]
                 state.sync_all()?;
             }
         }

@@ -7,7 +7,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use crate::net::packet::{ETHERNET, IP, Mac};
-use crate::net::{self, Card, NameServer, Router};
+use crate::net::{self, Card, NameServers, Router};
 use crate::record::{Kept, Record};
 use crate::virtio::queue::{Chain, Queue};
 use crate::virtio::{Bell, Device, Kind, Settings};
@@ -31,7 +31,7 @@ const HEAD: usize = 12;
 const MAC: Mac = [0x52, 0x54, 0x00, 0x12, 0x34, 0x56];
 
 pub struct NetworkCard {
-    find_names: Option<NameServer>,
+    find_names: Option<NameServers>,
     router: Option<Router>,
     /// Buffers the guest gave us that were too few for the packet at hand.
     spare: Vec<Chain>,
@@ -39,7 +39,7 @@ pub struct NetworkCard {
 }
 
 impl NetworkCard {
-    pub fn new(find_names: NameServer) -> Self {
+    pub fn new(find_names: NameServers) -> Self {
         Self { find_names: Some(find_names), router: None, spare: Vec::new(), packet: vec![0; HEAD + (1 << 16) + 64] }
     }
 }

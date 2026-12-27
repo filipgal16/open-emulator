@@ -137,7 +137,7 @@ mod tests {
     use std::io::Cursor;
 
     use super::*;
-    use crate::virtio::input::{Input, keyboard, touch_screen};
+    use crate::virtio::input::{Input, keyboards, touch_screen};
 
     /// Somebody who has said all of this already, and what they hear.
     struct Caller(Cursor<Vec<u8>>, Vec<u8>);
@@ -159,7 +159,7 @@ mod tests {
     }
 
     fn machine() -> (Control, Input, Input) {
-        let ((screen, touch), (keyboard, keys)) = (touch_screen(100, 200), keyboard());
+        let ((screen, touch), (keyboard, _, keys)) = (touch_screen(100, 200), keyboards());
         let (touch, keys, switch) = (Arc::new(Mutex::new(touch)), Arc::new(keys), Switch::default());
         (Control { touch, keys, adb_port: Some(5555), switch, can_save: true, is_saved: true }, screen, keyboard)
     }

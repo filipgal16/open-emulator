@@ -188,39 +188,46 @@ impl Drop for Watcher {
     }
 }
 
-/// Tells which name server this PC uses.
-pub type NameServer = Box<dyn FnMut() -> Option<Ipv4Addr> + Send>;
+/// Tells which name servers this PC uses, the first one first.
+pub type NameServers = Box<dyn FnMut() -> Vec<Ipv4Addr> + Send>;
 
 /// How long an answer to that holds. A laptop moves from one network to another.
 const NAMES_PATIENCE: Duration = Duration::from_secs(10);
 /// How long everything else may wait for the answer if there is none yet. It normally takes a millisecond.
 const NAMES_MOMENT: Duration = Duration::from_millis(500);
+/// How long a name server may take to answer. After that the next question goes to the next one.
+const NAMES_SILENCE: Duration = Duration::from_secs(1);
 
-/// Asks for the name server on a thread of its own, because nobody knows how long Windows takes.
+/// Asks for the name servers on a thread of its own, because nobody knows how long Windows takes.
 struct Names {
     ask: Sender<()>,
-    told: Receiver<Option<Ipv4Addr>>,
-    known: Option<Ipv4Addr>,
+    told: Receiver<Vec<Ipv4Addr>>,
+    known: Vec<Ipv4Addr>,
+    /// The one that is asked: the first, until it is silent. Asking them all at once would tell all of them what the
+    /// user is looking for, and one that knows less would answer for one that knows more.
+    current: Option<Ipv4Addr>,
+    /// Since when a question to it has had no answer.
+    silent: Option<Instant>,
     asked: Option<Instant>,
     /// The last question has no answer yet.
     is_open: bool,
 }
 
 impl Names {
-    fn new(mut find: NameServer) -> Result<Self> {
+    fn new(mut find: NameServers) -> Result<Self> {
         let (ask, questions) = channel();
         let (tell, told) = channel();
         std::thread::Builder::new()
             .name("name server".to_string())
             .spawn(move || while questions.recv().is_ok() && tell.send(find()).is_ok() {})?;
-        Ok(Self { ask, told, known: None, asked: None, is_open: false })
+        Ok(Self { ask, told, known: Vec::new(), current: None, silent: None, asked: None, is_open: false })
     }
 
     fn server(&mut self, now: Instant) -> Option<Ipv4Addr> {
         let mut patience = Duration::ZERO;
         if !self.is_open && self.asked.is_none_or(|asked| now.duration_since(asked) >= NAMES_PATIENCE) {
             (self.is_open, self.asked) = (self.ask.send(()).is_ok(), Some(now));
-            if self.known.is_none() {
+            if self.current.is_none() {
                 patience = NAMES_MOMENT;
             }
         }
@@ -228,8 +235,34 @@ impl Names {
             && let Ok(answer) = self.told.recv_timeout(patience)
         {
             (self.known, self.is_open) = (answer, false);
+            if self.current.is_none_or(|current| !self.known.contains(&current)) {
+                (self.current, self.silent) = (self.known.first().copied(), None);
+            }
         }
-        self.known
+        self.current
+    }
+
+    /// Where a question goes that the guest has now. It asks again when it hears nothing.
+    fn question(&mut self, now: Instant) {
+        let Some(current) = self.server(now) else { return };
+        match self.silent.map(|since| now.duration_since(since)) {
+            // Long ago, only one question was in vain. That says nothing.
+            Some(silence) if silence >= NAMES_PATIENCE * 3 => self.silent = Some(now),
+            Some(silence) if silence >= NAMES_SILENCE => {
+                let place = self.known.iter().position(|server| *server == current).unwrap_or(0);
+                (self.current, self.silent) = (self.known.get((place + 1) % self.known.len().max(1)).copied(), Some(now));
+            }
+            Some(_) => {}
+            None => self.silent = Some(now),
+        }
+    }
+
+    /// Whether this is one of them, which has just answered.
+    fn answered(&mut self, from: Ipv4Addr) -> bool {
+        if self.current == Some(from) {
+            self.silent = None;
+        }
+        self.known.contains(&from)
     }
 }
 
@@ -279,7 +312,7 @@ impl Router {
     /// something for the guest, and at least once per `rhythm` if there is one.
     ///
     /// Without its threads there is no network, but there is still a machine.
-    pub fn new(guest_mac: Mac, find_names: NameServer, bell: Arc<dyn Bell>, rhythm: Option<Duration>) -> Option<Self> {
+    pub fn new(guest_mac: Mac, find_names: NameServers, bell: Arc<dyn Bell>, rhythm: Option<Duration>) -> Option<Self> {
         let threads = Watcher::new(bell, rhythm).and_then(|watcher| Ok((watcher, Names::new(find_names)?)));
         let (watcher, names) = threads.map_err(|error| note!("there is no network: {error}")).ok()?;
         Some(Self {
@@ -464,6 +497,9 @@ impl Router {
         self.watcher.registry.register(&mut stream, token, interest)?;
         // The guest decides what goes into one packet.
         let _ = stream.set_nodelay(true);
+        // Android's own questions whether anybody is there are answered by this router.
+        #[cfg(windows)]
+        oe_win::system::keep_alive(&stream);
         Ok((token, Outside { stream, has_news: false, interest: Some(interest), queued: false }))
     }
 
@@ -493,6 +529,9 @@ impl Router {
             }
             return;
         }
+        if ip.to == NAME_SERVER {
+            self.names.question(now);
+        }
         let Some(real) = self.real(ip.to, now) else { return };
         if let Ok(port) = self.udp_port(from, now) {
             port.used = now;
@@ -508,8 +547,10 @@ impl Router {
             if self.udp.len() >= UDP_MOST {
                 self.close_idle_udp(now);
             }
-            if self.udp.len() >= UDP_MOST {
-                return Err(ErrorKind::QuotaExceeded.into());
+            if self.udp.len() >= UDP_MOST
+                && let Some(oldest) = self.udp.iter().min_by_key(|(_, port)| port.used).map(|(guest_port, _)| *guest_port)
+            {
+                self.close_udp(oldest);
             }
             let mut socket = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0).into())?;
             let token = self.token();
@@ -518,6 +559,13 @@ impl Router {
             self.udp.insert(guest_port, UdpPort { socket, token, used: now, asks_names: false });
         }
         self.udp.get_mut(&guest_port).ok_or_else(|| Error::from(ErrorKind::NotFound))
+    }
+
+    fn close_udp(&mut self, guest_port: u16) {
+        if let Some(mut port) = self.udp.remove(&guest_port) {
+            let _ = self.watcher.registry.deregister(&mut port.socket);
+            self.udp_ports.remove(&port.token);
+        }
     }
 
     fn close_idle_udp(&mut self, now: Instant) {
@@ -554,16 +602,13 @@ impl Router {
                 Err(error) if error.kind() == ErrorKind::WouldBlock => return true,
                 _ => {
                     // The port is broken. The guest's next packet opens a new one.
-                    if let Some(mut port) = self.udp.remove(&guest_port) {
-                        let _ = self.watcher.registry.deregister(&mut port.socket);
-                        self.udp_ports.remove(&port.token);
-                    }
+                    self.close_udp(guest_port);
                     return true;
                 }
             };
             port.used = now;
             let known = match *from.ip() {
-                address if port.asks_names && Some(address) == self.names.known => NAME_SERVER,
+                address if port.asks_names && self.names.answered(address) => NAME_SERVER,
                 Ipv4Addr::LOCALHOST => ROUTER,
                 address => address,
             };
@@ -787,7 +832,7 @@ mod tests {
 
     impl Test {
         fn new(names: Option<Ipv4Addr>) -> Self {
-            let mut test = Self::asking(Box::new(move || names));
+            let mut test = Self::asking(Box::new(move || names.into_iter().collect()));
             // A slow PC may need longer for this than a question waits.
             while test.router.names.server(Instant::now()) != names {
                 std::thread::yield_now();
@@ -795,7 +840,7 @@ mod tests {
             test
         }
 
-        fn asking(find_names: NameServer) -> Self {
+        fn asking(find_names: NameServers) -> Self {
             let bell: Arc<dyn Bell> = Arc::new(PlainBell::default());
             Self { router: Router::new(MAC, find_names, bell.clone(), None).unwrap(), bell }
         }
@@ -864,7 +909,7 @@ mod tests {
         server.set_nonblocking(true).unwrap();
         let question = udp(NAME_SERVER, server.local_addr().unwrap().port(), b"name?");
         let (answer, answers) = channel();
-        let mut test = Test::asking(Box::new(move || answers.recv().ok()));
+        let mut test = Test::asking(Box::new(move || answers.recv().into_iter().collect()));
         let start = Instant::now();
         for _ in 0..20 {
             test.router.receive(&question, Instant::now());
@@ -885,7 +930,7 @@ mod tests {
         let count = times.clone();
         let mut names = Names::new(Box::new(move || {
             count.fetch_add(1, Ordering::Relaxed);
-            None
+            Vec::new()
         }))
         .unwrap();
         let start = Instant::now();
@@ -895,6 +940,40 @@ mod tests {
         while times.load(Ordering::Relaxed) < 2 {
             names.server(start + NAMES_PATIENCE);
         }
+    }
+
+    #[test]
+    fn a_silent_name_server_makes_way_for_the_next() {
+        let [first, second] = [1, 2].map(|last| Ipv4Addr::new(192, 0, 2, last));
+        let mut names = Names::new(Box::new(move || vec![first, second])).unwrap();
+        let start = Instant::now();
+        while names.server(start).is_none() {
+            std::thread::yield_now();
+        }
+        let ask = |names: &mut Names, after: u64| {
+            let now = start + Duration::from_millis(after);
+            names.question(now);
+            names.server(now)
+        };
+        assert_eq!((ask(&mut names, 0), ask(&mut names, 900)), (Some(first), Some(first)));
+        assert!(names.answered(first) && !names.answered(GUEST));
+        assert_eq!((ask(&mut names, 5000), ask(&mut names, 5900)), (Some(first), Some(first)));
+        assert_eq!(ask(&mut names, 6100), Some(second), "the first one is silent");
+        assert!(names.answered(first), "too late, but it is an answer");
+        assert!(names.answered(second));
+        assert_eq!((ask(&mut names, 8000), ask(&mut names, 60_000)), (Some(second), Some(second)), "the last question was long ago");
+        assert_eq!(ask(&mut names, 61_100), Some(first), "around and around");
+    }
+
+    #[test]
+    fn a_new_udp_port_takes_the_place_of_the_one_that_was_quiet_the_longest() {
+        let mut test = Test::new(None);
+        let start = Instant::now();
+        for port in 0..=UDP_MOST as u16 {
+            test.router.udp_port(port, start + Duration::from_millis(port.into())).unwrap();
+        }
+        assert_eq!((test.router.udp.len(), test.router.udp_ports.len()), (UDP_MOST, UDP_MOST));
+        assert!(!test.router.udp.contains_key(&0) && test.router.udp.contains_key(&(UDP_MOST as u16)));
     }
 
     #[test]
@@ -946,7 +1025,7 @@ mod tests {
         let server = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
         let port = server.local_addr().unwrap().port();
         let bell = Arc::new(Count::default());
-        let mut router = Router::new(MAC, Box::new(|| None), bell.clone(), None).unwrap();
+        let mut router = Router::new(MAC, Box::new(Vec::new), bell.clone(), None).unwrap();
         let send = |router: &mut Router, sequence: u32, flags: u8, data: &[u8]| {
             let segment = Segment { from: 5000, to: port, window: 1000, sequence, acknowledged: 2, flags, data, ..Segment::default() };
             let heads = packet::heads(ROUTER_MAC, MAC, GUEST, ROUTER, packet::TCP_PROTOCOL, segment.head().len() + data.len());
@@ -987,7 +1066,7 @@ mod tests {
         let server = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
         let port = server.local_addr().unwrap().port();
         let bell = Arc::new(Count::default());
-        let mut router = Router::new(MAC, Box::new(|| None), bell.clone(), None).unwrap();
+        let mut router = Router::new(MAC, Box::new(Vec::new), bell.clone(), None).unwrap();
         // The guest's segments, and what it got from the other side in the right order.
         let (mut up, mut down) = (11u32, Vec::new());
         let send = |router: &mut Router, sequence: u32, acknowledged: u32, flags: u8, data: &[u8]| {

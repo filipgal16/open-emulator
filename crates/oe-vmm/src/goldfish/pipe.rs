@@ -128,8 +128,10 @@ impl Channel {
         let Some(service) = &mut self.service else { return Ok(FAILED) };
         let mut answer = Vec::new();
         let goes_on = service.hear(&data, &mut answer);
+        // A long text that the service says by itself is no fault of the guest's.
+        let unread_fits = answer.is_empty() || self.unread.len() + answer.len() <= UNREAD_MOST;
         self.unread.extend(answer);
-        if self.unread.len() > UNREAD_MOST {
+        if !unread_fits {
             // Thrown away, not just emptied, so that the room it took is free again.
             self.unread = VecDeque::new();
             self.service = None;

@@ -14,7 +14,7 @@ use std::time::Instant;
 
 use crate::net::packet::{self, ETHERNET, Mac};
 use crate::net::wifi::{self, AccessPoint, BEAT, FREQUENCY};
-use crate::net::{self, Card, NameServer, Router};
+use crate::net::{self, Card, NameServers, Router};
 use crate::record::{Kept, Record};
 use crate::virtio::queue::{Chain, Queue};
 use crate::virtio::{Bell, Device, Kind, Settings};
@@ -61,7 +61,7 @@ const GUEST_MAC: Mac = [2, 0, 0, 0, 0, 1];
 pub const RADIO: &str = "5554";
 
 pub struct Wifi {
-    find_names: Option<NameServer>,
+    find_names: Option<NameServers>,
     router: Option<Router>,
     air: Air,
     message: Vec<u8>,
@@ -80,7 +80,7 @@ struct Air {
 }
 
 impl Wifi {
-    pub fn new(find_names: NameServer) -> Self {
+    pub fn new(find_names: NameServers) -> Self {
         let air = Air {
             radio: None,
             point: AccessPoint::default(),
@@ -387,7 +387,7 @@ mod tests {
 
     #[test]
     fn every_frame_is_confirmed() {
-        let mut wifi = Wifi::new(Box::new(|| None));
+        let mut wifi = Wifi::new(Box::new(Vec::new));
         for (frequency, flags) in [(FREQUENCY + 5, 3), (FREQUENCY, 7)] {
             let messages = hear(&mut wifi, &joining(frequency));
             let facts: [(u16, &[u8]); 5] = [
@@ -411,7 +411,7 @@ mod tests {
     fn half_a_message_does_no_harm() {
         let whole = joining(FREQUENCY);
         for size in 0..whole.len() {
-            let mut wifi = Wifi::new(Box::new(|| None));
+            let mut wifi = Wifi::new(Box::new(Vec::new));
             hear(&mut wifi, &whole[..size]);
             assert_eq!(wifi.air.point.carry([8, 0]), None, "{size} bytes are not enough to join");
         }
@@ -422,7 +422,7 @@ mod tests {
         const OTHER: Mac = [2, 0x15, 0xB2, 0, 1, 0];
         const SEARCH: u8 = 0x40;
         const LEAVE: u8 = 0xA0;
-        let mut wifi = Wifi::new(Box::new(|| None));
+        let mut wifi = Wifi::new(Box::new(Vec::new));
         for (radio, kind, joined) in [(OTHER, SEARCH, OTHER), (PHONE, 0, PHONE), (OTHER, SEARCH, PHONE), (PHONE, LEAVE, PHONE), (OTHER, SEARCH, OTHER)] {
             hear(&mut wifi, &sending(radio, kind, FREQUENCY));
             assert_eq!(wifi.air.radio, Some(joined));
@@ -432,7 +432,7 @@ mod tests {
     #[test]
     fn a_phone_that_sends_all_the_time_still_hears_the_beacon() {
         const PACKET: u8 = 0x08;
-        let mut wifi = Wifi::new(Box::new(|| None));
+        let mut wifi = Wifi::new(Box::new(Vec::new));
         hear(&mut wifi, &joining(FREQUENCY));
         let ((from, mut phone), (to, mut air)) = (queue(false), queue(false));
         phone.offer(&[&sending(PHONE, PACKET, FREQUENCY)], &[]);
@@ -449,7 +449,7 @@ mod tests {
 
     #[test]
     fn a_packet_too_long_for_the_radio_goes_in_pieces() {
-        let mut wifi = Wifi::new(Box::new(|| None));
+        let mut wifi = Wifi::new(Box::new(Vec::new));
         let (mut queue, mut driver) = queue(false);
         hear(&mut wifi, &joining(FREQUENCY));
         let packet = |size| {
@@ -476,7 +476,7 @@ mod tests {
 
     #[test]
     fn the_phone_stays_joined_after_the_machine_was_saved() {
-        let (mut before, mut after) = (Wifi::new(Box::new(|| None)), Wifi::new(Box::new(|| None)));
+        let (mut before, mut after) = (Wifi::new(Box::new(Vec::new)), Wifi::new(Box::new(Vec::new)));
         hear(&mut before, &joining(FREQUENCY));
         before.air.waiting.push_back(vec![1, 2, 3]);
         crate::record::test::pass(&mut before, &mut after);
@@ -486,7 +486,7 @@ mod tests {
 
     #[test]
     fn a_packet_goes_through_the_air() {
-        let mut wifi = Wifi::new(Box::new(|| None));
+        let mut wifi = Wifi::new(Box::new(Vec::new));
         let (mut queue, mut driver) = queue(false);
         let heads = [&PHONE[..], &ROUTER_MAC, &[8, 0], b"heads"].concat();
         assert!(ToPhone { queue: &mut queue, air: &mut wifi.air }.send(&heads, [b"lost", b""], None), "nobody there");

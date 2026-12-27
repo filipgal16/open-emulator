@@ -92,21 +92,46 @@ impl Image {
         Ok(())
     }
 
+    /// Gives up the content of a stretch, and its space on the real disk with it.
+    pub fn discard(&self, offset: u64, size: u64) -> Result<()> {
+        if self.read_only {
+            return Err(ErrorKind::PermissionDenied.into());
+        }
+        self.check(offset, usize::try_from(size).map_err(Error::other)?)?;
+        // Elsewhere the old content stays, which is allowed too.
+        #[cfg(windows)]
+        oe_win::system::clear(&self.file, offset, offset + size)?;
+        Ok(())
+    }
+
     /// Returns when everything written so far would survive a power cut.
     pub fn flush(&self) -> Result<()> {
         if self.read_only { Ok(()) } else { self.file.sync_data() }
     }
 }
 
-/// Makes a new disk full of zeros, which takes space on the real disk only as it is filled.
+/// Makes a new disk full of zeros, which takes space on the real disk only as it is filled, if that can have files with
+/// holes. External ones often cannot.
 ///
 /// Fails if the file exists.
 pub fn create(path: &Path, size: u64) -> Result<File> {
     let file = OpenOptions::new().read(true).write(true).create_new(true).open(path)?;
     // On other systems every file may have holes.
     #[cfg(windows)]
-    oe_win::system::make_sparse(&file)?;
-    file.set_len(size)?;
+    if oe_win::system::make_sparse(&file).is_err() {
+        let free = path.parent().and_then(oe_win::system::free_space);
+        if free.is_some_and(|free| free < size) {
+            let gb = size.div_ceil(1 << 30);
+            return Err(Error::new(ErrorKind::StorageFull, format!("this drive needs {gb} GB of free space for it, because it takes files only whole")));
+        }
+    }
+    let whole = file.set_len(size);
+    // Four gigabytes less one byte are the most that a file on a FAT32 drive can have.
+    if size > u64::from(u32::MAX) && whole.is_err() {
+        whole.map_err(|error| Error::new(error.kind(), format!("{error} Can this drive have files of more than 4 GB? One with FAT32 cannot.")))?;
+        return Ok(file);
+    }
+    whole?;
     Ok(file)
 }
 
@@ -130,9 +155,15 @@ mod tests {
         assert_eq!(data, [7; 512]);
         disk.read(512, &mut data).unwrap();
         assert_eq!(data, [0; 512]);
+        disk.discard(far - 512, 1024).unwrap();
+        disk.read(far, &mut data).unwrap();
+        // Windows has given the space back. Others may keep what was there.
+        assert_eq!(data, [if cfg!(windows) { 0 } else { 7 }; 512]);
+        assert!(disk.discard(far, 1024).is_err());
         assert!(disk.write(far + 1, &data).is_err());
         assert!(disk.read(u64::MAX, &mut data).is_err());
         drop(disk);
-        assert!(Image::read_only(&path).unwrap().write(0, &data).is_err());
+        let disk = Image::read_only(&path).unwrap();
+        assert!(disk.write(0, &data).is_err() && disk.discard(0, 512).is_err());
     }
 }

@@ -230,7 +230,7 @@ fn start(options: &Options) -> Result<(), String> {
         graphics = renderer.map(|renderer| Graphics { renderer, services: services.clone() });
         let (vsock, caller) = Vsock::new(services);
         devices.push((android::FREE_SLOT + 2, Box::new(vsock)));
-        let wifi = Wifi::new(Box::new(oe_win::system::name_server));
+        let wifi = Wifi::new(Box::new(oe_win::system::name_servers));
         devices.push((android::FREE_SLOT + 3, Box::new(wifi)));
         let speaker = options.sound.then(|| Box::new(PcSpeaker::default()) as Box<dyn Speaker>);
         if old {
@@ -246,9 +246,10 @@ fn start(options: &Options) -> Result<(), String> {
     devices.push((android::FREE_SLOT + 1, Box::new(Random)));
     let mut hands = None;
     if listener.is_some() {
-        let ((screen, touch), (keyboard, keys)) = (input::touch_screen(width, height), input::keyboard());
+        let ((screen, touch), (keyboard, beside, keys)) = (input::touch_screen(width, height), input::keyboards());
         devices.push((android::FREE_SLOT + 4, Box::new(screen)));
         devices.push((android::FREE_SLOT + 5, Box::new(keyboard)));
+        devices.push((android::FREE_SLOT + 7, Box::new(beside)));
         hands = Some((Arc::new(Mutex::new(touch)), Arc::new(keys)));
     }
 
@@ -296,7 +297,10 @@ fn start(options: &Options) -> Result<(), String> {
         note!("it goes on");
     }
     match machine.run() {
-        Ending::PowerOff => Ok(()),
+        Ending::PowerOff => {
+            note!("it is switched off");
+            Ok(())
+        }
         Ending::Saved => {
             note!("it is saved");
             Ok(())
