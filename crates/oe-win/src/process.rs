@@ -5,7 +5,10 @@
 //! exited can name an unrelated program later, and a stop would then end that program. Reading
 //! the image name as well lets a caller check that the pid is still the process it recorded.
 
-use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, WAIT_TIMEOUT};
+use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, INVALID_HANDLE_VALUE, WAIT_TIMEOUT};
+use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+    CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS,
+};
 use windows_sys::Win32::System::Threading::{
     GetCurrentProcess, OpenProcess, QueryFullProcessImageNameW, TerminateProcess, WaitForSingleObject, PROCESS_NAME_WIN32,
     PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE, PROCESS_TERMINATE,
@@ -30,6 +33,37 @@ impl Drop for Handle {
         // SAFETY: the handle came from OpenProcess and is closed exactly once.
         unsafe { CloseHandle(self.0) };
     }
+}
+
+/// Looks at every process there is now.
+pub(crate) fn each(mut look: impl FnMut(&PROCESSENTRY32W)) {
+    // SAFETY: plain Toolhelp calls; the entry is sized as the API requires and the snapshot is
+    // closed at the end.
+    unsafe {
+        let snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+        if snapshot.is_null() || snapshot == INVALID_HANDLE_VALUE {
+            return;
+        }
+        let mut entry: PROCESSENTRY32W = std::mem::zeroed();
+        entry.dwSize = std::mem::size_of::<PROCESSENTRY32W>() as u32;
+        let mut more = Process32FirstW(snapshot, &mut entry) != 0;
+        while more {
+            look(&entry);
+            more = Process32NextW(snapshot, &mut entry) != 0;
+        }
+        CloseHandle(snapshot);
+    }
+}
+
+/// Whether any process runs this program: `qemu-system-x86_64.exe`.
+pub fn is_running_anywhere(image: &str) -> bool {
+    let mut found = false;
+    each(|entry| {
+        let name = &entry.szExeFile;
+        let length = name.iter().position(|&unit| unit == 0).unwrap_or(name.len());
+        found |= String::from_utf16_lossy(&name[..length]).eq_ignore_ascii_case(image);
+    });
+    found
 }
 
 /// The file name of a process's executable (`qemu-system-x86_64.exe`), if it is still running.

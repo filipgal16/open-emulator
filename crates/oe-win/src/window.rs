@@ -13,12 +13,10 @@
 use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
 
-use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, SetLastError, HWND, INVALID_HANDLE_VALUE, LPARAM, POINT, RECT};
+use windows_sys::Win32::Foundation::{GetLastError, SetLastError, HWND, LPARAM, POINT, RECT};
 use windows_sys::Win32::Graphics::Gdi::ScreenToClient;
-use windows_sys::Win32::System::Diagnostics::ToolHelp::{
-    CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS,
-};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
+    AllowSetForegroundWindow, ASFW_ANY,
     EnumWindows, GetClassNameW, GetClientRect, GetWindow, GetWindowLongPtrW, GetWindowRect, GetWindowThreadProcessId, IsWindow,
     IsWindowVisible, SetParent, SetWindowLongPtrW, SetWindowPos, ShowWindow, GWL_EXSTYLE, GWL_STYLE, GW_OWNER,
     SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SW_HIDE, SW_SHOW,
@@ -37,33 +35,22 @@ fn from_raw(hwnd: HWND) -> Hwnd {
 
 /// Every pid descended from `root_pid`, including it.
 ///
+/// Whichever program asks next may bring its window to the front, although the user is with this one.
+pub fn let_others_come_forward() {
+    // SAFETY: a plain call. If it does not work, the other window only blinks in the taskbar.
+    unsafe { AllowSetForegroundWindow(ASFW_ANY) };
+}
+
 /// Walking the process tree, because the window is usually not owned by the process we spawned.
 /// `emulator.exe` is a launcher: it starts a separate `qemu-system-x86_64` process and that is
 /// what paints the guest. Searching only the pid we launched finds nothing at all.
 pub fn descendant_pids(root_pid: u32) -> HashSet<u32> {
     let mut pids = HashSet::from([root_pid]);
 
-    // SAFETY: plain Toolhelp calls; the entry is sized as the API requires and the snapshot is
-    // closed on every path.
-    let parents = unsafe {
-        let snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
-        if snapshot.is_null() || snapshot == INVALID_HANDLE_VALUE {
-            return pids;
-        }
-        let mut parents = HashMap::new();
-        let mut entry: PROCESSENTRY32W = std::mem::zeroed();
-        entry.dwSize = std::mem::size_of::<PROCESSENTRY32W>() as u32;
-        if Process32FirstW(snapshot, &mut entry) != 0 {
-            loop {
-                parents.insert(entry.th32ProcessID, entry.th32ParentProcessID);
-                if Process32NextW(snapshot, &mut entry) == 0 {
-                    break;
-                }
-            }
-        }
-        CloseHandle(snapshot);
-        parents
-    };
+    let mut parents = HashMap::new();
+    crate::process::each(|entry| {
+        parents.insert(entry.th32ProcessID, entry.th32ParentProcessID);
+    });
 
     // Repeat until nothing new is added: children can appear before their parents in the
     // snapshot, so a single pass would miss a grandchild whose parent came later in the list.

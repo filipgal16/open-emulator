@@ -11,9 +11,14 @@
 pub mod clipboard;
 #[cfg(windows)]
 pub mod dpapi;
+#[cfg(windows)]
+pub mod folders;
+pub mod gamepad;
 pub mod guest_window;
 #[cfg(windows)]
 pub mod memory;
+#[cfg(windows)]
+pub mod mouse;
 #[cfg(windows)]
 pub mod packer;
 #[cfg(windows)]

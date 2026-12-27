@@ -10,19 +10,22 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, ERROR_CANCELLED, WAIT_OBJECT_0, WAIT_TIMEOUT};
-use windows_sys::Win32::NetworkManagement::IpHelper::{FIXED_INFO_W2KSP1, GetNetworkParams};
-use windows_sys::Win32::Storage::FileSystem::{GetDiskFreeSpaceExW, GetShortPathNameW};
+use windows_sys::Win32::NetworkManagement::IpHelper::{FIXED_INFO_W2KSP1, GetNetworkParams, IP_ADDR_STRING};
+use windows_sys::Win32::Networking::WinSock::{SIO_KEEPALIVE_VALS, SOCKET, WSAIoctl, tcp_keepalive};
+use windows_sys::Win32::Storage::FileSystem::{GetCompressedFileSizeW, GetDiskFreeSpaceExW, GetShortPathNameW};
 use windows_sys::Win32::System::IO::DeviceIoControl;
-use windows_sys::Win32::System::Ioctl::FSCTL_SET_SPARSE;
+use windows_sys::Win32::System::Ioctl::{FILE_ZERO_DATA_INFORMATION, FSCTL_SET_SPARSE, FSCTL_SET_ZERO_DATA};
 use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryExW, LOAD_LIBRARY_SEARCH_SYSTEM32};
 use windows_sys::Win32::System::Registry::{RegCloseKey, RegOpenKeyExW, HKEY, HKEY_LOCAL_MACHINE, KEY_READ};
 use windows_sys::Win32::System::Services::{
     CloseServiceHandle, OpenSCManagerW, OpenServiceW, QueryServiceStatus, SC_MANAGER_CONNECT, SERVICE_QUERY_STATUS,
     SERVICE_RUNNING, SERVICE_STATUS,
 };
-use windows_sys::Win32::System::Threading::{GetExitCodeProcess, TerminateProcess, WaitForSingleObject};
+use windows_sys::Win32::System::Power::{PowerCreateRequest, PowerRequestSystemRequired, PowerSetRequest};
+use windows_sys::Win32::System::SystemInformation::IMAGE_FILE_MACHINE_ARM64;
+use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetExitCodeProcess, IsWow64Process2, TerminateProcess, WaitForSingleObject, REASON_CONTEXT, REASON_CONTEXT_0};
 use windows_sys::Win32::UI::Shell::{ShellExecuteExW, SEE_MASK_NOASYNC, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW};
-use windows_sys::Win32::UI::WindowsAndMessaging::SW_HIDE;
+use windows_sys::Win32::UI::WindowsAndMessaging::{SW_HIDE, SW_SHOWNORMAL};
 
 /// A NUL-terminated UTF-16 copy, for the `W` APIs.
 pub fn wide(text: impl AsRef<OsStr>) -> Vec<u16> {
@@ -57,24 +60,55 @@ fn short_path(path: &Path) -> Option<PathBuf> {
     (1..short.len()).contains(&length).then(|| PathBuf::from(OsString::from_wide(&short[..length])))
 }
 
-/// The name server this PC asks first, if it has one that is reached over IPv4.
-pub fn name_server() -> Option<std::net::Ipv4Addr> {
+/// The name servers this PC asks, in its order: those that are reached over IPv4.
+pub fn name_servers() -> Vec<std::net::Ipv4Addr> {
     let mut size = 0;
     // SAFETY: without a buffer, the call only says how large one has to be.
     unsafe { GetNetworkParams(std::ptr::null_mut(), &mut size) };
     // In units of eight bytes, so that the structure at its start is aligned.
     let mut buffer = vec![0u64; (size as usize).div_ceil(8)];
     if size_of_val(&buffer[..]) < size_of::<FIXED_INFO_W2KSP1>() {
-        return None;
+        return Vec::new();
     }
     // SAFETY: the buffer is at least as large as `size` says.
     if unsafe { GetNetworkParams(buffer.as_mut_ptr().cast(), &mut size) } != 0 {
-        return None;
+        return Vec::new();
     }
     // SAFETY: Windows has filled the buffer, which starts with this structure and is aligned for it.
     let info = unsafe { &*buffer.as_ptr().cast::<FIXED_INFO_W2KSP1>() };
-    let text: Vec<u8> = info.DnsServerList.IpAddress.String.iter().map(|c| *c as u8).take_while(|c| *c != 0).collect();
-    std::str::from_utf8(&text).ok()?.parse().ok().filter(|address: &std::net::Ipv4Addr| !address.is_unspecified())
+    let mut servers = Vec::new();
+    let mut entry: *const IP_ADDR_STRING = &raw const info.DnsServerList;
+    while !entry.is_null() {
+        // SAFETY: Windows links the entries within the same buffer, and the last one to nothing.
+        let server = unsafe { &*entry };
+        let text: Vec<u8> = server.IpAddress.String.iter().map(|c| *c as u8).take_while(|c| *c != 0).collect();
+        let address = std::str::from_utf8(&text).ok().and_then(|text| text.parse().ok());
+        servers.extend(address.filter(|address: &std::net::Ipv4Addr| !address.is_unspecified() && !servers.contains(address)));
+        entry = server.Next;
+    }
+    servers
+}
+
+/// Has Windows ask after a minute of silence whether the other end of a connection is still there, so that one that
+/// died while the PC slept is noticed. Without this it waits forever.
+pub fn keep_alive(connection: &impl std::os::windows::io::AsRawSocket) {
+    let ask = tcp_keepalive { onoff: 1, keepalivetime: 60_000, keepaliveinterval: 10_000 };
+    let mut returned = 0;
+    // SAFETY: the socket is open for the length of the call, which reads the structure before it returns. If it does
+    // not work, the connection is as good as any other.
+    unsafe {
+        WSAIoctl(
+            connection.as_raw_socket() as SOCKET,
+            SIO_KEEPALIVE_VALS,
+            (&raw const ask).cast(),
+            size_of::<tcp_keepalive>() as u32,
+            std::ptr::null_mut(),
+            0,
+            &mut returned,
+            std::ptr::null_mut(),
+            None,
+        );
+    }
 }
 
 /// The PC's time zone by the name the rest of the world has for it, such as `Europe/Warsaw`. Windows' own names
@@ -107,6 +141,99 @@ pub fn make_sparse(file: &std::fs::File) -> std::io::Result<()> {
         DeviceIoControl(file.as_raw_handle(), FSCTL_SET_SPARSE, std::ptr::null(), 0, std::ptr::null_mut(), 0, &mut returned, std::ptr::null_mut())
     };
     if done == 0 { Err(std::io::Error::last_os_error()) } else { Ok(()) }
+}
+
+/// What a file takes on its drive: less than it is long, if it has [holes](make_sparse).
+pub fn size_on_disk(path: &Path) -> Option<u64> {
+    let name = wide(path);
+    let mut high = 0;
+    // SAFETY: the name ends in a zero, and the call writes one number.
+    let low = unsafe { GetCompressedFileSizeW(name.as_ptr(), &mut high) };
+    // The largest number is also what it says when it fails.
+    if low == u32::MAX && unsafe { GetLastError() } != 0 {
+        return None;
+    }
+    Some(u64::from(high) << 32 | u64::from(low))
+}
+
+/// Whether this PC has an ARM processor. A program made for the other kind is told that it is on one of those.
+pub fn is_arm() -> bool {
+    let (mut program, mut pc) = (0, 0);
+    // SAFETY: the calls only write two numbers. Windows has them since 2017.
+    let asked = unsafe { IsWow64Process2(GetCurrentProcess(), &mut program, &mut pc) } != 0;
+    asked && pc == IMAGE_FILE_MACHINE_ARM64
+}
+
+/// Fills a stretch of a file with zeros. In one that may have [holes](make_sparse) it becomes one, and its space is
+/// free again.
+pub fn clear(file: &std::fs::File, start: u64, end: u64) -> std::io::Result<()> {
+    use std::os::windows::io::AsRawHandle;
+    let stretch = FILE_ZERO_DATA_INFORMATION { FileOffset: start as i64, BeyondFinalZero: end as i64 };
+    let mut returned = 0;
+    // SAFETY: the handle is open for the length of the call, which only reads the structure.
+    let done = unsafe {
+        DeviceIoControl(
+            file.as_raw_handle(),
+            FSCTL_SET_ZERO_DATA,
+            (&raw const stretch).cast(),
+            size_of::<FILE_ZERO_DATA_INFORMATION>() as u32,
+            std::ptr::null_mut(),
+            0,
+            &mut returned,
+            std::ptr::null_mut(),
+        )
+    };
+    if done == 0 { Err(std::io::Error::last_os_error()) } else { Ok(()) }
+}
+
+/// Keeps the PC from going to sleep by itself for as long as this exists. The screen may still go
+/// dark.
+pub struct KeepAwake(windows_sys::Win32::Foundation::HANDLE);
+
+// SAFETY: a handle belongs to the whole program, not to one of its threads.
+unsafe impl Send for KeepAwake {}
+unsafe impl Sync for KeepAwake {}
+
+impl KeepAwake {
+    /// `why` is what Windows shows to somebody who asks it what keeps the PC awake.
+    pub fn new(why: &str) -> Option<KeepAwake> {
+        let mut why = wide(why);
+        let reason = REASON_CONTEXT {
+            Version: 0, // POWER_REQUEST_CONTEXT_VERSION
+            Flags: 1,   // POWER_REQUEST_CONTEXT_SIMPLE_STRING
+            Reason: REASON_CONTEXT_0 { SimpleReasonString: why.as_mut_ptr() },
+        };
+        // SAFETY: the reason and its text outlive the call, which copies them.
+        let request = unsafe { PowerCreateRequest(&reason) };
+        if request.is_null() || request == windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE {
+            return None;
+        }
+        // SAFETY: the handle is the one just made.
+        unsafe { PowerSetRequest(request, PowerRequestSystemRequired) };
+        Some(KeepAwake(request))
+    }
+}
+
+impl Drop for KeepAwake {
+    fn drop(&mut self) {
+        // SAFETY: nobody else has the handle. Closing it withdraws the request.
+        unsafe { CloseHandle(self.0) };
+    }
+}
+
+/// Opens a file, a folder or a web address with whatever the user has for it.
+pub fn open(target: impl AsRef<OsStr>) -> bool {
+    let (verb, target) = (wide("open"), wide(target));
+    // SAFETY: the struct is zeroed and sized as the API requires; both strings outlive the call.
+    unsafe {
+        let mut info: SHELLEXECUTEINFOW = std::mem::zeroed();
+        info.cbSize = std::mem::size_of::<SHELLEXECUTEINFOW>() as u32;
+        info.fMask = SEE_MASK_NOASYNC;
+        info.lpVerb = verb.as_ptr();
+        info.lpFile = target.as_ptr();
+        info.nShow = SW_SHOWNORMAL;
+        ShellExecuteExW(&mut info) != 0
+    }
 }
 
 /// How many bytes this user can still write where `path` is, or will be: the folder itself need
