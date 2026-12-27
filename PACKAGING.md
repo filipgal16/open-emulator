@@ -7,11 +7,13 @@ cargo xtask dist     # -> target/dist/open-emulator-Setup-<version>.exe and late
 `cargo xtask dist` (source: `xtask/src/dist.rs`) does three things, each of which can be run on its
 own:
 
-1. `cargo build --release -p oe-ui` builds the app, one executable (`open-emulator.exe`). The
+1. `cargo build --release -p oe-ui -p oe-vmm` builds the app (`open-emulator.exe`) and its virtual PC
+   (`open-vmm.exe`), with the C runtime inside them, so that they start on a new Windows. The
    release profile uses fat LTO, one codegen unit, `panic = "abort"` and stripped symbols.
-2. It stages the app in `target/dist/app/`: the executable, the subset of `android/` the app reads
+2. It stages the app in `target/dist/app/`: the two programs, the subset of `android/` the app reads
    at run time (profiles, devices, the AVD config template), and the licence files (`LICENSE` if
-   present, `LICENSING.md`, `THIRD-PARTY-NOTICES.md`). Generated trees such as the SDK, AVDs, state,
+   present, `LICENSING.md`, `THIRD-PARTY-NOTICES.md`, and `THIRD-PARTY-LICENSES.txt`, which it writes
+   from the licence files of every crate in the two programs). Generated trees such as the SDK, AVDs, state,
    logs, images and APKs are never copied.
 3. `makensis` turns the stage into `open-emulator-Setup-<version>.exe` using
    `packaging/windows/installer.nsi`, and `latest.yml` is written next to it.

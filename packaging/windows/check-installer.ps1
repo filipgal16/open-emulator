@@ -38,7 +38,7 @@ function Wait-App([int] $before) {
 }
 
 Invoke-Installer '/S'
-foreach ($path in @("$folder\$name.exe", "$folder\open-vmm.exe", "$folder\uninstall.exe", "$folder\android\config\avd_config.ini", "$folder\LICENSING.md") + $shortcuts) {
+foreach ($path in @("$folder\$name.exe", "$folder\open-vmm.exe", "$folder\uninstall.exe", "$folder\android\config\avd_config.ini", "$folder\LICENSING.md", "$folder\THIRD-PARTY-LICENSES.txt") + $shortcuts) {
     if (-not (Test-Path $path)) { throw "$path is missing after installing" }
 }
 $listed = (Get-ItemProperty $entry).DisplayVersion

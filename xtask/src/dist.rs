@@ -5,7 +5,7 @@
 //!   1. `cargo build --release -p oe-ui -p oe-vmm`: the app and its virtual PC, in cargo's target directory
 //!      (asked of cargo, since `CARGO_TARGET_DIR` or a cargo config can move it off `target\`).
 //!   2. Stage it beside what it reads at run time: `android\` (profiles, devices, the AVD config
-//!      template) and the licence files: the same subset of `android\` the Electron build shipped.
+//!      template) and the licence files, those of others in full too: the same subset of `android\` the Electron build shipped.
 //!   3. `makensis` turns the stage into `open-emulator-Setup-<version>.exe`, and `latest.yml`
 //!      describes it in the shape electron-builder wrote, which is what installed copies (Electron
 //!      ones included) read to find an update.
@@ -57,6 +57,9 @@ fn build_release(root: &Path) -> Result<(), String> {
     let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
     let status = Command::new(cargo)
         .args(["build", "--release", "-p", "oe-ui", "-p", "oe-vmm"])
+        // The C runtime goes into the programs. Otherwise they need a DLL that a new Windows does not
+        // have, and do not start at all there.
+        .env("CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS", "-C target-feature=+crt-static")
         .current_dir(root)
         .status()
         .map_err(|e| format!("could not run cargo: {e}"))?;
@@ -117,6 +120,15 @@ fn copy_tree(from: &Path, to: &Path, base: &Path) -> Result<(), String> {
 /// The app, and the virtual PC that it starts from its own folder.
 const PROGRAMS: [&str; 2] = ["open-emulator.exe", "open-vmm.exe"];
 
+/// The licences of everything that is in the programs, in full.
+const LICENCES: &str = "THIRD-PARTY-LICENSES.txt";
+
+/// Whether a program asks for the C runtime's DLL, by the name it would have in its imports.
+fn needs_c_runtime(program: &[u8]) -> bool {
+    let name = b"vcruntime140";
+    program.windows(name.len()).any(|bytes| bytes.eq_ignore_ascii_case(name))
+}
+
 fn stage_app(release: &Path, root: &Path, stage: &Path) -> Result<(), String> {
     if let Some(missing) = PROGRAMS.iter().find(|program| !release.join(program).is_file()) {
         return Err(format!("{missing} is missing in {}: build it first, or drop --skip-build", release.display()));
@@ -127,6 +139,10 @@ fn stage_app(release: &Path, root: &Path, stage: &Path) -> Result<(), String> {
     let android = stage.join("android");
     std::fs::create_dir_all(&android).map_err(|e| e.to_string())?;
     for program in PROGRAMS {
+        let bytes = std::fs::read(release.join(program)).map_err(|e| format!("could not read {program}: {e}"))?;
+        if needs_c_runtime(&bytes) {
+            return Err(format!("{program} needs VCRUNTIME140.dll, which a new Windows does not have: build it with this command, without --skip-build"));
+        }
         std::fs::copy(release.join(program), stage.join(program)).map_err(|e| format!("could not copy {program}: {e}"))?;
     }
     copy_tree(&root.join("android"), &android, &root.join("android"))?;
@@ -136,7 +152,7 @@ fn stage_app(release: &Path, root: &Path, stage: &Path) -> Result<(), String> {
             std::fs::copy(&file, stage.join(name)).map_err(|e| format!("could not copy {name}: {e}"))?;
         }
     }
-    Ok(())
+    std::fs::write(stage.join(LICENCES), crate::notices::licence_texts(root)?).map_err(|e| format!("could not write {LICENCES}: {e}"))
 }
 
 /// `makensis` from PATH, or where the NSIS installer puts it.

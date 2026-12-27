@@ -4,6 +4,7 @@
 mod bench;
 mod dist;
 mod icon;
+mod notices;
 mod rom;
 mod wallpaper;
 
@@ -13,6 +14,7 @@ const USAGE: &str = "\
 cargo xtask <command>
 
   dist              build the release app, the Windows installer, and latest.yml
+  notices           list everything the app is built from in THIRD-PARTY-NOTICES.md
   rom-build         build an open-emulator ROM from a downloaded stock image
   rom-check         check a built ROM against its recipe
   wallpaper <out>   render the default wallpaper to a PNG
@@ -29,6 +31,7 @@ fn main() -> ExitCode {
     };
     let result = match command.as_str() {
         "dist" => dist::run(rest),
+        "notices" => notices::run(rest),
         "rom-build" => rom::build(rest),
         "rom-check" => rom::check(rest),
         "wallpaper" => wallpaper::run(rest),

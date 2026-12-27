@@ -13,8 +13,9 @@ you charge anyone money.
 **Your own code and everything in the installer is clean.** The app is Rust, built from crates whose
 declared licences are all permissive or offer a permissive choice (MIT, Apache-2.0, BSD, ISC, Zlib,
 Unicode, and similar). They are listed, with versions, in
-[`THIRD-PARTY-NOTICES.md`](THIRD-PARTY-NOTICES.md). The installer contains the app's one executable,
-a few data files from `android/`, and the licence files. There is no bundled browser engine, media
+[`THIRD-PARTY-NOTICES.md`](THIRD-PARTY-NOTICES.md). The installer contains the app (`open-emulator.exe`),
+its virtual PC (`open-vmm.exe`), a few data files from `android/`, and the licence files, with those of
+all these crates in full (`THIRD-PARTY-LICENSES.txt`). There is no bundled browser engine, media
 codec library or JavaScript runtime.
 
 **The problem is not in the installer; it is what the app downloads on first run.** The Android
@@ -47,8 +48,8 @@ can be coded around.
 | Component | Licence | Sellable? |
 |---|---|---|
 | Your code (`crates/`, `xtask/`, `android/`) | none declared → all rights reserved | Yes; you own it |
-| Rust crates compiled into `open-emulator.exe` (iced, wgpu, tokio, reqwest, windows-sys, RustCrypto and the rest) | MIT, Apache-2.0, BSD, ISC, Zlib, Unicode-3.0 and similar | Yes, with attribution |
-| Dev tools (`xtask`, `open-vmm`) | same | Not distributed in the installer |
+| Rust crates compiled into `open-emulator.exe` and `open-vmm.exe` (iced, wgpu, tokio, reqwest, windows-sys, RustCrypto and the rest) | MIT, Apache-2.0, BSD, ISC, Zlib, Unicode-3.0 and similar | Yes, with attribution |
+| The developer tool (`xtask`) | same | Not distributed in the installer |
 
 The full list, generated from `cargo metadata`, is in [`THIRD-PARTY-NOTICES.md`](THIRD-PARTY-NOTICES.md).
 A few crates are dual-licensed with a copyleft option (`MIT OR Apache-2.0 OR LGPL-2.1-or-later`,

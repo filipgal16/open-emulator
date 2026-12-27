@@ -96,13 +96,34 @@ Function StrContains
 FunctionEnd
 
 ; Asks a running copy to close (the same request as its close button, so it lets the emulator's
-; window go before it exits) and gives it a moment to do so.
+; window go before it exits) and waits until it has, for a minute at most: it sees a stop of Android
+; through first. Leaves in $0 whether its program is free to be replaced. As long as it runs, Windows
+; does not let anybody write to it.
 !macro CloseRunningApp
   nsExec::Exec '"$SYSDIR\taskkill.exe" /IM ${EXE}'
   Pop $0
-  ${If} $0 == 0
-    Sleep 2500
-  ${EndIf}
+  StrCpy $0 0
+  ${For} $1 0 120
+    ${IfNot} ${FileExists} "$INSTDIR\${EXE}"
+      StrCpy $0 1
+      ${Break}
+    ${EndIf}
+    ClearErrors
+    FileOpen $2 "$INSTDIR\${EXE}" a
+    ${IfNot} ${Errors}
+      FileClose $2
+      StrCpy $0 1
+      ${Break}
+    ${EndIf}
+    Sleep 500
+    ; With Android running it asks what to do with it. Asked to close again it goes, and leaves Android be: an
+    ; update needs no stop, and the uninstaller stops Android itself.
+    ${If} $1 == 4
+      nsExec::Exec '"$SYSDIR\taskkill.exe" /IM ${EXE}'
+      Pop $2
+    ${EndIf}
+  ${Next}
+  ClearErrors
 !macroend
 
 ; Android goes on running while the app is updated, on its virtual PC, whose file cannot be replaced
@@ -178,6 +199,15 @@ FunctionEnd
 
 Section "${APP}"
   !insertmacro CloseRunningApp
+  Delete "$INSTDIR\open-emulator.old"
+  ${If} $0 == 0
+    ; It does not close. A program that runs can still be renamed, and the next install deletes it.
+    Rename "$INSTDIR\${EXE}" "$INSTDIR\open-emulator.old"
+    ClearErrors
+  ${EndIf}
+  ; Whether this is an update, for the shortcut below.
+  ReadRegStr $R9 HKCU "${UNINSTALL_KEY}" "DisplayVersion"
+  ClearErrors
   SetOutPath "$INSTDIR"
   Call RemoveElectron
   Call MakeRoomForVmm
@@ -198,7 +228,11 @@ Section "${APP}"
   WriteRegDWORD HKCU "${UNINSTALL_KEY}" "EstimatedSize" $0
 
   CreateShortCut "$SMPROGRAMS\${APP}.lnk" "$INSTDIR\${EXE}"
-  CreateShortCut "$DESKTOP\${APP}.lnk" "$INSTDIR\${EXE}"
+  ; Not again on an update: someone who deleted it does not want it.
+  ${If} $R9 == ""
+  ${OrIf} ${FileExists} "$DESKTOP\${APP}.lnk"
+    CreateShortCut "$DESKTOP\${APP}.lnk" "$INSTDIR\${EXE}"
+  ${EndIf}
 
   ; An update, from the Electron updater or this app's own, asks for the app to come back.
   ${GetParameters} $R0
@@ -211,10 +245,19 @@ SectionEnd
 
 Section "Uninstall"
   !insertmacro CloseRunningApp
+  ${If} $0 == 0
+    MessageBox MB_OK|MB_ICONEXCLAMATION "${APP} is still open and does not close. Close it, then uninstall it again." /SD IDOK
+    SetErrorLevel 2
+    Abort
+  ${EndIf}
+  ; Android may still run, without a window: the app is what stops it, and lets it save itself.
+  ExecWait '"$INSTDIR\${EXE}" --stop-android'
+  ClearErrors
   Delete "$INSTDIR\${EXE}"
+  Delete "$INSTDIR\open-emulator.old"
   Delete "$INSTDIR\${VMM}"
   Delete "$INSTDIR\open-vmm.*.old"
-  ; Android still runs on it: without the app, nobody could stop it any more.
+  ; It did not stop: without the app, nobody could stop it any more.
   ${If} ${FileExists} "$INSTDIR\open-vmm.*"
     nsExec::Exec '"$SYSDIR\taskkill.exe" /F /IM ${VMM}'
     Pop $0
@@ -226,12 +269,23 @@ Section "Uninstall"
   Delete "$INSTDIR\LICENSE"
   Delete "$INSTDIR\LICENSING.md"
   Delete "$INSTDIR\THIRD-PARTY-NOTICES.md"
-  RMDir /r "$INSTDIR\android"
+  Delete "$INSTDIR\THIRD-PARTY-LICENSES.txt"
+  RMDir /r "$INSTDIR\android\profiles"
+  RMDir /r "$INSTDIR\android\devices"
+  RMDir /r "$INSTDIR\android\config"
+  Delete "$INSTDIR\android\*.md"
+  Delete "$INSTDIR\android\VERSION.txt"
+  Delete "$INSTDIR\android\apps\.gitkeep"
+  ; App files that the user put there stay.
+  RMDir "$INSTDIR\android\apps"
+  RMDir "$INSTDIR\android"
   ; Only if it is now empty: the folder may hold things that are not ours.
   RMDir "$INSTDIR"
 
   Delete "$SMPROGRAMS\${APP}.lnk"
   Delete "$DESKTOP\${APP}.lnk"
+  Delete "$LOCALAPPDATA\open-emulator-updater\open-emulator-Setup-*.exe*"
+  RMDir "$LOCALAPPDATA\open-emulator-updater"
   DeleteRegKey HKCU "${UNINSTALL_KEY}"
   DeleteRegKey HKCU "${SETTINGS_KEY}"
   ; Settings, the account and the downloaded Android are the user's, and stay.

@@ -5,10 +5,12 @@ This lists the Rust crates that open-emulator and its tools are built from. It w
 workspace, with the version in `Cargo.lock` and the `license` field its authors declared, grouped by
 licence expression and sorted by name. It covers the crates compiled into the app, its virtual PC
 (`open-vmm`) and the developer tool (`xtask`), including crates only used on other platforms or for
-building; the installer itself contains only what the first two link. Regenerate it whenever `Cargo.lock` changes.
+building; the installer itself contains only what the first two link. `cargo xtask notices` writes the list
+anew, and a test fails when it does not match `Cargo.lock`.
 
 Where a crate offers a choice (`MIT OR Apache-2.0`), open-emulator uses it under whichever of the
-options permits the use. The full licence texts are in each crate's own source package.
+options permits the use. The full licence texts of everything in the two programs are installed with them, in
+`THIRD-PARTY-LICENSES.txt`, which `cargo xtask dist` puts together.
 
 Android itself, the emulator and the system images are not Rust crates and are not listed here; see
 [`LICENSING.md`](LICENSING.md).
@@ -16,22 +18,22 @@ Android itself, the emulator and the system images are not Rust crates and are n
 The one font built into the app, Inter, is listed at the end, with its licence in full, as that
 licence asks.
 
-Total: 582 crates, 33 distinct licence expressions.
+Total: 583 crates, 33 distinct licence expressions.
 
 ## Summary
 
 | Licence | Crates |
 |---|---|
-| MIT OR Apache-2.0 | 252 |
-| MIT | 132 |
-| Apache-2.0 OR MIT | 64 |
+| MIT OR Apache-2.0 | 255 |
+| MIT | 133 |
+| Apache-2.0 OR MIT | 63 |
 | MIT/Apache-2.0 | 25 |
 | Unicode-3.0 | 18 |
-| Apache-2.0 | 11 |
+| Apache-2.0 | 10 |
 | MIT OR Apache-2.0 OR Zlib | 10 |
 | Zlib OR Apache-2.0 OR MIT | 9 |
-| BSD-3-Clause | 8 |
 | Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT | 7 |
+| BSD-3-Clause | 7 |
 | BSD-2-Clause | 6 |
 | Unlicense OR MIT | 4 |
 | Zlib | 4 |
@@ -227,6 +229,7 @@ Total: 582 crates, 33 distinct licence expressions.
 - serde_derive 1.0.229
 - serde_json 1.0.154
 - serde_repr 0.1.21
+- serde_spanned 1.1.3
 - sha1 0.11.0
 - sha2 0.11.1
 - shlex 2.0.1
@@ -253,9 +256,11 @@ Total: 582 crates, 33 distinct licence expressions.
 - thiserror-impl 1.0.69
 - thiserror-impl 2.0.21
 - tokio-rustls 0.26.6
+- toml 1.2.2+spec-1.1.0
 - toml_datetime 1.1.3+spec-1.1.0
 - toml_edit 0.25.20+spec-1.1.0
 - toml_parser 1.1.6+spec-1.1.0
+- toml_writer 1.2.0+spec-1.1.0
 - ttf-parser 0.25.1
 - typenum 1.20.1
 - unicode-bidi 0.3.18
@@ -433,6 +438,7 @@ Total: 582 crates, 33 distinct licence expressions.
 - wayland-sys 0.31.11
 - window_clipboard 0.5.1
 - winnow 1.0.5
+- winresource 0.1.34
 - xkbcommon-dl 0.4.2
 - xml-rs 0.8.29
 - xmlwriter 0.1.0
@@ -599,16 +605,6 @@ Total: 582 crates, 33 distinct licence expressions.
 - objc2-quartz-core 0.3.2
 - tinyvec 1.13.3
 
-## BSD-3-Clause
-
-- avif-serialize 0.8.9
-- exr 1.74.3
-- lebe 0.5.3
-- ravif 0.13.0
-- subtle 2.6.1
-- tiny-skia 0.11.4
-- tiny-skia-path 0.11.4
-
 ## Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT
 
 - linux-raw-sys 0.12.1
@@ -618,6 +614,16 @@ Total: 582 crates, 33 distinct licence expressions.
 - wasi 0.11.1+wasi-snapshot-preview1
 - wasip2 1.0.4+wasi-0.2.12
 - wit-bindgen 0.57.1
+
+## BSD-3-Clause
+
+- avif-serialize 0.8.9
+- exr 1.74.3
+- lebe 0.5.3
+- ravif 0.13.0
+- subtle 2.6.1
+- tiny-skia 0.11.4
+- tiny-skia-path 0.11.4
 
 ## BSD-2-Clause
 
