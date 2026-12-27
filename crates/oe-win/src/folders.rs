@@ -4,7 +4,7 @@ use std::os::windows::ffi::OsStringExt;
 use std::path::{Path, PathBuf};
 
 use windows::Win32::System::Com::{
-    CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, IPersistFile,
+    CLSCTX_INPROC_SERVER, CoCreateInstance, CoIncrementMTAUsage, CoTaskMemFree, IPersistFile,
 };
 use windows::Win32::UI::Shell::{
     FOLDERID_Desktop, FOLDERID_Downloads, FOLDERID_Pictures, IShellLinkW, KF_FLAG_DEFAULT, SHGetKnownFolderPath, ShellLink,
@@ -37,23 +37,22 @@ pub fn desktop() -> Option<PathBuf> {
 pub fn make_link(link: &Path, program: &Path, arguments: &str, picture: &Path) -> std::io::Result<()> {
     let text = |path: &Path| HSTRING::from(path.as_os_str());
     let make = || -> windows::core::Result<()> {
-        // SAFETY: plain calls, whose texts live as long as they do. This thread may use COM already, which is as good.
+        // SAFETY: plain calls, whose texts live as long as they do.
         unsafe {
-            let ours = CoInitializeEx(None, COINIT_APARTMENTTHREADED).is_ok();
-            let made = (|| {
-                let shell: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER)?;
-                shell.SetPath(&text(program))?;
-                shell.SetArguments(&HSTRING::from(arguments))?;
-                shell.SetIconLocation(&text(picture), 0)?;
-                if let Some(folder) = program.parent() {
-                    shell.SetWorkingDirectory(&text(folder))?;
-                }
-                shell.cast::<IPersistFile>()?.Save(&text(link), true)
-            })();
-            if ours {
-                CoUninitialize();
+            // COM for every thread that has not set it up itself, from now on, as the questions to WMI do it. An
+            // apartment of this thread's own, made and taken down beside such a question, stops both for ever.
+            static COM: std::sync::Once = std::sync::Once::new();
+            COM.call_once(|| {
+                let _ = CoIncrementMTAUsage();
+            });
+            let shell: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER)?;
+            shell.SetPath(&text(program))?;
+            shell.SetArguments(&HSTRING::from(arguments))?;
+            shell.SetIconLocation(&text(picture), 0)?;
+            if let Some(folder) = program.parent() {
+                shell.SetWorkingDirectory(&text(folder))?;
             }
-            made
+            shell.cast::<IPersistFile>()?.Save(&text(link), true)
         }
     };
     make().map_err(Into::into)
@@ -83,6 +82,9 @@ mod tests {
             bytes.windows(wide.len()).any(|window| window == wide)
         };
         assert!(holds("--launch com.example.app") && holds("none.ico"));
+        // WMI sets COM up in its own way if nobody was there before it. It has to do without.
+        let us = std::env::current_exe().unwrap().file_name().unwrap().to_string_lossy().into_owned();
+        assert!(crate::wmi_probe::processes_named(&us).iter().any(|(pid, _)| *pid == std::process::id()));
     }
 
     #[test]
