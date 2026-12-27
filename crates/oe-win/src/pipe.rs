@@ -6,7 +6,7 @@ use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::ptr::null_mut;
 
 use windows_sys::Win32::Foundation::{
-    ERROR_ACCESS_DENIED, ERROR_FILE_NOT_FOUND, ERROR_PIPE_BUSY, ERROR_PIPE_CONNECTED, INVALID_HANDLE_VALUE, LocalFree,
+    ERROR_ACCESS_DENIED, ERROR_FILE_NOT_FOUND, ERROR_NO_DATA, ERROR_PIPE_BUSY, ERROR_PIPE_CONNECTED, INVALID_HANDLE_VALUE, LocalFree,
 };
 use windows_sys::Win32::Security::Authorization::{ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1};
 use windows_sys::Win32::Security::SECURITY_ATTRIBUTES;
@@ -63,8 +63,9 @@ impl Listener {
         let connected = unsafe { ConnectNamedPipe(self.next.as_raw_handle(), null_mut()) } != 0;
         let error = Error::last_os_error();
         let caller = std::mem::replace(&mut self.next, end(&self.name, 0)?);
-        // The caller may have come before we asked, and may even be gone again.
-        if connected || error.raw_os_error() == Some(ERROR_PIPE_CONNECTED as i32) { Ok(File::from(caller)) } else { Err(error) }
+        // The caller may have come before we asked, and may even be gone again. What it said can still be read then.
+        let was_there = [ERROR_PIPE_CONNECTED, ERROR_NO_DATA].iter().any(|&code| error.raw_os_error() == Some(code as i32));
+        if connected || was_there { Ok(File::from(caller)) } else { Err(error) }
     }
 }
 
@@ -106,12 +107,11 @@ mod tests {
         assert!(exists(&name));
         assert_eq!(Listener::new(&name).err().map(|error| error.kind()), Some(ErrorKind::AlreadyExists));
 
-        // The first speaks, and has gone before anybody listens.
+        // The first speaks, and has gone before anybody listens. What it said is heard all the same.
         call().unwrap().write_all(b"gone").unwrap();
         let mut heard = Vec::new();
-        if let Ok(mut caller) = listener.accept() {
-            let _ = caller.read_to_end(&mut heard);
-        }
+        listener.accept().unwrap().read_to_end(&mut heard).unwrap();
+        assert_eq!(heard, b"gone");
         // The next two are there at once.
         std::thread::scope(|threads| {
             let answers: Vec<_> = (0..2u8)
