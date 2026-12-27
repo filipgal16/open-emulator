@@ -8,7 +8,7 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use futures_util::future::join_all;
 use oe_engine::download::MessageHandler;
@@ -19,6 +19,10 @@ use crate::{err, Result};
 
 const DEFAULT_MAX_IMAGE_BYTES: usize = 2 * 1024 * 1024;
 const FETCH_TIMEOUT: Duration = Duration::from_secs(15);
+/// An image that could not be had is not asked for again for this long.
+const FAILED_FOR: Duration = Duration::from_secs(5 * 60);
+/// Images are fetched in batches so a 60-result grid does not open 60 connections at once.
+const BATCH: usize = 12;
 
 /// The image format the bytes are, by their signature, or `None` for anything else.
 pub fn sniff_image(bytes: &[u8]) -> Option<&'static str> {
@@ -45,11 +49,13 @@ pub struct ImageCache {
     max_bytes: usize,
     /// One download per image at a time; a second caller waits for the first.
     pending: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+    /// The ids of images that could not be had, and when.
+    failed: Mutex<HashMap<String, Instant>>,
 }
 
 impl ImageCache {
     pub fn new(dir: impl Into<PathBuf>, fetch: Fetcher) -> ImageCache {
-        ImageCache { dir: dir.into(), fetch, on_log: None, max_bytes: DEFAULT_MAX_IMAGE_BYTES, pending: Mutex::default() }
+        ImageCache { dir: dir.into(), fetch, on_log: None, max_bytes: DEFAULT_MAX_IMAGE_BYTES, pending: Mutex::default(), failed: Mutex::default() }
     }
 
     pub fn with_log(mut self, on_log: MessageHandler) -> ImageCache {
@@ -91,6 +97,9 @@ impl ImageCache {
             return Some(ready);
         }
         let id = Self::id_for(image_url);
+        if self.failed.lock().unwrap_or_else(|p| p.into_inner()).get(&id).is_some_and(|at| at.elapsed() < FAILED_FOR) {
+            return None;
+        }
         let gate = self.pending.lock().unwrap_or_else(|p| p.into_inner()).entry(id.clone()).or_default().clone();
         let _turn = gate.lock().await;
         // Another caller may have finished it while this one waited.
@@ -105,14 +114,36 @@ impl ImageCache {
                 if let Some(on_log) = &self.on_log {
                     on_log(&format!("image fetch failed ({image_url}): {}", error.0));
                 }
+                self.failed.lock().unwrap_or_else(|p| p.into_inner()).insert(id, Instant::now());
                 None
             }
         }
     }
 
-    /// Warms the cache, all at once, so images do not pop in a beat after the text.
-    pub async fn prefetch(&self, image_urls: &[String]) {
-        join_all(image_urls.iter().map(|url| self.ensure(url))).await;
+    /// Warms the cache, so images do not pop in a beat after the text, but waits no longer than
+    /// `wait`: what comes later is fetched all the same, and `late` is called once it is there.
+    pub async fn prefetch(self: &Arc<Self>, image_urls: Vec<String>, wait: Duration, late: Option<Arc<dyn Fn() + Send + Sync>>) {
+        let wanted: Vec<String> = image_urls.into_iter().filter(|url| self.path_if_ready(url).is_none()).collect();
+        if wanted.is_empty() {
+            return;
+        }
+        let cache = Arc::clone(self);
+        let mut work = tokio::spawn(async move {
+            let mut any = false;
+            for batch in wanted.chunks(BATCH) {
+                any |= join_all(batch.iter().map(|url| cache.ensure(url))).await.iter().any(Option::is_some);
+            }
+            any
+        });
+        if tokio::time::timeout(wait, &mut work).await.is_err() {
+            if let Some(late) = late {
+                tokio::spawn(async move {
+                    if work.await.unwrap_or(false) {
+                        late();
+                    }
+                });
+            }
+        }
     }
 
     async fn download(&self, image_url: &str, id: &str) -> Result<PathBuf> {

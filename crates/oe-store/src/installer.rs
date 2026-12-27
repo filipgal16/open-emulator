@@ -26,6 +26,10 @@ use crate::types::{now_ms, InstallJob, InstallState, SourceId};
 use crate::{err, Result};
 
 const MAX_APK_BYTES: u64 = 1_500 * 1024 * 1024;
+/// What a job that was called off has for an error.
+pub const CANCELLED: &str = "Cancelled.";
+/// How long a download that was not installed is kept, for the next try.
+const KEEP_DOWNLOADS: Duration = Duration::from_secs(3 * 24 * 60 * 60);
 const INSTALL_TIMEOUT: Duration = Duration::from_secs(10 * 60);
 /// Unpacking gigabytes in 64 KB chunks would otherwise send the window tens of thousands of updates.
 const PROGRESS_INTERVAL_MS: i64 = 200;
@@ -208,6 +212,58 @@ impl Installer {
         job
     }
 
+    /// Calls off a job that has not begun to install. It comes back as failed, with [`CANCELLED`].
+    pub fn cancel(&self, id: &str) {
+        let cancelled = {
+            let mut queue = self.queue();
+            let Some(job) = queue.jobs.iter_mut().find(|job| job.id == id) else { return };
+            if !matches!(job.state, InstallState::Queued | InstallState::Downloading) {
+                return;
+            }
+            job.state = InstallState::Failed;
+            job.error = Some(CANCELLED.to_owned());
+            job.clone()
+        };
+        self.log(&format!("cancelled {}", cancelled.label));
+        self.emit(&cancelled);
+    }
+
+    /// Comes back once the job has been called off, and perhaps taken off the list since.
+    async fn cancelled(&self, id: &str) {
+        while self.queue().jobs.iter().any(|job| job.id == id && job.state != InstallState::Failed) {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    }
+
+    /// The next step of a job, unless it has been called off since the last one.
+    fn go_on(&self, id: &str, change: impl FnOnce(&mut InstallJob)) -> Result<()> {
+        let updated = {
+            let mut queue = self.queue();
+            let job = queue.jobs.iter_mut().find(|job| job.id == id && job.state != InstallState::Failed);
+            let job = job.ok_or_else(|| err!("{CANCELLED}"))?;
+            change(job);
+            job.clone()
+        };
+        self.emit(&updated);
+        Ok(())
+    }
+
+    /// Takes the finished jobs off the list.
+    pub fn clear_finished(&self) {
+        let mut queue = self.queue();
+        queue.jobs.retain(|job| !job.state.is_finished());
+        let Queue { jobs, specs, .. } = &mut *queue;
+        specs.retain(|id, _| jobs.iter().any(|job| job.id == *id));
+    }
+
+    /// Deletes downloads that were never installed, once they are old.
+    pub fn delete_old_downloads(&self) {
+        let old = |file: &std::fs::DirEntry| file.metadata().and_then(|meta| meta.modified()).ok().and_then(|at| at.elapsed().ok()).is_some_and(|age| age > KEEP_DOWNLOADS);
+        for file in std::fs::read_dir(&self.download_dir).into_iter().flatten().flatten().filter(old) {
+            let _ = std::fs::remove_file(file.path());
+        }
+    }
+
     fn emit(&self, job: &InstallJob) {
         let listeners = self.listeners.lock().unwrap_or_else(|p| p.into_inner()).clone();
         for listener in listeners {
@@ -226,6 +282,9 @@ impl Installer {
     }
 
     fn fail(&self, id: &str, message: &str) {
+        if message == CANCELLED {
+            return; // said when it was called off
+        }
         let label = self.queue().jobs.iter().find(|job| job.id == id).map(|job| job.label.clone()).unwrap_or_default();
         self.log(&format!("install failed ({label}): {message}"));
         self.update(id, |job| {
@@ -282,6 +341,10 @@ impl Installer {
         if !result.success() {
             return self.fail(id, &failure_detail(&result, "adb install"));
         }
+        if matches!(spec.location, Location::Url(_)) {
+            // Android has it now, and the catalogue has it still.
+            let _ = std::fs::remove_file(&path);
+        }
         if needs_diff {
             let added: Vec<String> = self.library.package_names().await.into_iter().filter(|name| !before.contains(name)).collect();
             if let [only] = added.as_slice() {
@@ -301,12 +364,11 @@ impl Installer {
 
     fn use_local_file(&self, id: &str, path: &Path) -> Result<()> {
         let size = std::fs::metadata(path).map_err(|_| err!("the APK file is no longer there"))?.len();
-        self.update(id, |job| {
+        self.go_on(id, |job| {
             job.bytes_done = size;
             job.bytes_total = size;
             job.state = InstallState::Verifying;
-        });
-        Ok(())
+        })
     }
 
     /// Fetches the APK and checks it against the catalogue's digest before the guest sees it. An
@@ -323,18 +385,18 @@ impl Installer {
         let final_path = self.download_dir.join(format!("{sha256}.apk"));
         if let Ok(meta) = std::fs::metadata(&final_path) {
             let size = meta.len();
-            self.update(id, |job| {
+            self.go_on(id, |job| {
                 job.state = InstallState::Verifying;
                 job.bytes_done = size;
                 job.bytes_total = size;
-            });
+            })?;
             return Ok(final_path);
         }
 
-        self.update(id, |job| {
+        self.go_on(id, |job| {
             job.state = InstallState::Downloading;
             job.bytes_done = 0;
-        });
+        })?;
         let installer = Arc::clone(self);
         let job_id = id.to_owned();
         let last_emit = Arc::new(AtomicI64::new(0));
@@ -351,8 +413,12 @@ impl Installer {
                 }
             });
         });
-        (self.downloader)(DownloadRequest { url: url.to_owned(), target: final_path.clone(), sha256, on_progress }).await?;
-        self.update(id, |job| job.state = InstallState::Verifying);
+        let request = DownloadRequest { url: url.to_owned(), target: final_path.clone(), sha256, on_progress };
+        tokio::select! {
+            done = (self.downloader)(request) => done?,
+            () = self.cancelled(id) => return Err(err!("{CANCELLED}")),
+        }
+        self.go_on(id, |job| job.state = InstallState::Verifying)?;
         Ok(final_path)
     }
 
@@ -522,6 +588,9 @@ pub fn failure_detail(result: &CommandResult, command: &str) -> String {
     }
 }
 
+/// How the engine says that there is no Android to install into.
+const NO_GUEST: &str = "no running guest";
+
 /// The one line of adb's output worth showing. "fail" rather than "failure": adb's own wording is
 /// "failed to install" and "INSTALL_FAILED_…".
 fn failure_line(result: &CommandResult, command: &str) -> String {
@@ -529,12 +598,17 @@ fn failure_line(result: &CommandResult, command: &str) -> String {
         let lower = line.to_lowercase();
         ["fail", "error", "not allowed", "invalid", "denied"].iter().any(|word| lower.contains(word))
     };
+    if result.stderr.iter().any(|line| line.contains(NO_GUEST)) {
+        return "Android is not running. Start it, then try again.".to_owned();
+    }
+    let last_said = result.stderr.iter().rfind(|line| !line.trim().is_empty());
     result
         .stderr
         .iter()
         .chain(&result.stdout)
         .filter(worth)
         .next_back()
+        .or(last_said)
         .cloned()
         .unwrap_or_else(|| format!("{command} exited {}", result.code.map_or_else(|| "null".to_owned(), |code| code.to_string())))
 }
@@ -626,7 +700,7 @@ mod tests {
     const SHA: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 
     #[tokio::test]
-    async fn a_verified_download_is_installed_and_cached_under_its_own_digest() {
+    async fn a_verified_download_is_installed_and_not_kept() {
         let dir = tempfile::tempdir().unwrap();
         let engine = Arc::new(FakeEngine::new());
         let (fetch, calls) = downloader(b"apk", None);
@@ -634,12 +708,67 @@ mod tests {
         let job = installer.enqueue(fdroid("https://f-droid.org/repo/x.apk", Some(SHA)));
         let done = finished(&installer, &job.id).await;
         assert_eq!(done.state, InstallState::Done, "{:?}", done.error);
-        let cached = dir.path().join("apks").join(format!("{SHA}.apk"));
-        assert_eq!(*engine.installs.lock().unwrap(), [vec![cached.to_string_lossy().into_owned()]]);
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert!(!dir.path().join("apks").join(format!("{SHA}.apk")).exists(), "Android has it now");
+        installer.clear_finished();
+        assert!(installer.jobs().is_empty());
+    }
 
-        let again = installer.enqueue(fdroid("https://f-droid.org/repo/x.apk", Some(SHA)));
-        finished(&installer, &again.id).await;
-        assert_eq!(calls.load(Ordering::SeqCst), 1, "an already-cached digest is not downloaded twice");
+    #[tokio::test]
+    async fn a_refused_download_is_kept_for_the_next_try() {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = Arc::new(FakeEngine::new());
+        *engine.install_result.lock().unwrap() = Some(failed("Failure [INSTALL_FAILED_INSUFFICIENT_STORAGE]"));
+        let (fetch, calls) = downloader(b"apk", None);
+        let installer = installer(dir.path(), engine, fetch);
+        for _ in 0..2 {
+            let job = installer.enqueue(fdroid("https://f-droid.org/repo/x.apk", Some(SHA)));
+            assert_eq!(finished(&installer, &job.id).await.state, InstallState::Failed);
+        }
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn a_download_can_be_called_off_and_the_next_job_runs() {
+        let dir = tempfile::tempdir().unwrap();
+        let endless: Downloader = Arc::new(|_| Box::pin(std::future::pending()));
+        let engine = Arc::new(FakeEngine::new());
+        let installer = installer(dir.path(), engine, endless);
+        let job = installer.enqueue(fdroid("https://f-droid.org/repo/x.apk", Some(SHA)));
+        std::fs::write(dir.path().join("y.apk"), fake_apk("y")).unwrap();
+        let next = installer.enqueue(local(&dir.path().join("y.apk")));
+        while installer.jobs().iter().all(|job| job.state == InstallState::Queued) {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        installer.cancel(&job.id);
+        assert_eq!(finished(&installer, &job.id).await.error.as_deref(), Some(CANCELLED));
+        assert_eq!(finished(&installer, &next.id).await.state, InstallState::Done);
+    }
+
+    #[tokio::test]
+    async fn a_job_called_off_and_cleared_away_lets_the_next_one_run() {
+        let dir = tempfile::tempdir().unwrap();
+        let endless: Downloader = Arc::new(|_| Box::pin(std::future::pending()));
+        let installer = installer(dir.path(), Arc::new(FakeEngine::new()), endless);
+        let job = installer.enqueue(fdroid("https://f-droid.org/repo/x.apk", Some(SHA)));
+        std::fs::write(dir.path().join("y.apk"), fake_apk("y")).unwrap();
+        let next = installer.enqueue(local(&dir.path().join("y.apk")));
+        while installer.jobs().iter().all(|job| job.state == InstallState::Queued) {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        installer.cancel(&job.id);
+        assert!(installer.go_on(&job.id, |job| job.state = InstallState::Verifying).is_err());
+        installer.clear_finished();
+        assert_eq!(finished(&installer, &next.id).await.state, InstallState::Done);
+        assert!(installer.go_on(&job.id, |job| job.state = InstallState::Verifying).is_err());
+        assert_eq!(installer.jobs().len(), 1);
+    }
+
+    #[test]
+    fn a_failure_is_told_in_the_words_that_help() {
+        let said = |stderr: &str| failure_detail(&failed(stderr), "adb install");
+        assert_eq!(said("no running guest"), "Android is not running. Start it, then try again.");
+        assert_eq!(said("the cable was pulled"), "the cable was pulled", "whatever it said last, if none of it is a known failure");
     }
 
     #[tokio::test]
@@ -674,12 +803,12 @@ mod tests {
         let lists = Arc::new(AtomicUsize::new(0));
         let count = lists.clone();
         let engine = Arc::new(FakeEngine::new().answering(move |command| {
-            if command != "pm list packages -3" {
+            if command != "pm list packages -f -3" {
                 return ok(&[]);
             }
             match count.fetch_add(1, Ordering::SeqCst) {
-                0 => ok(&["package:com.old"]),
-                _ => ok(&["package:com.old", "package:com.thing"]),
+                0 => ok(&["package:/data/app/a/base.apk=com.old"]),
+                _ => ok(&["package:/data/app/a/base.apk=com.old", "package:/data/app/b/base.apk=com.thing"]),
             }
         }));
         let (fetch, _) = downloader(b"", None);

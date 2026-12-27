@@ -3158,6 +3158,7 @@ dependencies = [
  "oe-engine",
  "oe-formats",
  "reqwest",
+ "resvg",
  "serde",
  "serde_json",
  "sha2",
@@ -3178,6 +3179,7 @@ dependencies = [
  "oe-win",
  "raw-window-handle",
  "rfd",
+ "serde_json",
  "tokio",
  "windows 0.58.0",
  "windows-sys 0.61.2",
@@ -3210,6 +3212,7 @@ name = "oe-win"
 version = "0.5.1"
 dependencies = [
  "serde",
+ "tempfile",
  "windows 0.62.2",
  "windows-sys 0.61.2",
  "wmi",

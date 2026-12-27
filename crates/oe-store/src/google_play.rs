@@ -38,8 +38,6 @@ const PAGE_TIMEOUT: Duration = Duration::from_secs(20);
 const SHELVES_TTL_MS: i64 = 60 * 60_000;
 /// The most-installed of each page: past this, a shelf runs into apps few people have heard of.
 const SHELF_SIZE: usize = 30;
-/// Icons are small and come over one connection; this many at once is quick and still polite.
-const IMAGE_BATCH: usize = 16;
 /// Pictures still missing after this show a placeholder; they keep downloading for next time.
 const IMAGE_WAIT: Duration = Duration::from_secs(5);
 const IMAGE_HOST: &str = "https://play-lh.googleusercontent.com/";
@@ -482,17 +480,8 @@ impl GooglePlaySource {
     /// Downloads the pictures not cached yet, waiting at most [`IMAGE_WAIT`]: what is late shows
     /// a placeholder now and is there next time.
     async fn fetch_images(&self, urls: Vec<String>) {
-        let wanted: Vec<String> = urls.into_iter().filter(|url| url.starts_with(IMAGE_HOST) && self.icons.path_if_ready(url).is_none()).collect();
-        if wanted.is_empty() {
-            return;
-        }
-        let icons = self.icons.clone();
-        let work = tokio::spawn(async move {
-            for batch in wanted.chunks(IMAGE_BATCH) {
-                icons.prefetch(batch).await;
-            }
-        });
-        let _ = tokio::time::timeout(IMAGE_WAIT, work).await;
+        let wanted = urls.into_iter().filter(|url| url.starts_with(IMAGE_HOST)).collect();
+        self.icons.prefetch(wanted, IMAGE_WAIT, None).await;
     }
 
     fn store_app(&self, listing: &PlayListing) -> StoreApp {

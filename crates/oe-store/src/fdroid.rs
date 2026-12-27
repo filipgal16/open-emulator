@@ -24,19 +24,20 @@ use crate::{err, Result};
 pub const INDEX_URL: &str = "https://f-droid.org/repo/index-v2.json";
 /// The published index is tens of MB; this is a sanity bound, not a target.
 const MAX_INDEX_BYTES: usize = 96 * 1024 * 1024;
-const FETCH_TIMEOUT: Duration = Duration::from_secs(120);
+const FETCH_TIMEOUT: Duration = Duration::from_secs(60);
 const TTL_MS: i64 = 12 * 60 * 60_000;
-/// Icons are fetched in batches so a 60-result grid does not open 60 connections at once.
-const ICON_BATCH: usize = 8;
+/// How long an answer waits for its pictures.
+const ICON_WAIT: Duration = Duration::from_millis(700);
+const SCREENSHOT_WAIT: Duration = Duration::from_secs(4);
 
 /// The cache file, in the shape the Electron app wrote it.
 #[derive(Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct CacheFile {
+struct CacheFile<Index> {
     fetched_at: i64,
     #[serde(default)]
     etag: Option<String>,
-    index: DistilledIndex,
+    index: Index,
 }
 
 struct Loaded {
@@ -58,23 +59,45 @@ pub struct FdroidSource {
     /// Why the last refresh failed, until one succeeds: the store shows it with a way to retry
     /// instead of waiting on a catalogue that is not coming.
     last_error: Mutex<Option<String>>,
+    /// Called when pictures have arrived that an answer did not wait for.
+    on_pictures: Option<Arc<dyn Fn() + Send + Sync>>,
+    /// The catalogue kept from an earlier run has been read.
+    kept: tokio::sync::OnceCell<()>,
 }
 
 impl FdroidSource {
+    /// Knows no apps until [`FdroidSource::load`].
     pub fn new(cache_file: impl Into<PathBuf>, icons: Arc<ImageCache>, fetch: Fetcher) -> FdroidSource {
-        let cache_file = cache_file.into();
-        let loaded = read_cache(&cache_file).unwrap_or(Loaded { index: Arc::default(), fetched_at: 0, etag: None });
         FdroidSource {
-            cache_file,
+            cache_file: cache_file.into(),
             icons,
             fetch,
             on_log: None,
             now: Arc::new(now_ms),
-            loaded: Mutex::new(loaded),
+            loaded: Mutex::new(Loaded { index: Arc::default(), fetched_at: 0, etag: None }),
             refreshing: tokio::sync::Mutex::new(()),
             refreshes: AtomicU64::new(0),
             last_error: Mutex::new(None),
+            on_pictures: None,
+            kept: tokio::sync::OnceCell::new(),
         }
+    }
+
+    pub fn with_on_pictures(mut self, on_pictures: Arc<dyn Fn() + Send + Sync>) -> FdroidSource {
+        self.on_pictures = Some(on_pictures);
+        self
+    }
+
+    /// Reads the catalogue kept from an earlier run, once: megabytes, so not on the caller's thread. It does not wait
+    /// for a refresh, which can take minutes, and which begins with this as well.
+    pub async fn load(&self) {
+        let read = || async {
+            let file = self.cache_file.clone();
+            if let Ok(Some(kept)) = tokio::task::spawn_blocking(move || read_cache(&file)).await {
+                *self.loaded() = kept;
+            }
+        };
+        self.kept.get_or_init(read).await;
     }
 
     pub fn with_log(mut self, on_log: MessageHandler) -> FdroidSource {
@@ -126,6 +149,8 @@ impl FdroidSource {
         if self.refreshes.load(Ordering::SeqCst) != before {
             return; // a refresh finished while this one waited; it is the answer
         }
+        // Without its age and tag, all of it would be downloaded again.
+        self.load().await;
         let fresh = {
             let loaded = self.loaded();
             !loaded.index.apps.is_empty() && (self.now)() - loaded.fetched_at < TTL_MS
@@ -144,6 +169,7 @@ impl FdroidSource {
     async fn fetch_index(&self) -> Result<()> {
         let mut request = FetchRequest::new(INDEX_URL, MAX_INDEX_BYTES, FETCH_TIMEOUT);
         request.accept = Some("application/json");
+        request.slowly = true;
         // A conditional GET is the difference between a 30 MB transfer and a 200-byte one.
         request.if_none_match = {
             let loaded = self.loaded();
@@ -188,10 +214,11 @@ impl FdroidSource {
     }
 
     fn write_cache(&self) {
-        let payload = {
+        let (fetched_at, etag, index) = {
             let loaded = self.loaded();
-            CacheFile { fetched_at: loaded.fetched_at, etag: loaded.etag.clone(), index: (*loaded.index).clone() }
+            (loaded.fetched_at, loaded.etag.clone(), loaded.index.clone())
         };
+        let payload = CacheFile { fetched_at, etag, index: &*index };
         let written = (|| -> Result<()> {
             if let Some(dir) = self.cache_file.parent() {
                 std::fs::create_dir_all(dir)?;
@@ -228,23 +255,11 @@ impl FdroidSource {
         }
     }
 
-    /// Returns once every icon is cached or has failed. Failures are not fatal.
-    async fn prefetch_icons(&self, index: &DistilledIndex, apps: &[&IndexApp]) {
-        let urls: Vec<String> = apps
-            .iter()
-            .filter_map(|app| app.icon_path.as_ref())
-            .map(|path| asset_url(&index.repo_address, path))
-            .filter(|url| self.icons.path_if_ready(url).is_none())
-            .collect();
-        for batch in urls.chunks(ICON_BATCH) {
-            self.icons.prefetch(batch).await;
-        }
-    }
-
     pub async fn search_apps(&self, query: &str, guest_sdk: Option<u32>, limit: usize) -> Vec<StoreApp> {
         let index = self.index();
         let matches = search_index(&index, query, limit, (self.now)());
-        self.prefetch_icons(&index, &matches).await;
+        let icons = matches.iter().filter_map(|app| app.icon_path.as_ref()).map(|path| asset_url(&index.repo_address, path)).collect();
+        self.icons.prefetch(icons, ICON_WAIT, self.on_pictures.clone()).await;
         matches.into_iter().map(|app| self.to_store_app(&index, app, guest_sdk)).collect()
     }
 
@@ -252,7 +267,7 @@ impl FdroidSource {
         let index = self.index();
         let app = find_app(&index, package_name)?;
         let shots: Vec<String> = app.screenshot_paths.iter().map(|path| asset_url(&index.repo_address, path)).collect();
-        self.icons.prefetch(&shots).await;
+        self.icons.prefetch(shots.clone(), SCREENSHOT_WAIT, None).await;
         let chosen = choose_version(app, guest_sdk).version_code;
         Some(AppDetail {
             app: self.to_store_app(&index, app, guest_sdk),
@@ -315,7 +330,7 @@ impl AppSource for FdroidSource {
 /// The cached catalogue, or `None` if there is no usable one: the store then says it is updating
 /// the catalogue until the first refresh lands.
 fn read_cache(file: &std::path::Path) -> Option<Loaded> {
-    let cache: CacheFile = serde_json::from_slice(&std::fs::read(file).ok()?).ok()?;
+    let cache: CacheFile<DistilledIndex> = serde_json::from_slice(&std::fs::read(file).ok()?).ok()?;
     let mut index = cache.index;
     if index.repo_address.is_empty() {
         index.repo_address = DEFAULT_REPO.to_owned();
@@ -396,6 +411,7 @@ mod tests {
         let net = net();
         source(dir.path(), &net).refresh(false).await;
         let reloaded = source(dir.path(), &net);
+        reloaded.load().await;
         assert_eq!(reloaded.app_count(), 2, "read back from disk");
         reloaded.refresh(false).await;
         assert_eq!(net.index_requests.lock().unwrap().len(), 1, "fresh enough: no second download");

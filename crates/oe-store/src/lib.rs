@@ -4,6 +4,7 @@
 //! guest; F-Droid's catalogue, searched locally; app files on this PC, plain or bundled; and the
 //! installer that downloads, verifies, unpacks and installs.
 
+pub mod app_faces;
 pub mod app_library;
 pub mod bundle;
 pub mod catalog;

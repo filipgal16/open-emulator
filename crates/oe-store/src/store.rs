@@ -3,6 +3,7 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Duration;
 
 use oe_engine::client::OpenEmuClient;
 use oe_engine::download::{http_client, MessageHandler};
@@ -26,6 +27,8 @@ const MAX_SEARCH_LIMIT: usize = 120;
 const DEFAULT_SEARCH_LIMIT: usize = 60;
 const MAX_FILES_AT_ONCE: usize = 20;
 const MAX_ICON_BYTES: usize = 4 * 1024 * 1024;
+/// How long after the start the F-Droid catalogue is brought up to date.
+const CATALOGUE_LATER: Duration = Duration::from_secs(90);
 const MAX_QUERY_CHARS: usize = 200;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -34,6 +37,10 @@ pub enum StoreEvent {
     Job(InstallJob),
     /// An install really landed in the guest: the cue to re-read the app list.
     Installed(String),
+    /// Pictures have arrived that the last F-Droid search did not wait for.
+    PicturesArrived,
+    /// The name or the picture of an installed app has been read.
+    AppsChanged,
     /// The catalogue or the guest's facts changed.
     IndexUpdated(StoreState),
 }
@@ -87,14 +94,22 @@ impl Store {
             ImageCache::new(paths.user_data.join("store-icons"), fetch.clone()).with_max_bytes(MAX_ICON_BYTES).with_log(log.clone()),
         );
         let google = Arc::new(GooglePlaySource::new(icons.clone(), fetch.clone()).with_log(log.clone()));
-        let fdroid = Arc::new(FdroidSource::new(paths.user_data.join("store-fdroid-index.json"), icons, fetch).with_log(log.clone()));
+        let sink = on_event.clone();
+        let fdroid = Arc::new(
+            FdroidSource::new(paths.user_data.join("store-fdroid-index.json"), icons, fetch)
+                .with_log(log.clone())
+                .with_on_pictures(Arc::new(move || sink(StoreEvent::PicturesArrived))),
+        );
         let local = Arc::new(LocalSource::new(vec![paths.repo_apps.clone()], paths.user_data.join("local-apks")));
         let catalog = Catalog::new(vec![
             local.clone() as Arc<dyn AppSource>,
             google.clone() as Arc<dyn AppSource>,
             fdroid.clone() as Arc<dyn AppSource>,
         ]);
-        let library = AppLibrary::new(client.clone());
+        let library = AppLibrary::new(client.clone()).with_faces(paths.user_data.join("app-faces"), {
+            let on_event = on_event.clone();
+            Arc::new(move || on_event(StoreEvent::AppsChanged))
+        });
         let installer = Arc::new(
             Installer::new(client.clone(), paths.user_data.join("store-apks"), downloader)
                 .with_scratch_dir(paths.scratch.clone())
@@ -147,12 +162,21 @@ impl Store {
         &self.play
     }
 
-    /// Brings the catalogue up to date and asks the guest about itself, in the background.
+    /// Reads the F-Droid catalogue kept on this PC, and brings it up to date a while later, when
+    /// there is less to do. Without one it is downloaded when F-Droid is first opened: it is tens
+    /// of megabytes. Asks the guest about itself. All in the background.
     pub fn start(self: &Arc<Self>) {
+        let installer = self.installer.clone();
+        tokio::task::spawn_blocking(move || installer.delete_old_downloads());
         let store = Arc::clone(self);
         tokio::spawn(async move {
-            store.fdroid.refresh(false).await;
+            store.fdroid.load().await;
             (store.on_event)(StoreEvent::IndexUpdated(store.state()));
+            if store.fdroid.is_ready() {
+                tokio::time::sleep(CATALOGUE_LATER).await;
+                store.fdroid.refresh(false).await;
+                (store.on_event)(StoreEvent::IndexUpdated(store.state()));
+            }
         });
         let store = Arc::clone(self);
         tokio::spawn(async move {
@@ -177,7 +201,17 @@ impl Store {
     }
 
     /// One source's matches, or why it could not answer.
-    pub async fn search(&self, query: &str, source: SourceId, limit: Option<usize>) -> Result<Vec<StoreApp>> {
+    pub async fn search(self: &Arc<Self>, query: &str, source: SourceId, limit: Option<usize>) -> Result<Vec<StoreApp>> {
+        if source == SourceId::Fdroid {
+            self.fdroid.load().await;
+            if !self.fdroid.is_ready() && self.fdroid.last_error().is_none() {
+                let store = Arc::clone(self);
+                tokio::spawn(async move {
+                    store.fdroid.refresh(false).await;
+                    (store.on_event)(StoreEvent::IndexUpdated(store.state()));
+                });
+            }
+        }
         let query: String = query.chars().take(MAX_QUERY_CHARS).collect();
         let limit = limit.filter(|&limit| limit > 0).map_or(DEFAULT_SEARCH_LIMIT, |limit| limit.min(MAX_SEARCH_LIMIT));
         self.catalog.search_in(source, &query, self.facts.current().sdk, limit).await
@@ -218,6 +252,24 @@ impl Store {
         self.installer.jobs()
     }
 
+    /// Calls off an install that is waiting or downloading.
+    pub fn cancel(&self, job: &str) {
+        self.installer.cancel(job);
+    }
+
+    pub fn clear_finished(&self) {
+        self.installer.clear_finished();
+    }
+
+    pub fn owns_file(&self, path: &str) -> bool {
+        self.local.is_ours(path)
+    }
+
+    /// Deletes the app's own copy of an app file. One in a folder of the user's stays.
+    pub fn forget_file(&self, id: &str) -> bool {
+        self.local.forget(id)
+    }
+
     /// Installs app files already on this PC: a drop onto the window, or a file chosen. One job
     /// per file; a file that is not an app comes back as a failed job saying why.
     pub async fn install_files(&self, paths: &[PathBuf]) -> Vec<InstallJob> {
@@ -256,7 +308,6 @@ impl Store {
 #[cfg(test)]
 mod tests {
     use std::sync::Mutex;
-    use std::time::Duration;
 
     use oe_engine::testing::{ok, FakeEngine};
     use oe_formats::testing::fake_apk;

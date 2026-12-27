@@ -168,7 +168,7 @@ pub struct InstallJob {
     pub bytes_done: u64,
     /// 0 when the server sent no length; the UI shows an indeterminate bar.
     pub bytes_total: u64,
-    /// Why the job failed, or, on a `Done` job, what after the install did not work (a game's
+    /// Why the job failed ([`crate::installer::CANCELLED`] when it was called off), or, on a `Done` job, what after the install did not work (a game's
     /// data files that could not be copied), since the install itself stands.
     pub error: Option<String>,
     /// Milliseconds since the Unix epoch.

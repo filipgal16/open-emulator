@@ -35,19 +35,53 @@ impl LocalSource {
     }
 
     /// Copies a dropped or chosen app file into the managed directory, returning its new path.
-    /// The same file dropped twice is a no-op rather than an error.
+    /// The same file dropped twice is a no-op rather than an error. Another one of the same name
+    /// gets a number: the first may still be waiting for its install.
     pub async fn import(&self, source_path: &Path) -> Result<PathBuf> {
         if !has_package_extension(&source_path.to_string_lossy()) {
             return Err(err!("not an .apk, .xapk or .apks file"));
         }
         tokio::fs::create_dir_all(&self.import_dir).await?;
-        let name = source_path.file_name().ok_or_else(|| err!("not a file"))?;
-        let dest = self.import_dir.join(name);
-        let same = std::path::absolute(source_path).ok() == std::path::absolute(&dest).ok();
-        if !same {
-            tokio::fs::copy(source_path, &dest).await?;
+        source_path.file_name().ok_or_else(|| err!("not a file"))?;
+        let about = std::fs::metadata(source_path)?;
+        // A copy keeps the time of the last change.
+        let is_it = |kept: &Path| std::fs::metadata(kept).is_ok_and(|kept| kept.len() == about.len() && kept.modified().ok() == about.modified().ok());
+        let part = |part: Option<&std::ffi::OsStr>| part.unwrap_or_default().to_string_lossy().into_owned();
+        let (stem, extension) = (part(source_path.file_stem()), part(source_path.extension()));
+        for number in 1..1000 {
+            let name = if number == 1 { format!("{stem}.{extension}") } else { format!("{stem} ({number}).{extension}") };
+            let dest = self.import_dir.join(name);
+            if is_it(&dest) || std::path::absolute(source_path).ok() == std::path::absolute(&dest).ok() {
+                return Ok(dest);
+            }
+            if dest.exists() {
+                continue;
+            }
+            // Not under its own name before it is whole.
+            let copying = self.import_dir.join(format!("{stem} ({number}).copying"));
+            let copied = match tokio::fs::copy(source_path, &copying).await {
+                Ok(_) => tokio::fs::rename(&copying, &dest).await,
+                Err(error) => Err(error),
+            };
+            if let Err(error) = copied {
+                let _ = std::fs::remove_file(&copying);
+                return Err(error.into());
+            }
+            return Ok(dest);
         }
-        Ok(dest)
+        Err(err!("too many files of this name"))
+    }
+
+    /// Deletes the app's own copy of a file. One in a folder of the user's stays.
+    pub fn forget(&self, id: &str) -> bool {
+        // An id is a file's name and nothing else, so it cannot lead out of the folder.
+        let kept = self.files().into_iter().find(|file| Self::id_for(&file.path) == id && file.path.parent() == Some(&self.import_dir));
+        kept.is_some_and(|file| std::fs::remove_file(file.path).is_ok())
+    }
+
+    /// Whether [`LocalSource::forget`] would delete this one.
+    pub fn is_ours(&self, path: &str) -> bool {
+        Path::new(path).parent() == Some(&self.import_dir)
     }
 
     /// Local entries are keyed by file name, since the package name is not known before install.
@@ -201,6 +235,27 @@ mod tests {
         assert_eq!(spec.location, Location::File(copy));
         assert_eq!(spec.sha256, None, "nothing to check a file the user chose against");
         assert!(source.import(&dir.path().join("notes.txt")).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn another_file_of_the_same_name_gets_a_number_and_only_copies_are_deleted() {
+        let (dir, source) = setup();
+        let mut copies = Vec::new();
+        for (folder, content) in [("one", "first"), ("two", "another"), ("one", "first")] {
+            let file = dir.path().join(folder).join("game.apk");
+            if !file.exists() {
+                std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+                std::fs::write(&file, content).unwrap();
+            }
+            copies.push(source.import(&file).await.unwrap());
+        }
+        assert_eq!(copies[0], copies[2], "the same file again");
+        assert!(copies[1].ends_with("game (2).apk"));
+        assert_eq!(std::fs::read_to_string(&copies[1]).unwrap(), "another");
+        assert!(source.forget("game.apk"));
+        assert!(!copies[0].exists() && dir.path().join("one").join("game.apk").exists());
+        std::fs::write(dir.path().join("apps").join("mine.apk"), "x").unwrap();
+        assert!(!source.forget("mine.apk"), "a file of the user's own");
     }
 
     #[test]
