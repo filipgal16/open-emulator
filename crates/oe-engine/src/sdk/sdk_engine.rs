@@ -277,7 +277,7 @@ impl SdkEngine {
             &self.host_facts(),
             TuningOverrides {
                 cores: user.cores,
-                ram_mb: user.ram_mb.or(profile.ram_mb.map(f64::from)),
+                ram_mb: user.ram_mb.or(self.wished_ram(profile)),
                 gpu_mode: None,
             },
         )
@@ -285,7 +285,12 @@ impl SdkEngine {
 
     /// The same, as if nothing were set in Settings: what "Automatic" means for this profile.
     pub fn automatic_tuning(&self, profile: &GuestProfile) -> GuestTuning {
-        tune_for_host(&self.host_facts(), TuningOverrides { ram_mb: profile.ram_mb.map(f64::from), ..TuningOverrides::default() })
+        tune_for_host(&self.host_facts(), TuningOverrides { ram_mb: self.wished_ram(profile), ..TuningOverrides::default() })
+    }
+
+    fn wished_ram(&self, profile: &GuestProfile) -> Option<f64> {
+        let wish = profile.ram_mb?;
+        Some(f64::from(crate::host::spare_ram_mb(wish, self.host_facts().total_ram_mb)))
     }
 
     fn state_dir(&self, avd_name: &str) -> Result<PathBuf> {
@@ -299,6 +304,24 @@ impl SdkEngine {
             return open_vmm::is_saved(&avd_dir(self.layout(), avd_name));
         }
         snapshot_dir(self.layout(), avd_name, SNAPSHOT).exists()
+    }
+
+    /// Notes that Android runs from here on with whatever snapshot there is now.
+    fn note_running(&self, avd_name: &str) {
+        let noted = self.state_dir(avd_name).and_then(|dir| Ok(std::fs::write(dir.join("running_since"), "")?));
+        if let Err(error) = noted {
+            self.log(&format!("could not note that Android is running: {error}"));
+        }
+    }
+
+    /// Whether Android ran after its snapshot was saved and never saved another one, because the PC
+    /// went off or the emulator was ended. Going back to that snapshot, which has the disks in it as
+    /// well, would undo everything done since.
+    fn ran_on_unsaved(&self, avd_name: &str) -> bool {
+        let written = |path: PathBuf| std::fs::metadata(path).and_then(|meta| meta.modified()).ok();
+        let Some(since) = written(avd_state(self.layout(), avd_name).join("running_since")) else { return false };
+        // Not `snapshot.pb`: the emulator writes to that one as it loads the snapshot, too.
+        written(snapshot_dir(self.layout(), avd_name, SNAPSHOT).join("ram.bin")).is_none_or(|saved| saved < since)
     }
 
     fn pid_file(&self, avd_name: &str) -> PathBuf {
@@ -627,6 +650,38 @@ impl SdkEngine {
         }
     }
 
+    /// Deletes a phone with everything on it. The next start makes a new one from the same Android.
+    pub async fn erase_phone(&self, avd_name: &str) -> Result<()> {
+        if self.running_pid(avd_name).await.is_some() {
+            return Err(err!("Android is running. Stop it first."));
+        }
+        let dir = avd_dir(self.layout(), avd_name);
+        // Under another name first. If a file in it is still in use, this fails, and nothing is lost.
+        let going = dir.with_extension("deleted");
+        if_present(std::fs::remove_dir_all(&going))?;
+        if_present(std::fs::rename(&dir, &going))?;
+        self.log(&format!("{avd_name} is erased"));
+        remove_file_if_present(&dir.with_extension("ini"))?;
+        if_present(std::fs::remove_dir_all(avd_state(self.layout(), avd_name)))?;
+        if_present(std::fs::remove_dir_all(going))
+    }
+
+    /// The phones made from a version of Android: one on Google's emulator, one on our own machine.
+    pub fn phones_of(&self, profile: &GuestProfile) -> [String; 2] {
+        own::both(&profile.avd_name)
+    }
+
+    /// The folders of a version of Android: its phones, and the images that no other version in `others` needs.
+    pub fn folders_of(&self, profile: &GuestProfile, others: &[GuestProfile]) -> Vec<PathBuf> {
+        let images = |profile: &GuestProfile| -> Vec<PathBuf> {
+            let tags = [Some(&profile.image_tag), profile.base_image_tag.as_ref()].into_iter().flatten();
+            tags.filter_map(|tag| Some(system_image_path(self.layout(), tag, profile.api_level).parent()?.parent()?.to_owned())).collect()
+        };
+        let needed: Vec<PathBuf> = others.iter().flat_map(images).collect();
+        let own = images(profile).into_iter().filter(|image| !needed.contains(image));
+        self.phones_of(profile).iter().map(|phone| avd_dir(self.layout(), phone)).chain(own).filter(|folder| folder.exists()).collect()
+    }
+
     /// Puts back what the emulator lost when it saved this AVD, without which the guest would hang
     /// as it is restored. See [`oe_formats::saved_machine`].
     fn mend_snapshot(&self, avd_name: &str) {
@@ -907,6 +962,11 @@ impl SdkEngine {
             self.drop_snapshot(&avd_name)?;
         }
 
+        if self.has_snapshot(&avd_name) && self.ran_on_unsaved(&avd_name) {
+            self.log("Android did not get to save itself the last time. Its snapshot is from before that, so it boots from scratch");
+            self.drop_snapshot(&avd_name)?;
+        }
+
         self.sync_avd_config(profile, tuning)?;
 
         let has_snapshot = self.has_snapshot(&avd_name);
@@ -976,7 +1036,9 @@ impl SdkEngine {
                 self.log(&format!("Android may refuse adb: its key {} could not be copied ({error})", key.display()));
             }
         }
-        Ok(Launch { began: Instant::now(), process: spawn_detached(&layout.emulator, options)?, restoring: use_snapshot, provisioning_due, said })
+        let process = spawn_detached(&layout.emulator, options)?;
+        self.note_running(&avd_name);
+        Ok(Launch { began: Instant::now(), process, restoring: use_snapshot, provisioning_due, said })
     }
 
     /// Closes a guest that did not come back from its snapshot, and drops the snapshot: whatever is
@@ -1143,6 +1205,9 @@ impl SdkEngine {
 
         if own::is_ours(avd_name) {
             lines.push("machine=own".into());
+            if let Some(why) = self.why_it_ended(avd_name).filter(|_| pid.is_none()) {
+                lines.push(format!("ended={why}"));
+            }
         }
         lines.push(format!("snapshot={SNAPSHOT} present={}", if self.has_snapshot(avd_name) { "yes" } else { "no" }));
         if let Some(recipe) = &recipe {
@@ -1216,6 +1281,10 @@ impl SdkEngine {
             if let Err(error) = self.mark_provisioned(&profile.avd_name) {
                 self.log(&format!("could not record the provisioning: {}", error.0));
             }
+            // It has just saved its snapshot, and runs on. What is done from here on is not in it.
+            if !own::is_ours(&profile.avd_name) {
+                self.note_running(&profile.avd_name);
+            }
         }
         result
     }
@@ -1268,7 +1337,7 @@ impl SdkEngine {
         for _attempt in 0..2 {
             let reusable = matches!(&*channel, Some((open_to, session)) if *open_to == serial && session.is_open());
             if !reusable {
-                *channel = self.adb().open_shell(&serial).await.ok().map(|session| (serial.clone(), session));
+                *channel = self.adb().open_shell(&serial, "").await.ok().map(|session| (serial.clone(), session));
             }
             let Some((_, session)) = channel.as_mut() else { break };
             if session.send(command).await.is_ok() {
@@ -1278,6 +1347,12 @@ impl SdkEngine {
         }
         drop(channel);
         self.shell(command, crate::no_log(), Duration::from_secs(10)).await.success()
+    }
+
+    /// A command in the guest that reads line after line, for as long as the session is kept.
+    pub async fn open_command(&self, command: &str) -> Option<ShellSession> {
+        let serial = self.require_serial().await?;
+        self.adb().open_shell(&serial, command).await.ok()
     }
 
     /// Installs an APK from a path on the Windows filesystem. The path is one argv entry, so spaces
@@ -1298,6 +1373,12 @@ impl SdkEngine {
     pub async fn push_file(&self, host_path: &str, guest_path: &str, on_log: LogHandler, timeout: Duration) -> CommandResult {
         let Some(serial) = self.require_serial().await else { return failed("no running guest") };
         settle(self.adb().push(&serial, host_path, guest_path, on_log, timeout).await)
+    }
+
+    /// Copies a file or a folder of the guest's into a folder of this PC.
+    pub async fn pull_files(&self, guest_path: &str, host_path: &str, on_log: LogHandler, timeout: Duration) -> CommandResult {
+        let Some(serial) = self.require_serial().await else { return failed("no running guest") };
+        settle(self.adb().pull(&serial, guest_path, host_path, on_log, timeout).await)
     }
 
     /// The emulator process, whose window is the guest's real GPU-rendered screen. `None` when
@@ -1331,9 +1412,14 @@ impl SdkEngine {
 
     /// One PNG of the guest's screen, for the mirror. Outside the command queue on purpose.
     pub async fn screencap(&self) -> Result<Vec<u8>> {
+        self.read_output("screencap -p", Duration::from_secs(20)).await
+    }
+
+    /// What a command in the guest prints, byte for byte.
+    pub async fn read_output(&self, command: &str, timeout: Duration) -> Result<Vec<u8>> {
         let serial = self.state().serial.clone();
         let Some(serial) = serial else { fail!("no running guest") };
-        self.adb().screencap(&serial, Duration::from_secs(20)).await
+        self.adb().read_output(&serial, command, timeout).await
     }
 }
 
@@ -1390,6 +1476,14 @@ fn read_marker(path: &Path) -> Option<String> {
     let text = std::fs::read_to_string(path).ok()?;
     let text = text.trim_matches(js_is_space);
     (!text.is_empty()).then(|| text.to_owned())
+}
+
+/// That there was nothing there is as good.
+fn if_present(done: std::io::Result<()>) -> Result<()> {
+    match done {
+        Err(error) if error.kind() != std::io::ErrorKind::NotFound => Err(error.into()),
+        _ => Ok(()),
+    }
 }
 
 fn remove_file_if_present(path: &Path) -> Result<()> {
@@ -1801,6 +1895,34 @@ mod tests {
         }
         let said = said.lock().unwrap();
         assert!(matches!(&said[..], [once] if once.contains("in the middle of 1 interrupt")), "{said:?}");
+    }
+
+    /// The PC went off, or the emulator was ended, with Android running.
+    #[tokio::test]
+    async fn a_snapshot_from_before_the_last_run_is_not_gone_back_to() {
+        for saved_since in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let (_, fast) = installed(dir.path());
+            let log = Arc::new(Mutex::new(Vec::<String>::new()));
+            let lines = log.clone();
+            let engine = SdkEngine::new(SdkEngineOptions {
+                profile: Some("fast".into()),
+                on_log: Some(Arc::new(move |line| lines.lock().unwrap().push(line.to_owned()))),
+                ..options_in(dir.path(), Settings::default())
+            });
+            booted_avd(dir.path(), &engine, &fast);
+            let ram = snapshot_dir(engine.layout(), &fast.avd_name, SNAPSHOT).join("ram.bin");
+            let write = |path: &Path, seconds_ago| {
+                std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+                let file = std::fs::File::create(path).unwrap();
+                file.set_modified(std::time::SystemTime::now() - Duration::from_secs(seconds_ago)).unwrap();
+            };
+            write(&engine.state_dir(&fast.avd_name).unwrap().join("running_since"), 100);
+            write(&ram, if saved_since { 50 } else { 200 });
+            let _ = engine.start(crate::no_log(), false).await;
+            let log = log.lock().unwrap().join("\n");
+            assert_eq!(log.contains("starting emulator (snapshot"), saved_since, "{log}");
+        }
     }
 
     #[test]

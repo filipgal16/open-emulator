@@ -229,7 +229,7 @@ pub async fn download_file(spec: &DownloadSpec, options: &DownloadOptions) -> Re
     // All of it is there already: the app was closed while the file was being checked. Asking for
     // the rest is refused, every time, because there is no rest.
     if spec.size_bytes.is_some_and(|size| size > 0 && existing >= size) {
-        match finish(spec, &part).await {
+        match finish(spec, &part, true).await {
             Ok(file) => {
                 log(&format!("already downloaded: {}", file_name(&spec.target)));
                 progress(existing, existing);
@@ -323,23 +323,24 @@ pub async fn download_file(spec: &DownloadSpec, options: &DownloadOptions) -> Re
     streamed?;
     flushed.map_err(|e| io_error("could not write the download", e))?;
 
-    let file = finish(spec, &part).await?;
+    let file = finish(spec, &part, existing > 0).await?;
     log(&format!("downloaded {}", file_name(&spec.target)));
     Ok(file)
 }
 
 /// Checks a file whose bytes have all arrived and gives it its real name. One that does not match
-/// is deleted.
-async fn finish(spec: &DownloadSpec, part: &Path) -> Result<PathBuf, DownloadError> {
+/// is deleted. Another try makes sense only if this one went on with a file that was there (`resumed`).
+async fn finish(spec: &DownloadSpec, part: &Path, resumed: bool) -> Result<PathBuf, DownloadError> {
     if let Some(digest) = &spec.digest {
         let actual = digest_of(part, spec.algorithm).await.map_err(|e| io_error("could not read the download", e))?;
         if actual != digest.to_lowercase() {
             // A mismatch after a resume usually means the remote file changed under us, so the
             // partial bytes are worthless, keeping them would make every retry fail the same way.
+            // One that came in one piece would come the same way again.
             let _ = tokio::fs::remove_file(part).await;
             return Err(DownloadError::new(
                 format!("{} failed verification ({})", file_name(&spec.target), spec.algorithm.name()),
-                true,
+                resumed,
             ));
         }
     }

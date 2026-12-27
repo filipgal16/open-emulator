@@ -11,6 +11,7 @@ use crate::quote::posix_quote;
 use crate::{CommandResult, LogHandler, LogStream, Result};
 
 type ShellReply = Box<dyn Fn(&str) -> CommandResult + Send + Sync>;
+type OutputReply = Box<dyn Fn(&str) -> Vec<u8> + Send + Sync>;
 
 #[derive(Default)]
 pub struct FakeEngine {
@@ -26,6 +27,8 @@ pub struct FakeEngine {
     /// How shell commands are answered. Unset, every command succeeds with no output. The lines of
     /// an answer are logged like those of a real one.
     pub shell_reply: Mutex<Option<ShellReply>>,
+    /// What a command's raw output is. Unset, nothing.
+    pub output_reply: Mutex<Option<OutputReply>>,
     /// How installs end. Unset, they succeed.
     pub install_result: Mutex<Option<CommandResult>>,
     pub provisions: Mutex<u32>,
@@ -123,6 +126,10 @@ impl AndroidEngine for FakeEngine {
 
     fn display_pid(&self) -> BoxFuture<'_, Option<u32>> {
         done(None)
+    }
+
+    fn read_output<'a>(&'a self, command: &'a str, _: Duration) -> BoxFuture<'a, Result<Vec<u8>>> {
+        done(Ok(self.output_reply.lock().unwrap().as_ref().map_or_else(Vec::new, |reply| reply(command))))
     }
 
     fn screencap(&self) -> BoxFuture<'_, Result<Vec<u8>>> {

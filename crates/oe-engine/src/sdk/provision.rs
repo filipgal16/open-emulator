@@ -139,6 +139,11 @@ pub async fn provision_guest(input: ProvisionInput<'_>) -> CommandResult {
 
     shell("input keyevent KEYCODE_HOME".to_owned(), Duration::from_secs(30)).await;
 
+    // Every command above may fail. All of them do when Android has died meanwhile, and then it is
+    // not prepared at all.
+    if adb.booted(serial).await != Some(true) {
+        return CommandResult::synthetic(1, Vec::new(), vec!["Android stopped answering while it was being prepared".into()]);
+    }
     if save_snapshot {
         log("saving the snapshot");
         let args: Vec<String> = ["emu", "avd", "snapshot", "save", QUICK_BOOT_SNAPSHOT].iter().map(|s| (*s).to_owned()).collect();

@@ -21,6 +21,9 @@ use crate::{err, Result};
 
 const SERVICE: &str = "/android.emulation.control.EmulatorController/";
 
+/// Larger than any picture of a screen.
+const MESSAGE_MOST: usize = 256 << 20;
+
 /// `ImageFormat.ImgFormat.RGBA8888`.
 const RGBA8888: u64 = 1;
 
@@ -293,6 +296,12 @@ fn take_message(buffer: &mut BytesMut) -> Result<Option<Bytes>> {
     }
     let len = u32::from_be_bytes([buffer[1], buffer[2], buffer[3], buffer[4]]) as usize;
     if buffer.len() < 5 + len {
+        if len > MESSAGE_MOST {
+            return Err(err!("the emulator announced a message of {len} bytes"));
+        }
+        // A picture comes in hundreds of pieces. With its whole room at once it is not copied again each time that
+        // runs out.
+        buffer.reserve(5 + len - buffer.len());
         return Ok(None);
     }
     buffer.advance(5);

@@ -27,6 +27,8 @@ pub trait AndroidEngine: Send + Sync {
     // ── Guest access ─────────────────────────────────────────────────────────────────────────
     /// `adb shell <command>`. The caller quotes its own arguments with [`Self::quote_guest_arg`].
     fn shell<'a>(&'a self, command: &'a str, on_log: LogHandler, timeout: Duration) -> BoxFuture<'a, CommandResult>;
+    /// What a command in the guest prints, byte for byte.
+    fn read_output<'a>(&'a self, command: &'a str, timeout: Duration) -> BoxFuture<'a, Result<Vec<u8>>>;
     /// Quotes one argument so it reaches the guest's `sh` as a literal value.
     fn quote_guest_arg(&self, value: &str) -> String;
     /// Types a string into the guest's focused field without putting it on a command line.
@@ -74,6 +76,10 @@ impl AndroidEngine for SdkEngine {
 
     fn shell<'a>(&'a self, command: &'a str, on_log: LogHandler, timeout: Duration) -> BoxFuture<'a, CommandResult> {
         Box::pin(SdkEngine::shell(self, command, on_log, timeout))
+    }
+
+    fn read_output<'a>(&'a self, command: &'a str, timeout: Duration) -> BoxFuture<'a, Result<Vec<u8>>> {
+        Box::pin(SdkEngine::read_output(self, command, timeout))
     }
 
     fn quote_guest_arg(&self, value: &str) -> String {

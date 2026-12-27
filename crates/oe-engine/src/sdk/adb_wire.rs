@@ -133,9 +133,10 @@ impl AdbWire {
     }
 
     /// A shell that stays open, for commands written into it one after another: input events,
-    /// mostly, which would otherwise each pay for a connection of their own.
-    pub async fn open_shell(&self, serial: &str) -> Result<ShellSession, WireError> {
-        let stream = self.open(serial, "shell,v2,raw:").await?;
+    /// mostly, which would otherwise each pay for a connection of their own. With a `command` it is
+    /// that one alone, reading what is written.
+    pub async fn open_shell(&self, serial: &str, command: &str) -> Result<ShellSession, WireError> {
+        let stream = self.open(serial, &format!("shell,v2,raw:{command}")).await?;
         let (mut reader, writer) = stream.into_split();
         // Drained continuously: a guest whose output nobody reads blocks on a full pipe.
         let drain = tokio::spawn(async move { while let Ok(Some(_)) = read_packet(&mut reader).await {} });
@@ -409,7 +410,7 @@ mod tests {
     #[tokio::test]
     async fn an_open_shell_receives_each_command_as_a_line() {
         let server = serve(ONE_DEVICE, |_| Reply::Shell(Vec::new())).await;
-        let mut session = AdbWire::new(server.port).open_shell("emulator-5554").await.unwrap();
+        let mut session = AdbWire::new(server.port).open_shell("emulator-5554", "").await.unwrap();
         session.send("input tap 10 20").await.unwrap();
         session.send("input keyevent 4").await.unwrap();
         let deadline = std::time::Instant::now() + Duration::from_secs(5);

@@ -124,9 +124,10 @@ impl Adb {
         }
     }
 
-    /// A guest shell kept open for commands sent one after another. See [`ShellSession`].
-    pub async fn open_shell(&self, serial: &str) -> Result<ShellSession> {
-        match within(Duration::from_secs(10), self.wire.open_shell(serial)).await {
+    /// A guest shell kept open for commands sent one after another, or one `command` that reads what
+    /// is sent. See [`ShellSession`].
+    pub async fn open_shell(&self, serial: &str, command: &str) -> Result<ShellSession> {
+        match within(Duration::from_secs(10), self.wire.open_shell(serial, command)).await {
             Some(Ok(session)) => Ok(session),
             Some(Err(error)) => Err(err!("{error}")),
             None => Err(err!("opening a guest shell timed out")),
@@ -143,6 +144,11 @@ impl Adb {
         self.exec(serial, &["push".to_owned(), host_path.to_owned(), guest_path.to_owned()], on_log, timeout).await
     }
 
+    /// Copies a file or a whole folder out of the guest, with the times of its files, into a folder of this PC.
+    pub async fn pull(&self, serial: &str, guest_path: &str, host_path: &str, on_log: LogHandler, timeout: Duration) -> Result<CommandResult> {
+        self.exec(serial, &["pull".to_owned(), "-a".to_owned(), guest_path.to_owned(), host_path.to_owned()], on_log, timeout).await
+    }
+
     /// A single property, or `None` when the guest doesn't answer.
     pub async fn getprop(&self, serial: &str, name: &str) -> Option<String> {
         let result = self.shell(serial, &format!("getprop {name}"), no_log(), Duration::from_secs(15)).await.ok()?;
@@ -152,27 +158,28 @@ impl Adb {
         result.stdout.iter().map(|line| line.trim()).find(|line| !line.is_empty()).map(str::to_owned)
     }
 
-    /// Captures a PNG straight from the guest.
+    /// What a command in the guest prints: a picture, or a file.
     ///
     /// Read as bytes, not through the line runner: a `0x0a` byte inside the image data is not a
     /// line break, and a text decode mangles anything that is not valid text. `exec-out` rather
     /// than `shell` for the same class of reason: `adb shell` translates `\n` to `\r\n` on some
     /// transports, which quietly corrupts every capture.
-    pub async fn screencap(&self, serial: &str, timeout: Duration) -> Result<Vec<u8>> {
-        match within(timeout, self.wire.exec_out(serial, "screencap -p")).await {
+    pub async fn read_output(&self, serial: &str, command: &str, timeout: Duration) -> Result<Vec<u8>> {
+        let name = command.split(' ').next().unwrap_or(command);
+        match within(timeout, self.wire.exec_out(serial, command)).await {
             Some(Ok(bytes)) => return Ok(bytes),
             Some(Err(WireError::NoServer(_))) => {}
             Some(Err(error)) => return Err(err!("{error}")),
-            None => return Err(err!("screencap timed out")),
+            None => return Err(err!("{name} timed out")),
         }
-        let mut command = tokio::process::Command::new(&self.binary);
-        command.args(["-s", serial, "exec-out", "screencap", "-p"]).kill_on_drop(true);
+        let mut adb = tokio::process::Command::new(&self.binary);
+        adb.args(["-s", serial, "exec-out", command]).kill_on_drop(true);
         #[cfg(windows)]
-        command.creation_flags(0x0800_0000);
-        let output = tokio::time::timeout(timeout, command.output())
+        adb.creation_flags(0x0800_0000);
+        let output = tokio::time::timeout(timeout, adb.output())
             .await
-            .map_err(|_| err!("screencap timed out"))?
-            .map_err(|error| err!("could not run screencap: {error}"))?;
+            .map_err(|_| err!("{name} timed out"))?
+            .map_err(|error| err!("could not run {name}: {error}"))?;
         Ok(output.stdout)
     }
 
@@ -218,8 +225,12 @@ impl Adb {
     }
 
     /// Asks the emulator to shut itself down cleanly, so pending qcow2 writes are flushed.
+    ///
+    /// Not in turn with the other commands: an app being installed can take minutes, and ends with
+    /// the emulator.
     pub async fn emu_kill(&self, serial: &str, on_log: LogHandler, timeout: Duration) {
-        let _ = self.exec(serial, &["emu".to_owned(), "kill".to_owned()], on_log, timeout).await;
+        let options = RunOptions::args(["-s", serial, "emu", "kill"]).on_log(on_log).timeout(timeout);
+        let _ = self.runner.run_unqueued(&self.binary, options).await;
     }
 }
 

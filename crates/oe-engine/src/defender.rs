@@ -79,9 +79,18 @@ async fn change_exclusion(cmdlet: &'static str, folder: &Path) -> Result<()> {
     elevated.await.map_err(|error| err!("the Defender change stopped unexpectedly: {error}"))?
 }
 
-/// A PowerShell single-quoted string: nothing inside is expanded, and a quote is doubled.
+/// A PowerShell single-quoted string: nothing inside is expanded, and a quote is doubled. To
+/// PowerShell the curly single quotes are quotes too.
 fn powershell_quote(value: &str) -> String {
-    format!("'{}'", value.replace('\'', "''"))
+    let mut quoted = String::from("'");
+    for character in value.chars() {
+        if matches!(character, '\'' | '\u{2018}'..='\u{201b}') {
+            quoted.push(character);
+        }
+        quoted.push(character);
+    }
+    quoted.push('\'');
+    quoted
 }
 
 #[cfg(windows)]
@@ -141,6 +150,7 @@ mod tests {
     #[test]
     fn the_folder_reaches_powershell_as_one_literal_string() {
         assert_eq!(powershell_quote(r"C:\Users\O'Brien\x"), r"'C:\Users\O''Brien\x'");
+        assert_eq!(powershell_quote("C:\\Ola’s ‘x"), "'C:\\Ola’’s ‘‘x'");
         assert_eq!(powershell_quote(r"C:\$env:x"), r"'C:\$env:x'", "nothing inside single quotes is expanded");
     }
 }

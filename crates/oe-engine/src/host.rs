@@ -71,7 +71,15 @@ fn choose_cores(cpus: u32, accelerated: bool) -> u32 {
     if !accelerated {
         return 2;
     }
-    cpus.saturating_sub(1).clamp(1, MAX_CORES)
+    // Android on a single one is slower than two that Windows takes turns on.
+    cpus.saturating_sub(1).clamp(cpus.clamp(1, 2), MAX_CORES)
+}
+
+/// What a profile would like to have, as far as this PC can spare it: half of its memory at most.
+pub fn spare_ram_mb(wanted: u32, total_ram_mb: u64) -> u32 {
+    // Windows reports a little less than is built in: 7.8 GB for 8.
+    let half = (total_ram_mb.div_ceil(1024) * 1024 / 2) as u32;
+    wanted.min(half.max(2048))
 }
 
 /// RAM: a measured constant, not a fraction of host memory.
@@ -114,6 +122,16 @@ fn clamp_int(value: Option<f64>, min: u32, max: u32) -> Option<u32> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_profiles_wish_for_memory_stops_at_half_of_what_there_is() {
+        assert_eq!(super::spare_ram_mb(4096, 15_700), 4096);
+        assert_eq!(super::spare_ram_mb(4096, 7_900), 4096);
+        assert_eq!(super::spare_ram_mb(4096, 5_900), 3072);
+        assert_eq!(super::spare_ram_mb(4096, 3_900), 2048);
+        assert_eq!(super::spare_ram_mb(4096, 0), 2048);
+        assert_eq!((super::choose_cores(1, true), super::choose_cores(2, true), super::choose_cores(4, true)), (1, 2, 3));
+    }
+
     use super::*;
 
     fn facts() -> HostFacts {

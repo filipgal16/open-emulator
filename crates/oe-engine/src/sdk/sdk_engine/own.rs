@@ -31,6 +31,12 @@ pub(super) fn is_ours(avd_name: &str) -> bool {
     avd_name.ends_with(SUFFIX)
 }
 
+/// The phone of this name on Google's emulator, and the one on our own machine.
+pub(super) fn both(avd_name: &str) -> [String; 2] {
+    let google = avd_name.trim_end_matches(SUFFIX);
+    [google.to_owned(), format!("{google}{SUFFIX}")]
+}
+
 /// The command line that starts a phone.
 struct Command<'a> {
     image: &'a Path,
@@ -208,8 +214,9 @@ impl SdkEngine {
         self.state_dir(avd_name)?;
         let output = std::fs::File::create(self.machine_log(avd_name))?;
         let began = Instant::now();
-        let mut process = spawn_detached_to_file(program, RunOptions::args(command.arguments()), output)?;
-        let restoring = was_saved && goes_on(&name, &mut process).await;
+        let mut machine = Unwatched(Some(spawn_detached_to_file(program, RunOptions::args(command.arguments()), output)?));
+        let restoring = was_saved && goes_on(&name, machine.0.as_mut().expect("it was just put there")).await;
+        let process = machine.0.take().expect("nobody else takes it");
         Ok(Launch {
             began,
             process,
@@ -225,6 +232,19 @@ impl SdkEngine {
         String::from_utf8_lossy(&log).lines().rev().find_map(|line| line.strip_prefix("open-vmm: ").map(str::to_owned))
     }
 
+    /// Why the last machine is not there any more, unless it ended as it should.
+    pub(super) fn why_it_ended(&self, avd_name: &str) -> Option<String> {
+        let log = std::fs::read(self.machine_log(avd_name)).ok()?;
+        let log = String::from_utf8_lossy(&log);
+        let last = log.lines().rev().find(|line| line.starts_with("open-vmm"))?;
+        if let Some(why) = last.strip_prefix("open-vmm: ") {
+            return Some(why.to_owned());
+        }
+        // It says so whenever it ends as it should.
+        let is_over = ["it is switched off", "it is saved"].iter().any(|end| last.ends_with(end));
+        (!is_over).then(|| "its virtual PC crashed".to_owned())
+    }
+
     /// Has the machine save itself. If that does not work, shuts Android down and waits for the machine to end, for as
     /// long as `grace`. Then pulls the plug.
     pub(super) async fn stop_own(&self, avd_name: &str, on_log: LogHandler, grace: Duration) {
@@ -235,6 +255,11 @@ impl SdkEngine {
             return;
         };
         if let Some(serial) = machine.serial() {
+            // One that has only just gone on is well, but adb takes a moment to find it. Ended before that, it could not
+            // go on from there again.
+            if machine.is_saved && !machine.is_saving {
+                self.wait_for_own_serial(avd_name, END_WAIT).await;
+            }
             // One that is saving itself already does not answer adb.
             if machine.is_saving || self.adb().is_device(&serial).await {
                 if machine.is_saving || machine.can_save && self.is_worth_saving(&serial).await {
@@ -280,6 +305,18 @@ fn time_zone() -> Option<String> {
     #[cfg(not(windows))]
     {
         None
+    }
+}
+
+/// A machine that has just been started. Called off now, it would run on without anybody knowing of it, so it ends
+/// with this. What it was to go on from stays for the next time.
+struct Unwatched(Option<DetachedProcess>);
+
+impl Drop for Unwatched {
+    fn drop(&mut self) {
+        if let Some(process) = &mut self.0 {
+            let _ = process.child.start_kill();
+        }
     }
 }
 
@@ -393,5 +430,15 @@ mod tests {
         engine.state_dir("A_own").unwrap();
         std::fs::write(engine.machine_log("A_own"), b"[ 0.1] \xFF Linux\r\nopen-vmm: first\nopen-vmm: the disk is full\r\nopen-vmm after 0.2 s: Android has started\n").unwrap();
         assert_eq!(engine.last_words("A_own").as_deref(), Some("the disk is full"));
+        let ended = |log: &str| {
+            std::fs::write(engine.machine_log("A_own"), log).unwrap();
+            engine.why_it_ended("A_own")
+        };
+        let started = "[ 0.1] Linux\r\nopen-vmm after 0.2 s: Android has started\n";
+        assert_eq!(ended(&format!("{started}open-vmm: the disk is full\n[ 9.1] more of Linux\n")).as_deref(), Some("the disk is full"));
+        assert_eq!(ended(started).as_deref(), Some("its virtual PC crashed"));
+        assert_eq!(ended(&format!("open-vmm: the disk is slow\n{started}open-vmm after 9.0 s: it is switched off\n")), None);
+        assert_eq!(ended(&format!("{started}open-vmm after 9.0 s: it is saved\n")), None);
+        assert_eq!(ended(""), None);
     }
 }

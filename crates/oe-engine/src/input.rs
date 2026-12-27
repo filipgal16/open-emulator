@@ -41,6 +41,10 @@ pub fn swipe_command(x1: f64, y1: f64, x2: f64, y2: f64, duration_ms: f64) -> St
 }
 
 pub fn key_command(keycode: &str) -> Option<String> {
+    // Two keys at once, from Android 12 on. Android 11 does not know the command, and does nothing.
+    if let Some((held, key)) = keycode.split_once(' ') {
+        return (is_safe_keycode(held) && is_safe_keycode(key)).then(|| format!("input keycombination {held} {key}"));
+    }
     is_safe_keycode(keycode).then(|| format!("input keyevent {keycode}"))
 }
 

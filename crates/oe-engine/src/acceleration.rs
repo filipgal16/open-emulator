@@ -43,6 +43,8 @@ const WHPX_FEATURE: &str = "HypervisorPlatform";
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct AccelerationProbes {
     pub windows: bool,
+    /// An ARM processor. The Android that is downloaded is for the other kind.
+    pub arm: bool,
     pub aehd_running: bool,
     pub whpx_enabled: bool,
     pub firmware_virtualization: bool,
@@ -72,6 +74,10 @@ pub fn decide_acceleration(probes: AccelerationProbes) -> AccelerationState {
         return state(false, AccelMethod::None, "not a Windows host", false);
     }
 
+    if probes.arm {
+        return state(false, AccelMethod::None, ARM, false);
+    }
+
     // AEHD first: if it is running, WHPX is necessarily off, and reporting WHPX as the missing
     // piece on a machine that is already accelerated would be simply wrong.
     if probes.aehd_running {
@@ -90,8 +96,7 @@ pub fn decide_acceleration(probes: AccelerationProbes) -> AccelerationState {
             return state(
                 false,
                 AccelMethod::None,
-                "Hardware acceleration is switched on but needs a restart to take effect. \
-                 Restart Windows, then reopen open-emulator.",
+                RESTART_FIRST,
                 // Not fixable from here: the fix is a restart, which is the user's to perform.
                 false,
             );
@@ -137,6 +142,7 @@ fn probe() -> AccelerationProbes {
     let hypervisor_running = reboot_pending && wmi_probe::is_hypervisor_present();
     AccelerationProbes {
         windows: true,
+        arm: system::is_arm(),
         aehd_running,
         whpx_enabled,
         firmware_virtualization,
@@ -150,10 +156,24 @@ fn probe() -> AccelerationProbes {
     AccelerationProbes::default()
 }
 
+/// Set once this run of the app has turned the feature on. Windows does not always say that it
+/// waits for a restart because of it.
+static TURNED_ON: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// What is said on a PC that cannot run any of this.
+pub const ARM: &str = "This PC has an ARM processor. open-emulator needs one from Intel or AMD: Android would hardly move here.";
+
+const RESTART_FIRST: &str = "Hardware acceleration is switched on but needs a restart to take effect. \
+     Restart Windows, then reopen open-emulator.";
+
 /// Whether the guest can be hardware-accelerated on this machine, and if not, what to say.
 pub async fn detect_acceleration() -> AccelerationState {
     let probes = tokio::task::spawn_blocking(probe).await.unwrap_or_default();
-    decide_acceleration(probes)
+    let found = decide_acceleration(probes);
+    if !found.available && TURNED_ON.load(std::sync::atomic::Ordering::Relaxed) {
+        return state(false, AccelMethod::None, RESTART_FIRST, false);
+    }
+    found
 }
 
 /// Turns the Windows Hypervisor Platform on.
@@ -174,12 +194,9 @@ pub async fn enable_whpx(on_log: LogHandler) -> Result<()> {
     .await
     .map_err(|error| crate::err!("the elevated command did not finish: {error}"))?;
     match outcome {
-        Ok(()) => {
-            on_log(LogStream::Stdout, "the feature was enabled; Windows needs a restart before it takes effect");
-            Ok(())
-        }
-        Err(oe_win::system::ElevationError::Failed(3010)) => {
-            // DISM's "succeeded, restart required".
+        // DISM's "succeeded, restart required" is the second.
+        Ok(()) | Err(oe_win::system::ElevationError::Failed(3010)) => {
+            TURNED_ON.store(true, std::sync::atomic::Ordering::Relaxed);
             on_log(LogStream::Stdout, "the feature was enabled; Windows needs a restart before it takes effect");
             Ok(())
         }
@@ -193,6 +210,12 @@ mod tests {
 
     fn probes() -> AccelerationProbes {
         AccelerationProbes { windows: true, firmware_virtualization: true, ..AccelerationProbes::default() }
+    }
+
+    #[test]
+    fn a_pc_with_an_arm_processor_is_told_so_whatever_else_it_has() {
+        let state = decide_acceleration(AccelerationProbes { arm: true, whpx_enabled: true, ..probes() });
+        assert_eq!((state.available, state.fixable, state.detail.as_str()), (false, false, ARM));
     }
 
     #[test]

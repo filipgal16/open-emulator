@@ -85,6 +85,11 @@ pub async fn find_qemu_pids(avd_name: &str) -> Vec<u32> {
 pub fn find_qemu_pids_blocking(avd_name: &str) -> Vec<u32> {
     #[cfg(windows)]
     {
+        // Asked every few seconds while Android is stopped. Its command line is only there through
+        // WMI, which is a lot of work for the answer that there is no such process at all.
+        if !oe_win::process::is_running_anywhere(QEMU_IMAGE) {
+            return Vec::new();
+        }
         match_qemu_pids(&oe_win::wmi_probe::processes_named(QEMU_IMAGE), avd_name)
     }
     #[cfg(not(windows))]

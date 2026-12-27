@@ -7,7 +7,7 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::download::{download_all, no_answer, DigestAlgorithm, DownloadOptions, DownloadSpec, ProgressHandler};
 use crate::env_file::GuestProfile;
@@ -197,6 +197,11 @@ fn archive_paths(layout: &SdkLayout, archive: &SdkArchive) -> Result<(PathBuf, P
     Ok((zip, package_dir(layout, &archive.path)?))
 }
 
+/// How often a download goes on in all, however far each time gets.
+const MOST_TRIES: usize = 50;
+/// How many seconds after an interruption a download goes on, the first time, the second and so on.
+const RETRY_AFTER: [u64; 7] = [3, 5, 10, 20, 30, 60, 60];
+
 fn free_space(path: &Path) -> Option<u64> {
     #[cfg(windows)]
     {
@@ -247,8 +252,26 @@ pub async fn download_dependencies(layout: &SdkLayout, plan: &DependencyPlan, on
         on_log: Some(Arc::new(move |message: &str| log(LogStream::Stdout, message))),
         ..DownloadOptions::default()
     };
-    let result = download_all(specs, options, 3).await;
-    if !result.failures.is_empty() {
+    let (mut tries, mut all_tries) = (0, 0);
+    loop {
+        let began = Instant::now();
+        let result = download_all(specs.clone(), options.clone(), 3).await;
+        if result.failures.is_empty() {
+            return Ok(());
+        }
+        // One that ran for a while has got somewhere: the next interruption is a new one.
+        if began.elapsed() > Duration::from_secs(60) {
+            tries = 0;
+        }
+        let passing = result.failures.iter().all(|(_, error)| error.retryable);
+        if let Some(wait) = RETRY_AFTER.get(tries).filter(|_| passing && all_tries < MOST_TRIES) {
+            tries += 1;
+            all_tries += 1;
+            let why = &result.failures[0].1.message;
+            on_log(LogStream::Stdout, &format!("the download was interrupted ({why}); going on with it in {wait} seconds"));
+            tokio::time::sleep(Duration::from_secs(*wait)).await;
+            continue;
+        }
         let detail: Vec<String> = result
             .failures
             .iter()
@@ -256,7 +279,6 @@ pub async fn download_dependencies(layout: &SdkLayout, plan: &DependencyPlan, on
             .collect();
         fail!("could not download {} package(s): {}", result.failures.len(), detail.join("; "));
     }
-    Ok(())
 }
 
 /// Unpacks what [`download_dependencies`] fetched to where it belongs, in turn: unzipping three
@@ -337,9 +359,9 @@ fn put_in_place(source: &Path, dest: &Path) -> Result<()> {
     }
     let replacing = dest.exists();
     if replacing {
-        rename_patiently(dest, &old).map_err(|error| err!("{} is in use and could not be replaced: {error}", dest.display()))?;
+        oe_formats::builder::rename_patiently(dest, &old).map_err(|error| err!("{} is in use and could not be replaced: {error}", dest.display()))?;
     }
-    if let Err(error) = rename_patiently(source, dest) {
+    if let Err(error) = oe_formats::builder::rename_patiently(source, dest) {
         if replacing {
             let _ = std::fs::rename(&old, dest);
         }
@@ -347,22 +369,6 @@ fn put_in_place(source: &Path, dest: &Path) -> Result<()> {
     }
     let _ = std::fs::remove_dir_all(&old);
     Ok(())
-}
-
-/// A rename that waits out whoever is looking at the files: a virus scanner reads everything that
-/// was just written, and Windows refuses to move a folder with an open file in it.
-fn rename_patiently(from: &Path, to: &Path) -> std::io::Result<()> {
-    const TRIES: u32 = 12;
-    let mut tried = 1;
-    loop {
-        match std::fs::rename(from, to) {
-            Err(_) if tried < TRIES => {
-                tried += 1;
-                std::thread::sleep(Duration::from_millis(250));
-            }
-            done => return done,
-        }
-    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -412,6 +418,15 @@ pub fn cleanup(layout: &SdkLayout, drop_jre: bool) -> CleanupReport {
 pub fn size_of(target: &Path) -> u64 {
     let Ok(metadata) = std::fs::symlink_metadata(target) else { return 0 };
     if metadata.is_file() {
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::MetadataExt;
+            const SPARSE: u32 = 0x200;
+            // Android's disks are longer than what is on them.
+            if metadata.file_attributes() & SPARSE != 0 {
+                return oe_win::system::size_on_disk(target).unwrap_or(metadata.len());
+            }
+        }
         return metadata.len();
     }
     if !metadata.is_dir() {

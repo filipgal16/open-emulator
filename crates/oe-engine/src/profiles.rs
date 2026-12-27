@@ -18,6 +18,8 @@ pub struct ProfileSpec {
     /// One line, in the user's terms, not "google_apis_playstore;x86_64".
     pub description: &'static str,
     pub play_store: bool,
+    /// Whether it translates apps made for ARM phones only, which nearly every game is.
+    pub arm_apps: bool,
     /// Whether the image carries Google Mobile Services. Surfaced in the picker because it decides
     /// more than which apps run: a GMS image cannot be redistributed. See LICENSING.md.
     pub proprietary: bool,
@@ -48,6 +50,7 @@ impl ProfileId {
                 label: "open-emulator",
                 description: "Our own build of Android: the stock image debloated, tuned and branded for this emulator. No Google Play.",
                 play_store: false,
+                arm_apps: false,
                 proprietary: false,
             },
             ProfileId::OpenemuCompat => ProfileSpec {
@@ -55,6 +58,7 @@ impl ProfileId {
                 label: "open-emulator Android (Google APIs)",
                 description: "Our own build of Android 14 that runs ARM games, with Google Play Services for sign-in. No Play Store app.",
                 play_store: false,
+                arm_apps: true,
                 // Derived from the google_apis image and keeps GMS.
                 proprietary: true,
             },
@@ -63,6 +67,7 @@ impl ProfileId {
                 label: "Fast",
                 description: "Plain Android. Boots quickest. No Google Play.",
                 play_store: false,
+                arm_apps: false,
                 proprietary: false,
             },
             ProfileId::Full => ProfileSpec {
@@ -70,6 +75,7 @@ impl ProfileId {
                 label: "Google apps",
                 description: "Adds Google Play Services, for apps that need them. Still no Play Store app.",
                 play_store: false,
+                arm_apps: true,
                 proprietary: true,
             },
             ProfileId::Play => ProfileSpec {
@@ -77,6 +83,7 @@ impl ProfileId {
                 label: "Play Store",
                 description: "Google Play Store built in. Sign in and install apps normally. Slowest to start.",
                 play_store: true,
+                arm_apps: true,
                 proprietary: true,
             },
         }

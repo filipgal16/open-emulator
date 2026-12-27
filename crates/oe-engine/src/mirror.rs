@@ -133,6 +133,9 @@ mod tests {
         fn display_pid(&self) -> BoxFuture<'_, Option<u32>> {
             self.inner.display_pid()
         }
+        fn read_output<'a>(&'a self, _: &'a str, _: Duration) -> BoxFuture<'a, Result<Vec<u8>>> {
+            unimplemented!()
+        }
         fn screencap(&self) -> BoxFuture<'_, Result<Vec<u8>>> {
             self.calls.fetch_add(1, Ordering::SeqCst);
             let next = {
