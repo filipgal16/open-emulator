@@ -7,6 +7,7 @@
 //! Errors are plain sentences. They end up in the setup log the user reads, so each one says what
 //! was expected and what was found rather than carrying a code.
 
+pub mod apk;
 pub mod arm_cpuinfo;
 pub mod avb;
 pub mod build_prop;

@@ -10,7 +10,7 @@
 use std::collections::HashMap;
 use std::fs::{self, File};
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock, TryLockError};
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -282,11 +282,12 @@ pub fn read_manifest(image_dir: &Path) -> Option<RomManifest> {
 /// the last good ROM. Put it back before anything looks for the image.
 pub fn recover_interrupted_swap(paths: &RomPaths) -> Result<bool> {
     if !paths.image_dir.exists() && paths.prev_dir.exists() {
-        fs::rename(&paths.prev_dir, &paths.image_dir)?;
+        rename_patiently(&paths.prev_dir, &paths.image_dir)?;
         return Ok(true);
     }
     if paths.image_dir.exists() && paths.prev_dir.exists() {
-        fs::remove_dir_all(&paths.prev_dir)?;
+        // Only room: the ROM in use is in its place.
+        let _ = fs::remove_dir_all(&paths.prev_dir);
     }
     Ok(false)
 }
@@ -414,6 +415,22 @@ fn copy_dir(from: &Path, to: &Path) -> Result<()> {
     Ok(())
 }
 
+/// A rename that waits out whoever is looking at the files: a virus scanner reads everything that
+/// was just written, and Windows refuses to move a folder with an open file in it.
+pub fn rename_patiently(from: &Path, to: &Path) -> std::io::Result<()> {
+    const TRIES: u32 = 12;
+    let mut tried = 1;
+    loop {
+        match fs::rename(from, to) {
+            Err(_) if tried < TRIES => {
+                tried += 1;
+                std::thread::sleep(std::time::Duration::from_millis(250));
+            }
+            done => return done,
+        }
+    }
+}
+
 fn remove_if_exists(path: &Path) -> Result<()> {
     match fs::remove_dir_all(path) {
         Ok(()) => Ok(()),
@@ -422,7 +439,17 @@ fn remove_if_exists(path: &Path) -> Result<()> {
     }
 }
 
+/// Held for as long as a ROM is being built. A start that is given up does not end the build that it began.
+static BUILDING: Mutex<()> = Mutex::new(());
+
+/// Whether a ROM is being built just now, so that nobody may move or delete its files.
+pub fn is_building() -> bool {
+    matches!(BUILDING.try_lock(), Err(TryLockError::WouldBlock))
+}
+
+/// Builds the ROM, unless the one that is there is up to date. After another build, if one is under way.
 pub fn build_rom(options: &BuildOptions) -> Result<BuildResult> {
+    let _building = BUILDING.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
     let recipe = &options.recipe;
     let log = |line: &str| {
         if let Some(on_log) = options.on_log {
@@ -450,7 +477,8 @@ pub fn build_rom(options: &BuildOptions) -> Result<BuildResult> {
             && existing.builder_revision == i64::from(BUILDER_REVISION)
             && existing.recipe_hash == hash
             && existing.base_digest == base
-            && paths.image_dir.join("system.img").exists()
+            // Missing counts as damaged.
+            && damage(&paths.image_dir.join("system.img")).is_none()
         {
             log(&format!("{} {} is up to date", recipe.display_name, recipe.version));
             return Ok(BuildResult { manifest: existing, image_dir: paths.image_dir, skipped: true });
@@ -467,6 +495,8 @@ pub fn build_rom(options: &BuildOptions) -> Result<BuildResult> {
     if let Some(parent) = paths.staging_dir.parent() {
         fs::create_dir_all(parent)?;
     }
+    // Gone again however this ends, unless it has become the ROM: it is a copy of gigabytes.
+    let _staging = RemovedAtTheEnd(&paths.staging_dir);
     copy_dir(&paths.base_dir, &paths.staging_dir)?;
     // The base's manifest-less copy must never pass for a finished build if we stop half way.
     let _ = fs::remove_file(paths.staging_dir.join(MANIFEST));
@@ -561,13 +591,23 @@ pub fn build_rom(options: &BuildOptions) -> Result<BuildResult> {
     // Windows will not rename over a non-empty directory, so the old ROM steps aside first. A
     // crash between the two renames is repaired by `recover_interrupted_swap` on the next run.
     if paths.image_dir.exists() {
-        fs::rename(&paths.image_dir, &paths.prev_dir)?;
+        remove_if_exists(&paths.prev_dir)?;
+        rename_patiently(&paths.image_dir, &paths.prev_dir)?;
     }
-    fs::rename(&paths.staging_dir, &paths.image_dir)?;
-    remove_if_exists(&paths.prev_dir)?;
+    rename_patiently(&paths.staging_dir, &paths.image_dir)?;
+    // The new one is in place: what cannot be deleted of the old one goes the next time.
+    let _ = fs::remove_dir_all(&paths.prev_dir);
 
     log(&format!("{} {} built at {}", recipe.display_name, recipe.version, paths.image_dir.display()));
     Ok(BuildResult { manifest, image_dir: paths.image_dir, skipped: false })
+}
+
+struct RemovedAtTheEnd<'a>(&'a Path);
+
+impl Drop for RemovedAtTheEnd<'_> {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(self.0);
+    }
 }
 
 fn props_of(recipe: &RomRecipe) -> Vec<(&str, &str)> {
