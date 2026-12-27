@@ -9,9 +9,9 @@ image, without the phone apps an emulator has no use for. See [Our own Android](
 
 No terminal. Double-click, choose which Android you want, wait once, use Android.
 
-> **Status: 0.5.1 is the current release.** New in it: the app [shows Google's licence](#first-run)
-> and downloads nothing before you agree to it, switching to [another Android](#android-versions)
-> works again and downloads only what is missing, and quick starts no longer hang. Get it from the
+> **Status: 0.6.0 is the current release.** New in it: your [apps](#apps) with their real names and
+> pictures, [gamepads](#device) and more [keys for games](#key-mapping), files into Android and out of
+> it, and an engine of our own to try, which is switched off at first. Get it from the
 > [latest release](https://github.com/filipgal16/open-emulator/releases/latest).
 >
 > Since 0.3.0 the app is a Rust rewrite, which replaced the Electron app (0.2.0 and older). CI runs
@@ -248,6 +248,9 @@ banner says why Android will be slow, with a button that turns it on where the a
 - **Performance**: sliders for **Processor** cores (up to 6, the most the emulator can give
   Android) and **Memory**. Next to them are this PC's processors and memory, the graphics mode, and
   whether acceleration is working.
+- **Engine** (experimental, off by default): runs Android on a virtual PC of our own instead of Google's
+  emulator. Android then comes back in about two seconds, where you left it. It is a phone of its
+  own: apps and data from the other one are not on it, and are there again when you switch back.
 - **When you close open-emulator**: ask, stop Android, or keep it running.
 - **Storage**: where Android is stored.
   - **Change folder** moves what is already there. Stop Android first.
@@ -278,7 +281,8 @@ effect the next time the device starts.
 | Alt+P | Screenshot, saved in your Pictures |
 | Alt+K | Turns key mapping on or off |
 | F11 | Fullscreen |
-| Ctrl+C, X, V, A, Z | Copy, cut, paste, select all and undo in Android |
+| Ctrl+C, X, V | Copy, cut and paste in Android |
+| Ctrl+A, Z | Select all and undo, on Android 14 or on our own engine |
 | Win+Alt+R | Records the window as a video; Windows does this one |
 | F1 to F12 | Plays or stops the macro on that key |
 | Esc | Closes the open panel or menu, or leaves fullscreen |

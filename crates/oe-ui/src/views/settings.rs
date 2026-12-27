@@ -408,7 +408,7 @@ fn shortcuts(t: Tokens) -> Element<'static, Message> {
         (&["Alt", "P"][..], "Screenshot, saved in Pictures"),
         (&["Alt", "K"][..], "Turn key mapping on or off"),
         (&["F11"][..], "Fullscreen"),
-        (&["Ctrl", "C"][..], "Copy in Android. X, V, A and Z work too"),
+        (&["Ctrl", "C"][..], "Copy in Android. X and V work too, and A and Z on Android 14"),
         (&["Win", "Alt", "R"][..], "Record the window as a video. Windows does this one"),
         (&["F1–F12"][..], "Play or stop the macro on that key"),
         (&["Esc"][..], "Close the current panel, menu, or fullscreen"),
